@@ -87,6 +87,18 @@ func (c *TieredChunkCache) CanRetain(size int64) bool {
 	return err == nil
 }
 
+// CanRetainMany reports whether one cache segment holds count chunks of this
+// size, so retaining one does not recycle most of its layer.
+func (c *TieredChunkCache) CanRetainMany(size, count int64) bool {
+	if c == nil {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+	layer, paddedSize, err := c.retainLayer(size)
+	return err == nil && paddedSize*count <= layer.diskCaches[0].sizeLimit
+}
+
 // retainLayer requires the caller to hold the cache lock.
 func (c *TieredChunkCache) retainLayer(size int64) (*OnDiskCacheLayer, int64, error) {
 	if c.closed {

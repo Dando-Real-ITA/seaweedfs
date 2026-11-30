@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
@@ -77,9 +78,6 @@ func streamChunksSpooled(
 				<-slots
 				return
 			}
-			if err != nil {
-				return
-			}
 		}
 	}()
 
@@ -115,15 +113,21 @@ func streamChunksSpooled(
 			case <-localCtx.Done():
 				return localCtx.Err()
 			}
-			if result.fetchErr != nil {
-				stats.FilerHandlerCounter.WithLabelValues("chunkDownloadError").Inc()
-				return fmt.Errorf("read chunk: %w", result.fetchErr)
-			}
-			reader, err := result.spool.section(result.skip, int64(result.chunkView.ViewSize))
-			if err != nil {
-				return err
-			}
 			cv := result.chunkView
+			var reader io.Reader
+			stagingErr := result.fetchErr
+			if stagingErr == nil {
+				reader, stagingErr = result.spool.section(result.skip, int64(cv.ViewSize))
+			} else if result.spool != nil && !isChunkWriteError(stagingErr) {
+				stats.FilerHandlerCounter.WithLabelValues("chunkDownloadError").Inc()
+				return fmt.Errorf("read chunk: %w", stagingErr)
+			}
+			if stagingErr != nil {
+				if err := localCtx.Err(); err != nil {
+					return err
+				}
+				glog.V(0).InfofCtx(ctx, "staging chunk %s failed, passing through: %v", cv.FileId, stagingErr)
+			}
 			if offset < cv.ViewOffset {
 				gap := cv.ViewOffset - offset
 				if err := writeZero(writer, gap); err != nil {
@@ -132,7 +136,13 @@ func streamChunksSpooled(
 				remaining -= gap
 				offset = cv.ViewOffset
 			}
-			n, err := io.CopyBuffer(writer, reader, copyBuf)
+			var n int64
+			var err error
+			if reader != nil {
+				n, err = io.CopyBuffer(writer, reader, copyBuf)
+			} else {
+				n, err = passthroughChunk(localCtx, writer, cv, fileId2Url[cv.FileId], jwtFunc, masterClient, invalidator)
+			}
 			if err != nil {
 				return fmt.Errorf("write chunk: %w", err)
 			}

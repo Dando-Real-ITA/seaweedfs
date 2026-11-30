@@ -86,6 +86,10 @@ func lookupChunkUrls(ctx context.Context, masterClient wdclient.HasLookupFileIdF
 	return urlStrings, nil
 }
 
+// minRetainedChunksPerSegment keeps caches that are small for the chunk size
+// from evicting the previous chunk on every fill.
+const minRetainedChunksPerSegment = 4
+
 // newChunkSpool reserves staging for cv; fill reports that the whole chunk is
 // fetched so it can be retained. c may be nil.
 func (c *DownloadCache) newChunkSpool(ctx context.Context, cv *ChunkView) (spool *chunkSpool, fill bool, err error) {
@@ -97,7 +101,7 @@ func (c *DownloadCache) newChunkSpool(ctx context.Context, cv *ChunkView) (spool
 		}
 	}
 	// Ranges fill the whole chunk so later requests can reuse it.
-	fill = c.cacheable(cv) && c.Cache.CanRetain(int64(cv.ChunkSize))
+	fill = c.cacheable(cv) && c.Cache.CanRetainMany(int64(cv.ChunkSize), minRetainedChunksPerSegment)
 	spoolSize := int64(cv.ViewSize)
 	if fill {
 		spoolSize = int64(cv.ChunkSize)
@@ -135,7 +139,7 @@ func (c *DownloadCache) fetchChunkSpool(ctx context.Context, result *chunkSpoolR
 	}
 	// A failed local copy must never leave a prefix in the fetch.
 	if err := spool.setExpected(fetchSize); err != nil {
-		return err
+		return &chunkWriteError{err}
 	}
 	if len(urls) == 0 {
 		var err error
@@ -159,4 +163,18 @@ func (c *DownloadCache) fetchChunkSpool(ctx context.Context, result *chunkSpoolR
 		glog.V(1).InfofCtx(ctx, "retain chunk %s in download cache: %v", cv.FileId, retainErr)
 	}
 	return nil
+}
+
+// passthroughChunk streams the view straight from volume servers to writer,
+// for chunks whose staging failed before any of their bytes were delivered.
+func passthroughChunk(ctx context.Context, writer io.Writer, cv *ChunkView, urls []string, jwtFunc VolumeServerJwtFunction, masterClient wdclient.HasLookupFileIdFunction, invalidator CacheInvalidator) (int64, error) {
+	if len(urls) == 0 {
+		var err error
+		if urls, err = lookupChunkUrls(ctx, masterClient, cv.FileId); err != nil {
+			return 0, err
+		}
+	}
+	return retriedStreamFetchChunkData(ctx, writer, urls, jwtFunc(cv.FileId),
+		cv.CipherKey, cv.IsGzipped, cv.IsFullChunk(), cv.OffsetInChunk, int(cv.ViewSize),
+		refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), cv.FileId))
 }

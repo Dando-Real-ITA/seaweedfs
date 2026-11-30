@@ -23,7 +23,8 @@ func TestDownloadCacheReuseRangesAndConcurrentFetch(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	const fid = "1,0000000100000001"
 	// Exercise on-disk staging both during the upstream fetch and cache hits.
-	payload := bytes.Repeat([]byte("chunk"), int(chunkSpoolMemoryThreshold)/5+1)
+	const memoryThreshold = 1 << 20
+	payload := bytes.Repeat([]byte("chunk"), memoryThreshold/5+1)
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -35,7 +36,7 @@ func TestDownloadCacheReuseRangesAndConcurrentFetch(t *testing.T) {
 	chunks := []*filer_pb.FileChunk{{FileId: fid, Size: uint64(len(payload))}}
 	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024)
 	defer cache.Shutdown()
-	options := &DownloadCache{Cache: cache, SpoolDir: t.TempDir()}
+	options := &DownloadCache{Cache: cache, SpoolDir: t.TempDir(), SpoolBudget: NewChunkSpoolBudget(memoryThreshold, chunkSpoolMemoryLimit, chunkSpoolDiskLimit)}
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
@@ -252,6 +253,52 @@ func TestChunkSpoolUsesConfiguredDirectory(t *testing.T) {
 	files, err = os.ReadDir(dir)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("staging files leaked: %v %v", files, err)
+	}
+}
+
+func TestDownloadCacheStagingFailurePassesThrough(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	const fid = "1,0000000100000001"
+	payload := []byte("0123456789")
+	srv := createTestServer(map[string][]byte{fid: payload})
+	defer srv.Close()
+	master := &testMasterClient{urls: map[string][]string{fid: {srv.URL + "/" + fid}}}
+	chunks := []*filer_pb.FileChunk{{FileId: fid, Size: 10}}
+	for name, options := range map[string]*DownloadCache{
+		"staging write fails": {SpoolDir: t.TempDir() + "/missing", SpoolBudget: NewChunkSpoolBudget(4, 1024, 1024)},
+		"spool too large":     {SpoolBudget: NewChunkSpoolBudget(4, 4, 4)},
+	} {
+		stream, err := PrepareStreamContentWithPrefetch(t.Context(), master, noopJwt, chunks, 2, 6, 0, 4, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		if err := stream(&got); err != nil || got.String() != "234567" {
+			t.Fatalf("%s: bytes=%q err=%v", name, got.String(), err)
+		}
+	}
+}
+
+func TestDownloadCacheSkipsRetentionWhenCacheTooSmall(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	const fid = "1,0000000100000001"
+	// Largest tier has two 8 MiB segments: fewer than four 3 MiB chunks fit.
+	payload := bytes.Repeat([]byte("x"), 3<<20)
+	srv := createTestServer(map[string][]byte{fid: payload})
+	defer srv.Close()
+	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024)
+	defer cache.Shutdown()
+	master := &testMasterClient{urls: map[string][]string{fid: {srv.URL + "/" + fid}}}
+	stream, err := PrepareStreamContentWithPrefetch(t.Context(), master, noopJwt, []*filer_pb.FileChunk{{FileId: fid, Size: uint64(len(payload))}}, 5, 100, 0, 4, &DownloadCache{Cache: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := stream(&got); err != nil || !bytes.Equal(got.Bytes(), payload[5:105]) {
+		t.Fatalf("bytes=%d err=%v", got.Len(), err)
+	}
+	if cache.HasChunk(fid, int64(len(payload))) {
+		t.Fatal("chunk retained in a cache too small for it")
 	}
 }
 
