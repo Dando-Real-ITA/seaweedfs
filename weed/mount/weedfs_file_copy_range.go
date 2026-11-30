@@ -109,7 +109,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	if fhIn.entry.IsDirectory || fhOut.entry.IsDirectory {
 		return 0, fuse.EISDIR
 	}
-	if fhIn.entry.hasSSES3Data() {
+	if fhIn.entry.sseType() != filer_pb.SSEType_NONE {
 		return 0, fuse.ENOTSUP
 	}
 
@@ -135,6 +135,11 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 
 	// We want to stream the copy operation to avoid allocating massive buffers.
 	nowUnixNano := time.Now().UnixNano()
+	// The destination's bytes inside its entry, as a write before the copy.
+	if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
+		glog.Errorf("%v", err)
+		return 0, writeErrorToFuseStatus(err)
+	}
 	totalCopied := int64(0)
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
@@ -162,7 +167,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		numBytesRead, err := readDataByFileHandle(
 			buff[:readLen], fhIn, offsetIn)
 		if err != nil {
-			if err == errNativeSSES3Read {
+			if err == errNativeSSERead {
 				return 0, fuse.ENOTSUP
 			}
 			glog.Warningf("file handle read %s %d (total %d): %v",
@@ -213,7 +218,6 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		totalCopied+int64(in.OffOut),
 		int64(fhOut.entry.Attributes.FileSize),
 	))
-	fhOut.entry.Content = nil
 	fhOut.dirtyMetadata = true
 
 	written = uint32(totalCopied)
@@ -221,6 +225,10 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 }
 
 func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.CopyFileRangeIn, fhIn, fhOut *FileHandle) (written uint32, handled bool, code fuse.Status) {
+	if !wfs.canSignFilerCopy() {
+		glog.V(4).Infof("server-side copy: skipped (filer token file without a filer signing key)")
+		return 0, false, fuse.OK
+	}
 	if err := wfs.checkContentPublication(fhOut, nil); err != nil {
 		glog.V(4).Infof("server-side copy: skipped (%v)", err)
 		return 0, false, fuse.OK
@@ -523,6 +531,18 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 	return true
 }
 
+// canSignFilerCopy reports whether a server-side copy may be tried. A mount
+// with a filer token file but no filer signing key would send the filer HTTP
+// request unsigned: its token is a gRPC credential. That request is skipped, so
+// the copy streams through the chunk path instead of failing as ambiguous. A
+// mount without a token file keeps its behaviour, signed or not.
+func (wfs *WFS) canSignFilerCopy() bool {
+	return wfs.option == nil || wfs.option.FilerTokenSource == nil || len(wfs.option.FilerSigningKey) > 0
+}
+
+// filerCopyJWT signs the filer HTTP request of a server-side copy with the
+// filer HTTP key. A mount with only a filer token file holds no such key, so
+// it never tries a server-side copy; see canSignFilerCopy.
 func (wfs *WFS) filerCopyJWT() security.EncodedJwt {
 	if wfs.option == nil || len(wfs.option.FilerSigningKey) == 0 {
 		return ""

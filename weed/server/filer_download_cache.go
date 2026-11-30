@@ -17,7 +17,9 @@ import (
 type DownloadCacheOption struct {
 	DownloadCacheDir        string
 	DownloadCacheCapacityMB int64
-	DownloadSpoolDir        string
+	// DownloadCacheMinFreeSpace is a percentage like "1" or a size like "10GiB"; empty sets no floor.
+	DownloadCacheMinFreeSpace string
+	DownloadSpoolDir          string
 	// Staging budgets are shared by all downloads of this filer.
 	DownloadStagingMemoryThresholdMB int64
 	DownloadStagingMemoryMB          int64
@@ -37,6 +39,14 @@ func newFilerDownloadCache(option *FilerOption) (*filer.DownloadCache, func(), e
 	}
 	if option.DownloadStagingMemoryThresholdMB > option.DownloadStagingMemoryMB {
 		return nil, nil, fmt.Errorf("download staging memory threshold %d MB exceeds staging memory %d MB", option.DownloadStagingMemoryThresholdMB, option.DownloadStagingMemoryMB)
+	}
+	var minFreeSpace *util.MinFreeSpace
+	if option.DownloadCacheMinFreeSpace != "" {
+		parsed, err := util.ParseMinFreeSpace(option.DownloadCacheMinFreeSpace)
+		if err != nil {
+			return nil, nil, fmt.Errorf("download cache min free space %q: want a percentage like 1 or a size like 10GiB", option.DownloadCacheMinFreeSpace)
+		}
+		minFreeSpace = parsed
 	}
 	cache := &filer.DownloadCache{
 		SpoolDir:    option.DownloadSpoolDir,
@@ -72,7 +82,7 @@ func newFilerDownloadCache(option *FilerOption) (*filer.DownloadCache, func(), e
 			cache.SpoolDir = filepath.Join(dir, "staging")
 		}
 		if option.DownloadCacheCapacityMB > 0 {
-			cache.Cache = chunk_cache.NewTieredChunkCache(0, dir, option.DownloadCacheCapacityMB, 1024*1024)
+			cache.Cache = chunk_cache.NewTieredChunkCache(0, dir, option.DownloadCacheCapacityMB, 1024*1024, minFreeSpace)
 			if !cache.Cache.DiskCacheAvailable() {
 				closeCache()
 				return nil, nil, fmt.Errorf("cannot initialize download chunk cache in %s", dir)

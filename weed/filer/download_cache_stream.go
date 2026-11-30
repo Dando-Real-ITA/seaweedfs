@@ -42,10 +42,12 @@ func prepareCachedStreamContent(ctx context.Context, masterClient wdclient.HasLo
 	}, nil
 }
 
-// resolveChunkManifestCached is ResolveChunkManifest backed by a manifest cache, which may be nil.
+// resolveChunkManifestCached is ResolveChunkManifest for reads (cut to each
+// manifest's span) backed by a manifest cache, which may be nil.
 func resolveChunkManifestCached(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, cache *ChunkManifestCache) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
 	resolver := newChunkManifestResolver(ctx, lookupFileIdFn, nil, nil)
 	resolver.manifestCache = cache
+	resolver.cutToSpan = true
 	defer resolver.close()
 	return resolver.resolve(chunks, startOffset, stopOffset)
 }

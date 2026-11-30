@@ -3,13 +3,17 @@ package chunk_cache
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
+
+var errDiskSpaceLow = errors.New("chunk cache disk is at its minimum free space")
 
 // SetChunkFromReader inserts a complete decoded chunk without allocating the
 // whole chunk in RAM. The copy runs without the cache lock into a reserved
@@ -54,8 +58,18 @@ func (c *TieredChunkCache) reserve(fid *needle.FileId, size int64) (*ChunkCacheV
 		}
 	}
 	v := layer.diskCaches[0]
+	// Rebuilding the needle map from the .idx on restart treats offset 0 as a
+	// deletion, so no entry may start there.
+	if v.fileSize == 0 {
+		v.fileSize = int64(types.NeedlePaddingSize)
+	}
+	// Past the blocks the file holds, an entry takes new disk space, which must leave the floor free.
+	if !c.diskSpace.take(v.newSpaceFor(paddedSize)) {
+		return nil, 0, 0, errDiskSpaceLow
+	}
 	start := v.fileSize
 	v.fileSize += paddedSize
+	v.reserved = max(v.reserved, v.fileSize)
 	v.acquire()
 	return v, start, paddedSize, nil
 }
@@ -72,6 +86,7 @@ func (c *TieredChunkCache) publish(v *ChunkCacheVolume, key types.NeedleId, star
 	if err != nil && !v.retired && v.fileSize == start+padded {
 		v.fileSize = start
 		_ = v.DataBackend.Truncate(start)
+		v.measureReserved()
 	}
 	return err
 }
@@ -290,7 +305,7 @@ func (v *ChunkCacheVolume) writeEntryAt(start int64, r io.Reader, size, padded i
 		if err != nil {
 			return err
 		}
-		written, err := v.DataBackend.WriteAt(buf[:n], start+offset)
+		written, err := v.writeAt(buf[:n], start+offset)
 		if err != nil {
 			return err
 		}
@@ -304,11 +319,21 @@ func (v *ChunkCacheVolume) writeEntryAt(start int64, r io.Reader, size, padded i
 		return fmt.Errorf("cache entry exceeds expected size %d or did not finish: %v", size, err)
 	}
 	if padding := padded - size; padding > 0 {
-		if n, err := v.DataBackend.WriteAt(v.smallBuffer[:padding], start+size); err != nil {
+		if n, err := v.writeAt(v.smallBuffer[:padding], start+size); err != nil {
 			return err
 		} else if int64(n) != padding {
 			return io.ErrShortWrite
 		}
 	}
 	return nil
+}
+
+// writeAt bypasses DiskFile.WriteAt, whose size tracking is unsynchronized:
+// writers fill disjoint reserved ranges concurrently, and v.fileSize is the
+// authoritative size. The caller's reference keeps the file open.
+func (v *ChunkCacheVolume) writeAt(p []byte, off int64) (int, error) {
+	if df, ok := v.DataBackend.(*backend.DiskFile); ok && df.File != nil {
+		return df.File.WriteAt(p, off)
+	}
+	return v.DataBackend.WriteAt(p, off)
 }

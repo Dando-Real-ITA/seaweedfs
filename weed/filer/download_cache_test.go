@@ -34,7 +34,7 @@ func TestDownloadCacheReuseRangesAndConcurrentFetch(t *testing.T) {
 	defer srv.Close()
 	master := &testMasterClient{urls: map[string][]string{fid: {srv.URL + "/" + fid}}}
 	chunks := []*filer_pb.FileChunk{{FileId: fid, Size: uint64(len(payload))}}
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024)
+	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
 	defer cache.Shutdown()
 	options := &DownloadCache{Cache: cache, SpoolDir: t.TempDir(), SpoolBudget: NewChunkSpoolBudget(memoryThreshold, chunkSpoolMemoryLimit, chunkSpoolDiskLimit)}
 	var wg sync.WaitGroup
@@ -84,7 +84,7 @@ func TestDownloadCacheRangeFillsWholeChunkAndSkipsLookupOnHit(t *testing.T) {
 		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024)
+	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	options := &DownloadCache{Cache: cache}
 	chunks := []*filer_pb.FileChunk{{FileId: fid, Size: 10}}
@@ -133,7 +133,7 @@ func TestDownloadCacheMixedHitsAndMissInOneRange(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	defer srv.Close()
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 64, 1024*1024)
+	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 64, 1024*1024, nil)
 	defer cache.Shutdown()
 	for _, i := range []int{0, 2} {
 		if err := cache.SetChunkFromReader(fids[i], bytes.NewReader(payloads[i]), 10); err != nil {
@@ -170,7 +170,7 @@ func TestDownloadCacheEvictedAfterPrepareLooksUpLazily(t *testing.T) {
 	payload := []byte("0123456789")
 	srv := createTestServer(map[string][]byte{fid: payload})
 	defer srv.Close()
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024)
+	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	if err := cache.SetChunkFromReader(fid, bytes.NewReader(payload), 10); err != nil {
 		t.Fatal(err)
@@ -182,7 +182,7 @@ func TestDownloadCacheEvictedAfterPrepareLooksUpLazily(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate eviction between prepare and fetch.
-	options.Cache = chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024)
+	options.Cache = chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
 	defer options.Cache.Shutdown()
 	var got bytes.Buffer
 	if err := stream(&got); err != nil || got.String() != string(payload) {
@@ -215,7 +215,7 @@ func TestDownloadCacheReusesManifests(t *testing.T) {
 	}))
 	defer srv.Close()
 	master := &testMasterClient{urls: map[string][]string{dataFid: {srv.URL + "/" + dataFid}, manifestFid: {srv.URL + "/" + manifestFid}}}
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024)
+	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	options := &DownloadCache{Cache: cache, Manifests: NewChunkManifestCache(MaxMountChunkManifestCacheEntries, MaxMountChunkManifestCacheBytes)}
 	for i := 0; i < 2; i++ {
@@ -286,7 +286,7 @@ func TestDownloadCacheSkipsRetentionWhenCacheTooSmall(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 3<<20)
 	srv := createTestServer(map[string][]byte{fid: payload})
 	defer srv.Close()
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024)
+	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	master := &testMasterClient{urls: map[string][]string{fid: {srv.URL + "/" + fid}}}
 	stream, err := PrepareStreamContentWithPrefetch(t.Context(), master, noopJwt, []*filer_pb.FileChunk{{FileId: fid, Size: uint64(len(payload))}}, 5, 100, 0, 4, &DownloadCache{Cache: cache})

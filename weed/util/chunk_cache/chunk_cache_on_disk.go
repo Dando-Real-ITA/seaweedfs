@@ -31,14 +31,19 @@ type ChunkCacheVolume struct {
 	refs    atomic.Int32
 	retired bool
 	closed  chan struct{}
+	// reserved is how far into the .dat file the disk already holds blocks
+	// for it, preallocated or written; a write past it takes new disk space.
+	reserved int64
 }
 
-func LoadOrCreateChunkCacheVolume(fileName string, preallocate int64) (*ChunkCacheVolume, error) {
+// LoadOrCreateChunkCacheVolume opens the cache file fileName, which takes up
+// to sizeLimit bytes of chunks. Creating it reserves preallocate bytes of disk.
+func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit, preallocate int64) (*ChunkCacheVolume, error) {
 
 	v := &ChunkCacheVolume{
 		smallBuffer: make([]byte, types.NeedlePaddingSize),
 		fileName:    fileName,
-		sizeLimit:   preallocate,
+		sizeLimit:   sizeLimit,
 		closed:      make(chan struct{}),
 	}
 	v.refs.Store(1)
@@ -78,6 +83,7 @@ func LoadOrCreateChunkCacheVolume(fileName string, preallocate int64) (*ChunkCac
 		}
 		v.lastModTime = time.Now()
 	}
+	v.measureReserved()
 
 	if indexFile, err = os.OpenFile(v.fileName+".idx", os.O_RDWR|os.O_CREATE, 0644); err != nil {
 		return nil, fmt.Errorf("cannot write cache index %s.idx: %v", v.fileName, err)
@@ -140,7 +146,9 @@ func (v *ChunkCacheVolume) doReset() {
 
 func (v *ChunkCacheVolume) Reset() (*ChunkCacheVolume, error) {
 	v.doReset()
-	return LoadOrCreateChunkCacheVolume(v.fileName, v.sizeLimit)
+	// A reset reuses the truncated file and reserves nothing, so a rotation
+	// never preallocates past the disk's minimum free space.
+	return LoadOrCreateChunkCacheVolume(v.fileName, v.sizeLimit, 0)
 }
 
 // minFadviseSize is the minimum read size (in bytes) before we call fadvise
@@ -191,4 +199,23 @@ func (v *ChunkCacheVolume) GetNeedle(key types.NeedleId) ([]byte, error) {
 
 	v.dropReadCache(readOffset, int64(nv.Size))
 	return data, nil
+}
+
+// measureReserved reads how far into the .dat file the disk holds blocks.
+func (v *ChunkCacheVolume) measureReserved() {
+	v.reserved = 0
+	if diskFile, ok := v.DataBackend.(*backend.DiskFile); ok {
+		v.reserved = allocatedSize(diskFile.File)
+	}
+	v.reserved = max(v.reserved, v.fileSize)
+}
+
+// newSpaceFor is how much new disk space an entry of n bytes appended at the
+// end takes: what it writes past the blocks the file already holds.
+func (v *ChunkCacheVolume) newSpaceFor(n int64) int64 {
+	end := v.fileSize + n
+	if extra := end % types.NeedlePaddingSize; extra != 0 {
+		end += types.NeedlePaddingSize - extra
+	}
+	return max(0, end-v.reserved)
 }
