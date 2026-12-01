@@ -473,7 +473,7 @@ func (mc *MetaCache) FindEntry(ctx context.Context, fp util.FullPath) (entry *fi
 	if unversioned {
 		return entry, 0, nil
 	}
-	return entry, mc.entryVersionFloorLocked(fp, recordTsNs), nil
+	return entry, mc.entryVersionFloorLocked(fp, max(recordTsNs, entry.CommitTsNs)), nil
 }
 
 // entryVersionKeyPrefix namespaces per-entry version records apart from entry
@@ -647,8 +647,14 @@ func (mc *MetaCache) entryVersionBlocksLocked(ctx context.Context, fp util.FullP
 		// event can correct it.
 		return false
 	}
-	if !tombstone && !mc.entryExistsLocked(ctx, fp) {
+	entry, err := mc.localStore.FindEntry(ctx, fp)
+	live := err == nil && entry != nil && !isTtlExpired(entry)
+	if !tombstone && !live {
 		recordTsNs = 0
+	}
+	// A live entry reflects its own commit, even under an older listing floor.
+	if live && entry.CommitTsNs > recordTsNs {
+		recordTsNs = entry.CommitTsNs
 	}
 	floorTsNs := mc.entryVersionFloorLocked(fp, recordTsNs)
 	if removal && !tombstone {
@@ -1302,13 +1308,17 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	mc.Lock()
 	// Last-writer-wins per entry: an event at or below an entry's version is
 	// already reflected in it, and applying it would roll the entry back while
-	// the version keeps the newer claim. Each half is gated independently.
+	// the version keeps the newer claim. Each half is gated independently,
+	// except an in-place update: a reflected one must not remove its entry.
 	if resp.TsNs != 0 {
 		if oldPath != "" && mc.entryVersionBlocksLocked(ctx, oldPath, resp.TsNs, true) {
 			oldPath = ""
 		}
 		if newEntry != nil {
 			if mc.entryVersionBlocksLocked(ctx, newEntry.FullPath, resp.TsNs, false) {
+				if oldPath == newEntry.FullPath {
+					oldPath = ""
+				}
 				newEntry = nil
 			} else if mc.hardLinkVersionFloorLocked(ctx, newEntry.HardLinkId) > resp.TsNs {
 				// The group's shared content is newer than this event — the
