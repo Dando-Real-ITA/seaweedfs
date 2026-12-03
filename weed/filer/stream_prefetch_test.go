@@ -114,16 +114,16 @@ func makeChunksAndServer(t *testing.T, numChunks, chunkSize int) ([]*filer_pb.Fi
 	return chunks, masterClient, chunkData, func() { server.Close() }
 }
 
-// TestPrefetchInOrderDelivery verifies chunks are written to the output in correct file order
-func TestPrefetchInOrderDelivery(t *testing.T) {
+// TestDirectStreamInOrderDelivery verifies chunks are written in file order.
+func TestDirectStreamInOrderDelivery(t *testing.T) {
 	chunks, masterClient, chunkData, cleanup := makeChunksAndServer(t, 8, 4096)
 	defer cleanup()
 
 	totalSize := int64(8 * 4096)
 
-	streamFn, err := PrepareStreamContentWithPrefetch(
+	streamFn, err := PrepareStreamContentWithCache(
 		context.Background(), masterClient, noopJwt,
-		chunks, 0, totalSize, 0, 4,
+		chunks, 0, totalSize, 0,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -151,14 +151,13 @@ func TestPrefetchInOrderDelivery(t *testing.T) {
 	}
 }
 
-// TestPrefetchSingleChunk verifies the pipeline works with just one chunk
-func TestPrefetchSingleChunk(t *testing.T) {
+func TestDirectStreamSingleChunk(t *testing.T) {
 	chunks, masterClient, chunkData, cleanup := makeChunksAndServer(t, 1, 8192)
 	defer cleanup()
 
-	streamFn, err := PrepareStreamContentWithPrefetch(
+	streamFn, err := PrepareStreamContentWithCache(
 		context.Background(), masterClient, noopJwt,
-		chunks, 0, 8192, 0, 4,
+		chunks, 0, 8192, 0,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -175,16 +174,15 @@ func TestPrefetchSingleChunk(t *testing.T) {
 	}
 }
 
-// TestPrefetchFallbackToSequential verifies prefetch=1 falls back to sequential path
-func TestPrefetchFallbackToSequential(t *testing.T) {
+func TestDirectStreamMultipleChunks(t *testing.T) {
 	chunks, masterClient, chunkData, cleanup := makeChunksAndServer(t, 4, 1024)
 	defer cleanup()
 
 	totalSize := int64(4 * 1024)
 
-	streamFn, err := PrepareStreamContentWithPrefetch(
+	streamFn, err := PrepareStreamContentWithCache(
 		context.Background(), masterClient, noopJwt,
-		chunks, 0, totalSize, 0, 1, // prefetch=1 -> sequential
+		chunks, 0, totalSize, 0,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -211,8 +209,7 @@ func TestPrefetchFallbackToSequential(t *testing.T) {
 	}
 }
 
-// TestPrefetchContextCancellation verifies all goroutines clean up on cancellation
-func TestPrefetchContextCancellation(t *testing.T) {
+func TestDirectStreamContextCancellation(t *testing.T) {
 	// Use a slow server so cancellation happens mid-stream
 	var requestCount int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -242,9 +239,9 @@ func TestPrefetchContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	streamFn, err := PrepareStreamContentWithPrefetch(
+	streamFn, err := PrepareStreamContentWithCache(
 		ctx, masterClient, noopJwt,
-		chunks, 0, int64(numChunks*1024), 0, 4,
+		chunks, 0, int64(numChunks*1024), 0,
 	)
 	if err != nil {
 		// URL resolution may fail due to cancellation — that's expected
@@ -263,8 +260,7 @@ func TestPrefetchContextCancellation(t *testing.T) {
 	}
 }
 
-// TestPrefetchRangeRequest verifies prefetch works with offset/size subset
-func TestPrefetchRangeRequest(t *testing.T) {
+func TestDirectStreamRangeRequest(t *testing.T) {
 	chunks, masterClient, chunkData, cleanup := makeChunksAndServer(t, 8, 4096)
 	defer cleanup()
 
@@ -272,9 +268,9 @@ func TestPrefetchRangeRequest(t *testing.T) {
 	offset := int64(2 * 4096)
 	size := int64(4 * 4096)
 
-	streamFn, err := PrepareStreamContentWithPrefetch(
+	streamFn, err := PrepareStreamContentWithCache(
 		context.Background(), masterClient, noopJwt,
-		chunks, offset, size, 0, 4,
+		chunks, offset, size, 0,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -302,17 +298,15 @@ func TestPrefetchRangeRequest(t *testing.T) {
 	}
 }
 
-// TestPrefetchLargePrefetchCount verifies prefetch > numChunks is handled gracefully
-func TestPrefetchLargePrefetchCount(t *testing.T) {
+func TestDirectStreamLargeChunkCount(t *testing.T) {
 	chunks, masterClient, _, cleanup := makeChunksAndServer(t, 3, 1024)
 	defer cleanup()
 
 	totalSize := int64(3 * 1024)
 
-	// prefetch=10 but only 3 chunks — should work fine
-	streamFn, err := PrepareStreamContentWithPrefetch(
+	streamFn, err := PrepareStreamContentWithCache(
 		context.Background(), masterClient, noopJwt,
-		chunks, 0, totalSize, 0, 10,
+		chunks, 0, totalSize, 0,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -328,8 +322,7 @@ func TestPrefetchLargePrefetchCount(t *testing.T) {
 	}
 }
 
-// TestPrefetchConcurrentDownloads verifies multiple concurrent prefetch streams
-func TestPrefetchConcurrentDownloads(t *testing.T) {
+func TestDirectStreamConcurrentDownloads(t *testing.T) {
 	chunks, masterClient, _, cleanup := makeChunksAndServer(t, 8, 2048)
 	defer cleanup()
 
@@ -342,9 +335,9 @@ func TestPrefetchConcurrentDownloads(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			streamFn, err := PrepareStreamContentWithPrefetch(
+			streamFn, err := PrepareStreamContentWithCache(
 				context.Background(), masterClient, noopJwt,
-				chunks, 0, totalSize, 0, 4,
+				chunks, 0, totalSize, 0,
 			)
 			if err != nil {
 				errors <- err

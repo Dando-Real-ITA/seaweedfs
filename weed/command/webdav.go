@@ -25,19 +25,20 @@ var (
 )
 
 type WebDavOption struct {
-	filer          *string
-	ipBind         *string
-	filerRootPath  *string
-	port           *int
-	collection     *string
-	replication    *string
-	disk           *string
-	tlsPrivateKey  *string
-	tlsCertificate *string
-	cacheDir       *string
-	cacheSizeMB    *int64
-	maxMB          *int
-	idleTimeout    *int
+	filer              *string
+	ipBind             *string
+	filerRootPath      *string
+	port               *int
+	collection         *string
+	replication        *string
+	disk               *string
+	tlsPrivateKey      *string
+	tlsCertificate     *string
+	cacheDir           *string
+	cacheSizeMB        *int64
+	cacheMemoryEntries *int64
+	maxMB              *int
+	idleTimeout        *int
 	// shutdownCtx, when non-nil, tells startWebDav to gracefully shut down the
 	// HTTP server once the ctx is cancelled. Used by weed mini; nil for
 	// standalone weed webdav.
@@ -56,6 +57,7 @@ func init() {
 	webDavStandaloneOptions.tlsCertificate = cmdWebDav.Flag.String("cert.file", "", "path to the TLS certificate file")
 	webDavStandaloneOptions.cacheDir = cmdWebDav.Flag.String("cacheDir", os.TempDir(), "local cache directory for file chunks")
 	webDavStandaloneOptions.cacheSizeMB = cmdWebDav.Flag.Int64("cacheCapacityMB", 0, "local cache capacity in MB")
+	webDavStandaloneOptions.cacheMemoryEntries = cmdWebDav.Flag.Int64("cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small file chunks kept in memory (0 disables memory caching)")
 	webDavStandaloneOptions.maxMB = cmdWebDav.Flag.Int("maxMB", 4, "split files larger than the limit")
 	webDavStandaloneOptions.filerRootPath = cmdWebDav.Flag.String("filer.path", "/", "use this remote path from filer server")
 	webDavStandaloneOptions.idleTimeout = cmdWebDav.Flag.Int("idleTimeout", 10, "connection idle seconds")
@@ -138,19 +140,20 @@ func (wo *WebDavOption) startWebDav() bool {
 	adoptFilerDigest(*wo.filer, digest)
 
 	ws, webdavServer_err := weed_server.NewWebDavServer(&weed_server.WebDavOption{
-		Filer:          filerAddress,
-		FilerRootPath:  *wo.filerRootPath,
-		GrpcDialOption: grpcDialOption,
-		Collection:     *wo.collection,
-		Replication:    *wo.replication,
-		DiskType:       *wo.disk,
-		Uid:            uid,
-		Gid:            gid,
-		Cipher:         cipher,
-		CacheDir:       *wo.cacheDir,
-		CacheSizeMB:    *wo.cacheSizeMB,
-		MaxMB:          *wo.maxMB,
-		BasicAuth:      basicAuth,
+		Filer:              filerAddress,
+		FilerRootPath:      *wo.filerRootPath,
+		GrpcDialOption:     grpcDialOption,
+		Collection:         *wo.collection,
+		Replication:        *wo.replication,
+		DiskType:           *wo.disk,
+		Uid:                uid,
+		Gid:                gid,
+		Cipher:             cipher,
+		CacheDir:           *wo.cacheDir,
+		CacheSizeMB:        *wo.cacheSizeMB,
+		CacheMemoryEntries: *wo.cacheMemoryEntries,
+		MaxMB:              *wo.maxMB,
+		BasicAuth:          basicAuth,
 	})
 	if webdavServer_err != nil {
 		glog.Fatalf("WebDav Server startup error: %v", webdavServer_err)

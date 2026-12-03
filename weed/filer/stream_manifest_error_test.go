@@ -20,7 +20,7 @@ func TestPrepareStreamContent_ManifestResolveFailure(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "fail to read manifest")
 
-	_, err = PrepareStreamContentWithPrefetch(context.Background(), master, noopJwt, chunks, 0, 1<<20, 0, 4)
+	_, err = PrepareStreamContentWithCache(context.Background(), master, noopJwt, chunks, 0, 1<<20, 0)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "fail to read manifest")
 }

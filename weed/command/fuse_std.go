@@ -191,6 +191,12 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("cacheCapacityMB: %s", err))
 			}
+		case "cacheInMemoryEntries":
+			if parsed, err := strconv.ParseInt(parameter.value, 0, 64); err == nil {
+				mountOptions.cacheMemoryEntries = &parsed
+			} else {
+				panic(fmt.Errorf("cacheInMemoryEntries: %s", err))
+			}
 		case "cacheDirWrite":
 			mountOptions.cacheDirForWrite = &parameter.value
 		case "cacheMinFreeSpace":

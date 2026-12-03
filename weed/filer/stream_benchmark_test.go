@@ -95,16 +95,11 @@ type benchmarkConfig struct {
 	numChunks int
 	chunkSize int
 	latency   time.Duration
-	prefetch  int // 0 = sequential
 }
 
 func (c benchmarkConfig) name() string {
-	name := fmt.Sprintf("chunks=%d/size=%dKB/latency=%dms",
+	return fmt.Sprintf("chunks=%d/size=%dKB/latency=%dms",
 		c.numChunks, c.chunkSize/1024, c.latency.Milliseconds())
-	if c.prefetch > 0 {
-		name += fmt.Sprintf("/prefetch=%d", c.prefetch)
-	}
-	return name
 }
 
 // setupBenchmark creates mock infrastructure and returns chunks, master client, and cleanup func
@@ -229,8 +224,7 @@ func BenchmarkStreamSequentialVerify(b *testing.B) {
 	}
 }
 
-// runPrefetchBenchmark runs the new prefetch streaming path
-func runPrefetchBenchmark(b *testing.B, cfg benchmarkConfig) {
+func runDirectStreamBenchmark(b *testing.B, cfg benchmarkConfig) {
 	chunks, masterClient, cleanup := setupBenchmark(b, cfg)
 	defer cleanup()
 
@@ -240,7 +234,7 @@ func runPrefetchBenchmark(b *testing.B, cfg benchmarkConfig) {
 	b.SetBytes(totalSize)
 
 	for i := 0; i < b.N; i++ {
-		streamFn, err := PrepareStreamContentWithPrefetch(
+		streamFn, err := PrepareStreamContentWithCache(
 			context.Background(),
 			masterClient,
 			noopJwtFunc,
@@ -248,7 +242,6 @@ func runPrefetchBenchmark(b *testing.B, cfg benchmarkConfig) {
 			0,
 			totalSize,
 			0, // no throttle
-			cfg.prefetch,
 		)
 		if err != nil {
 			b.Fatal(err)
@@ -259,40 +252,31 @@ func runPrefetchBenchmark(b *testing.B, cfg benchmarkConfig) {
 	}
 }
 
-// BenchmarkStreamPrefetch benchmarks the new prefetch streaming path.
-// Compare against BenchmarkStreamSequential for the AFTER measurement.
-func BenchmarkStreamPrefetch(b *testing.B) {
+func BenchmarkStreamDirect(b *testing.B) {
 	configs := []benchmarkConfig{
-		// Pure throughput (no latency) — should be similar to sequential
-		{numChunks: 16, chunkSize: 64 * 1024, latency: 0, prefetch: 4},
-		{numChunks: 64, chunkSize: 64 * 1024, latency: 0, prefetch: 4},
-		// Moderate latency — prefetch should eliminate most RTT overhead
-		{numChunks: 16, chunkSize: 64 * 1024, latency: 5 * time.Millisecond, prefetch: 4},
-		{numChunks: 64, chunkSize: 64 * 1024, latency: 5 * time.Millisecond, prefetch: 4},
-		// High latency — most benefit from prefetch
-		{numChunks: 16, chunkSize: 64 * 1024, latency: 20 * time.Millisecond, prefetch: 4},
-		{numChunks: 64, chunkSize: 64 * 1024, latency: 10 * time.Millisecond, prefetch: 4},
-		// Vary prefetch count with moderate latency
-		{numChunks: 64, chunkSize: 64 * 1024, latency: 5 * time.Millisecond, prefetch: 2},
-		{numChunks: 64, chunkSize: 64 * 1024, latency: 5 * time.Millisecond, prefetch: 8},
+		{numChunks: 16, chunkSize: 64 * 1024},
+		{numChunks: 64, chunkSize: 64 * 1024},
+		{numChunks: 16, chunkSize: 64 * 1024, latency: 5 * time.Millisecond},
+		{numChunks: 64, chunkSize: 64 * 1024, latency: 5 * time.Millisecond},
+		{numChunks: 16, chunkSize: 64 * 1024, latency: 20 * time.Millisecond},
+		{numChunks: 64, chunkSize: 64 * 1024, latency: 10 * time.Millisecond},
 	}
 
 	for _, cfg := range configs {
 		b.Run(cfg.name(), func(b *testing.B) {
-			runPrefetchBenchmark(b, cfg)
+			runDirectStreamBenchmark(b, cfg)
 		})
 	}
 }
 
-// BenchmarkStreamPrefetchVerify verifies data integrity through the prefetch pipeline.
-func BenchmarkStreamPrefetchVerify(b *testing.B) {
-	cfg := benchmarkConfig{numChunks: 4, chunkSize: 1024, latency: 0, prefetch: 4}
+func BenchmarkStreamDirectVerify(b *testing.B) {
+	cfg := benchmarkConfig{numChunks: 4, chunkSize: 1024}
 	chunks, masterClient, cleanup := setupBenchmark(b, cfg)
 	defer cleanup()
 
 	totalSize := int64(cfg.numChunks * cfg.chunkSize)
 
-	streamFn, err := PrepareStreamContentWithPrefetch(
+	streamFn, err := PrepareStreamContentWithCache(
 		context.Background(),
 		masterClient,
 		noopJwtFunc,
@@ -300,7 +284,6 @@ func BenchmarkStreamPrefetchVerify(b *testing.B) {
 		0,
 		totalSize,
 		0,
-		cfg.prefetch,
 	)
 	if err != nil {
 		b.Fatal(err)

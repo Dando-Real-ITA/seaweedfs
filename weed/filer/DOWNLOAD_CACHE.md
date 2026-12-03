@@ -9,11 +9,15 @@ files.
 | --- | --- | --- |
 | `-cacheDir` | empty | Parent directory for reusable download chunks. Empty disables retention. |
 | `-cacheCapacityMB` | `16384` | Retained disk-cache capacity in MiB when `cacheDir` is set. Zero disables retention. |
+| `-cacheInMemoryEntries` | `256` | Maximum small chunks kept in the memory tier. Zero disables memory caching. |
 | `-cacheMinFreeSpace` | `1` | Percentage or explicit size of disk space the cache keeps free. |
 | `-cacheFillWorkers` | `32` | Concurrent detached whole-chunk cache fills. |
 | `-cacheFillQueueSize` | `1024` | Maximum queued cache fills; excess fills are skipped. |
 
 For `weed server`, prefix these options with `filer.` (for example `-filer.cacheDir`). These options apply only to the filer's HTTP chunk-backed downloads.
+
+The memory tier holds chunks up to 1 MiB, with the configured entry limit; larger chunks remain streamed to disk.
+The in-memory tier is independent of the segmented-FIFO disk eviction policy.
 
 The filer creates a stable identity-specific subdirectory under `cacheDir` and locks it against another process using the same filer identity. Separate filers can use the same
 parent directory. Retained entries survive a normal filer restart; they are discarded when the filer runs a different SeaweedFS version.

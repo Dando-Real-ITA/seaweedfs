@@ -18,6 +18,15 @@ func TestConfigureMountMemory(t *testing.T) {
 	}
 }
 
+func TestConfigureMountCacheMemoryEntries(t *testing.T) {
+	for _, entries := range []int64{-1, 0, 1, defaultChunkCacheMemoryEntries} {
+		err := configureMountMemory(&MountOptions{cacheMemoryEntries: &entries})
+		if (err == nil) != (entries >= 0) {
+			t.Errorf("entries=%d: err=%v", entries, err)
+		}
+	}
+}
+
 func TestConfigureMountMemoryRuntimeLimit(t *testing.T) {
 	previous := debug.SetMemoryLimit(512 << 20)
 	defer debug.SetMemoryLimit(previous)

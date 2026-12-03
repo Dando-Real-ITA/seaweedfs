@@ -16,76 +16,37 @@ import (
 
 func TestChunkFetchRetriesSingleVolume(t *testing.T) {
 	util_http.InitGlobalHttpClient()
-	for _, failure := range []string{"short", "truncated", "server error", "oversized"} {
-		for _, spooled := range []bool{false, true} {
-			if failure == "oversized" && !spooled {
-				continue
+	for _, failure := range []string{"short", "truncated", "server error"} {
+		t.Run(failure, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 {
+					switch failure {
+					case "server error":
+						http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+					case "truncated":
+						w.Header().Set("Content-Length", "10")
+						_, _ = io.WriteString(w, "012")
+					default:
+						_, _ = io.WriteString(w, "012")
+					}
+					return
+				}
+				w.Header().Set("Range", r.Header.Get("Range"))
+				_, _ = io.WriteString(w, "0123456789")
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			var output bytes.Buffer
+			n, err := retriedStreamFetchChunkData(ctx, &output, []string{srv.URL}, "", nil, false, true, 0, 10, nil)
+			if err != nil || n != 10 || attempts.Load() != 2 {
+				t.Fatalf("written=%d attempts=%d err=%v", n, attempts.Load(), err)
 			}
-			name := failure
-			if spooled {
-				name += "/spooled"
+			if output.String() != "0123456789" {
+				t.Fatalf("duplicate or failed-attempt bytes: %q", output.String())
 			}
-			t.Run(name, func(t *testing.T) {
-				var attempts atomic.Int32
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if attempts.Add(1) == 1 {
-						switch failure {
-						case "server error":
-							http.Error(w, "temporary failure", http.StatusServiceUnavailable)
-						case "oversized":
-							_, _ = io.WriteString(w, "bad response longer than ten bytes")
-						default:
-							if failure == "truncated" {
-								w.Header().Set("Content-Length", "10")
-							}
-							prefix := "012"
-							if spooled {
-								prefix = "BAD" // must be discarded, not mixed into the retry
-							}
-							_, _ = io.WriteString(w, prefix)
-						}
-						return
-					}
-					_, _ = io.WriteString(w, "0123456789")
-				}))
-				defer srv.Close()
-				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-				defer cancel()
-				var output bytes.Buffer
-				// Hide the buffer's reset capability to exercise the live-stream
-				// prefix-skipping path as well as transactional spool retries.
-				var dst io.Writer = struct{ io.Writer }{&output}
-				var spool *chunkSpool
-				if spooled {
-					var err error
-					spool, err = defaultChunkSpoolBudget.newSpool(ctx, 10, "")
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer spool.close()
-					dst = spool
-				}
-				wantAttempts, want := int32(2), "0123456789"
-				if failure == "oversized" {
-					// a needle outlives a mount truncate of its chunk
-					wantAttempts, want = 1, "bad respon"
-				}
-				n, err := retriedStreamFetchChunkData(ctx, dst, []string{srv.URL}, "", nil, false, true, 0, 10, nil)
-				if err != nil || n != 10 || attempts.Load() != wantAttempts {
-					t.Fatalf("written=%d attempts=%d err=%v", n, attempts.Load(), err)
-				}
-				if spooled {
-					r, err := spool.reader()
-					if err != nil {
-						t.Fatal(err)
-					}
-					_, _ = io.Copy(&output, r)
-				}
-				if output.String() != want {
-					t.Fatalf("duplicate or failed-attempt bytes: %q", output.String())
-				}
-			})
-		}
+		})
 	}
 }
 
@@ -137,5 +98,25 @@ func TestChunkFetchRetriesReplicaBeforeBackoff(t *testing.T) {
 	n, err := retriedStreamFetchChunkData(t.Context(), &output, []string{bad.URL, good.URL}, "", nil, false, true, 0, 10, nil)
 	if err != nil || n != 10 || output.String() != "0123456789" || first.Load() != 1 || second.Load() != 1 {
 		t.Fatalf("written=%d body=%q requests=%d/%d err=%v", n, output.String(), first.Load(), second.Load(), err)
+	}
+}
+
+func TestChunkFetchDoesNotRetryPublishedPrefix(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		if attempts.Add(1) == 1 {
+			_, _ = io.WriteString(w, "BAD")
+		} else {
+			_, _ = io.WriteString(w, "0123456789")
+		}
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	writer := struct{ io.Writer }{&out}
+	n, err := retriedStreamFetchChunkData(t.Context(), writer, []string{srv.URL}, "", nil, false, true, 0, 10, nil)
+	if err == nil || n != 3 || out.String() != "BAD" || attempts.Load() != 1 {
+		t.Fatalf("written=%d body=%q attempts=%d err=%v", n, out.String(), attempts.Load(), err)
 	}
 }

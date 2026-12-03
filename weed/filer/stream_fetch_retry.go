@@ -15,7 +15,7 @@ import (
 
 // fetchChunkDataWithRetry retries upstream failures across replicas and, with
 // backoff, the same volume. Buffered destinations discard partial attempts;
-// live streams skip the prefix already published. Refresh locations at most
+// live streams cannot retry after publishing bytes. Refresh locations at most
 // once per call.
 func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings []string, jwt string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
 
@@ -46,20 +46,11 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 			default:
 			}
 
-			// A spool has not published any data yet. Discard failed attempts
-			// instead of mixing their partial bytes with the next response.
-			if spool, ok := writer.(*chunkSpool); ok {
-				if resetErr := spool.reset(); resetErr != nil {
-					return int64(totalWritten), &chunkWriteError{resetErr}
-				}
-				totalWritten = 0
-			} else if buffered {
-				// Manifest buffers must not retain an invalid partial prefix
-				// when retrying against a repaired or relocated source.
+			// Buffered manifest destinations discard partial attempts before retrying.
+			if buffered {
 				buffer.Truncate(initialBufferSize)
 				totalWritten = 0
 			}
-			var localProcessed int
 			var writeErr error
 			shouldRetry, err = util_http.ReadUrlAsStreamWithError(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, cipherKey, isGzipped, isFullChunk, offset, size, func(data []byte) error {
 				// Check for context cancellation during data processing
@@ -70,18 +61,8 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 				default:
 				}
 
-				if totalWritten > localProcessed {
-					toBeSkipped := totalWritten - localProcessed
-					if len(data) <= toBeSkipped {
-						localProcessed += len(data)
-						return nil // skip if already processed
-					}
-					data = data[toBeSkipped:]
-					localProcessed += toBeSkipped
-				}
 				var writtenCount int
 				writtenCount, writeErr = writer.Write(data)
-				localProcessed += writtenCount
 				totalWritten += writtenCount
 				if writeErr == nil && writtenCount != len(data) {
 					writeErr = io.ErrShortWrite
@@ -96,6 +77,9 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 					refreshUrls()
 				}
 				return int64(totalWritten), nil
+			}
+			if !buffered && totalWritten > 0 {
+				return int64(totalWritten), err
 			}
 			if !shouldRetry {
 				return int64(totalWritten), err

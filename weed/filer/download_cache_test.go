@@ -587,7 +587,7 @@ func TestDownloadCacheDamagedEntryFallback(t *testing.T) {
 	for _, bytesLeft := range []int{0, 3} {
 		t.Run(fmt.Sprint(bytesLeft), func(t *testing.T) {
 			dir := t.TempDir()
-			cache := chunk_cache.NewTieredChunkCache(16, dir, 32, 1024*1024, nil)
+			cache := chunk_cache.NewTieredChunkCache(0, dir, 32, 1024*1024, nil)
 			defer cache.Shutdown()
 			if err := cache.SetChunkFromReader(fid, bytes.NewReader(payload), int64(len(payload))); err != nil {
 				t.Fatal(err)
