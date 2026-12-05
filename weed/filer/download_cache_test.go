@@ -222,13 +222,14 @@ func TestDownloadCacheSnapshotRemembersFirstCheck(t *testing.T) {
 		t.Fatalf("snapshot after cache fill: hits=%d misses=%d, want 0, 1", snapshot.Hits, snapshot.Misses)
 	}
 
+	// encrypted chunks are retained decrypted, so they count like any other
 	var encrypted DownloadCacheSnapshot
 	chunks[0].CipherKey = []byte("key")
 	if _, err := PrepareStreamContentWithCacheSnapshot(t.Context(), master, noopJwt, chunks, 0, 10, 0, options, &encrypted); err != nil {
 		t.Fatal(err)
 	}
-	if encrypted.Hits != 0 || encrypted.Misses != 1 {
-		t.Fatalf("encrypted snapshot hits=%d misses=%d, want 0, 1", encrypted.Hits, encrypted.Misses)
+	if encrypted.Hits != 1 || encrypted.Misses != 0 {
+		t.Fatalf("encrypted snapshot hits=%d misses=%d, want 1, 0", encrypted.Hits, encrypted.Misses)
 	}
 }
 
@@ -303,7 +304,7 @@ func TestDownloadCacheReusesManifests(t *testing.T) {
 	}
 }
 
-func TestDownloadCacheFillDoesNotBlockForegroundMiss(t *testing.T) {
+func TestDownloadCacheFillWaitIsBounded(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	const fid = "1,0000000100000001"
 	payload := []byte("0123456789")
@@ -324,7 +325,7 @@ func TestDownloadCacheFillDoesNotBlockForegroundMiss(t *testing.T) {
 
 	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
-	options := &DownloadCache{Cache: cache, FillConcurrency: 1, FillQueueSize: 1}
+	options := &DownloadCache{Cache: cache, FillConcurrency: 1, FillQueueSize: 1, FillWait: 50 * time.Millisecond}
 	defer options.Close()
 	defer close(releaseFill)
 	master := &testMasterClient{urls: map[string][]string{fid: {srv.URL + "/" + fid}}}
@@ -368,7 +369,7 @@ func TestDownloadCacheFillDoesNotBlockForegroundMiss(t *testing.T) {
 			t.Fatalf("concurrent miss=%q err=%v", result.data, result.err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("foreground miss waited for background fill")
+		t.Fatal("foreground miss waited past FillWait for a stuck fill")
 	}
 }
 
@@ -378,7 +379,7 @@ func TestDownloadCacheRejectsFillAfterClose(t *testing.T) {
 	options := &DownloadCache{Cache: cache}
 	options.Close()
 	cv := &ChunkView{FileId: "1,0000000100000001", ChunkSize: 10}
-	if options.TryFillAsync(cv, []string{"http://unused"}, noopJwt, &testMasterClient{}, nil) {
+	if options.TryFillAsync(cv, []string{"http://unused"}, ChunkSource{LookupFn: (&testMasterClient{}).GetLookupFileIdFunction(), JwtFunc: noopJwt}) {
 		t.Fatal("closed cache accepted fill")
 	}
 	if options.fillQueue != nil {
@@ -389,8 +390,10 @@ func TestDownloadCacheRejectsFillAfterClose(t *testing.T) {
 func TestDownloadCacheFillDeadline(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	started := make(chan struct{})
+	var startOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(started)
+		// a stalled body is asked again, so the handler can run more than once
+		startOnce.Do(func() { close(started) })
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
@@ -402,12 +405,7 @@ func TestDownloadCacheFillDeadline(t *testing.T) {
 	defer options.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	task := cacheFillTask{
-		chunkView:    ChunkView{FileId: "1,0000000100000001", ChunkSize: 10},
-		urls:         []string{srv.URL},
-		jwtFunc:      noopJwt,
-		masterClient: &testMasterClient{},
-	}
+	task := newCacheFill(&ChunkView{FileId: "1,0000000100000001", ChunkSize: 10}, []string{srv.URL}, ChunkSource{JwtFunc: noopJwt})
 	done := make(chan struct{})
 	go func() { options.fillChunk(ctx, task); close(done) }()
 	select {
@@ -498,8 +496,12 @@ func TestDownloadCacheFailedFillDoesNotPublish(t *testing.T) {
 	const fid = "1,0000000100000001"
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// a truncated answer, then the resumed range is gone
+		if attempts.Add(1) > 1 {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Length", "10")
-		attempts.Add(1)
 		_, _ = io.WriteString(w, "BAD")
 	}))
 	defer srv.Close()
@@ -508,7 +510,7 @@ func TestDownloadCacheFailedFillDoesNotPublish(t *testing.T) {
 	options := &DownloadCache{Cache: cache}
 	defer options.Close()
 	cv := &ChunkView{FileId: fid, ChunkSize: 10}
-	if !options.TryFillAsync(cv, []string{srv.URL}, noopJwt, &testMasterClient{}, nil) {
+	if !options.TryFillAsync(cv, []string{srv.URL}, ChunkSource{LookupFn: (&testMasterClient{}).GetLookupFileIdFunction(), JwtFunc: noopJwt}) {
 		t.Fatal("fill not queued")
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -524,7 +526,7 @@ func TestDownloadCacheFailedFillDoesNotPublish(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if attempts.Load() != 1 || cache.HasChunk(fid, 10) {
+	if attempts.Load() != 2 || cache.HasChunk(fid, 10) {
 		t.Fatalf("attempts=%d cached=%v", attempts.Load(), cache.HasChunk(fid, 10))
 	}
 }
@@ -532,8 +534,10 @@ func TestDownloadCacheFailedFillDoesNotPublish(t *testing.T) {
 func TestDownloadCacheFillQueueAndShutdown(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	started := make(chan struct{})
+	var startOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(started)
+		// a stalled body is asked again, so the handler can run more than once
+		startOnce.Do(func() { close(started) })
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
@@ -545,7 +549,7 @@ func TestDownloadCacheFillQueueAndShutdown(t *testing.T) {
 	defer options.Close()
 	master := &testMasterClient{}
 	fill := func(fid string) bool {
-		return options.TryFillAsync(&ChunkView{FileId: fid, ChunkSize: 10}, []string{srv.URL}, noopJwt, master, nil)
+		return options.TryFillAsync(&ChunkView{FileId: fid, ChunkSize: 10}, []string{srv.URL}, ChunkSource{LookupFn: master.GetLookupFileIdFunction(), JwtFunc: noopJwt})
 	}
 	if !fill("1,0000000100000001") {
 		t.Fatal("first fill rejected")

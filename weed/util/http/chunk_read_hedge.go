@@ -217,6 +217,7 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 		stopAsking bool
 		finalErr   error
 		throttled  error // a hedge's server was too busy to serve it
+		otherErr   error // a location that failed other than with a 404
 	)
 
 	// destination is where a new request reads: the caller's buffer when no
@@ -445,6 +446,7 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 					if throttled == nil {
 						throttled = r.err
 					}
+					otherErr = r.err
 					askNext()
 					continue
 				}
@@ -456,6 +458,9 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 			}
 			failed = true
 			err, retryable = r.err, true
+			if !errors.Is(r.err, ErrNotFound) {
+				otherErr = r.err
+			}
 			glog.V(0).InfofCtx(ctx, "read %s failed, err: %v", a.url, r.err)
 			askNext()
 		}
@@ -467,5 +472,33 @@ func hedgedChunkPass(ctx context.Context, urls []string, buffer []byte, hedging 
 	if err == nil && throttled != nil {
 		return 0, failed, false, throttled
 	}
-	return 0, failed, retryable, err
+	// a 404 from one location while another failed differently does not
+	// mean the chunk is gone
+	return 0, failed, retryable, NotFoundEverywhere(err, otherErr)
 }
+
+// ChunkProgress is what a streaming chunk read reports while it runs, for
+// callers outside this package that hedge their own reads.
+type ChunkProgress = chunkProgress
+
+// Answered reports whether the response headers arrived.
+func (p *chunkProgress) Answered() bool { return p.answered.Load() }
+
+// LastArrival is when the response headers or body last arrived.
+func (p *chunkProgress) LastArrival() time.Time { return time.Unix(0, p.lastArrival.Load()) }
+
+// MaxChunkReadHedges caps the extra requests a single chunk read can make.
+const MaxChunkReadHedges = maxHedgesPerRead
+
+// ChunkReadHedgeDelays returns how long a location may be quiet before its
+// response headers, and after them, before a chunk read is hedged.
+func ChunkReadHedgeDelays() (answer, stall time.Duration) {
+	return chunkReadAnswerDelay, chunkReadStallDelay
+}
+
+// EarnChunkReadHedge adds one read's share to the hedge budget shared with
+// RetriedFetchChunkData; call it once per chunk read.
+func EarnChunkReadHedge() { earnHedgeToken() }
+
+// SpendChunkReadHedge takes the budget for one hedge, or reports there is none.
+func SpendChunkReadHedge() bool { return spendHedgeToken() }

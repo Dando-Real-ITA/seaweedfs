@@ -186,6 +186,9 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 		fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
 		var resolveManifestErr error
 		fh.entryChunkGroup, resolveManifestErr = filer.NewChunkGroup(fh.wfs.LookupFn(), fh.wfs.chunkCache, entry.Chunks, fh.wfs.option.ConcurrentReaders, fh.wfs.CacheInvalidator(), fh.wfs.manifestCache, fh.wfs.readerCacheBudget)
+		if fh.entryChunkGroup != nil {
+			fh.entryChunkGroup.SetDownloadCache(fh.wfs.downloadCache)
+		}
 		if resolveManifestErr != nil {
 			glog.Warningf("failed to resolve manifest chunks in %+v", filer_pb.ScrubCipherKeys(entry))
 		}

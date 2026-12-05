@@ -28,7 +28,7 @@ const fetchChunkStreamSize = 1 * 1024 * 1024
 // claim 1 TiB and OOM the server. 64 MiB is well above any realistic
 // chunk (SeaweedFS defaults to 16 MiB, filer manifests cap at 32 MiB);
 // anything larger is treated as invalid input.
-const maxFetchChunkBytes = 64 * 1024 * 1024
+const maxFetchChunkBytes = 256 * 1024 * 1024
 
 // PeerGrpcServer is the single mount-to-mount gRPC endpoint. It serves:
 //   - ChunkAnnounce / ChunkLookup — the tier-2 directory RPCs, populated

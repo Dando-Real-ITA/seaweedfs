@@ -64,6 +64,11 @@ type Option struct {
 	CacheDirForRead    string
 	CacheSizeMBForRead int64
 	CacheMemoryEntries int64
+	// CacheFillWorkers, CacheFillQueueSize and CacheFillWait configure the
+	// fills of whole chunks into the read cache; zero values use defaults.
+	CacheFillWorkers   int
+	CacheFillQueueSize int
+	CacheFillWait      time.Duration
 	// CacheMinFreeSpace is the free space the chunk cache leaves on the disk
 	// holding CacheDirForRead; nil leaves the cache its full size.
 	CacheMinFreeSpace  *util.MinFreeSpace
@@ -179,6 +184,7 @@ type WFS struct {
 	metaCache             *meta_cache.MetaCache
 	stats                 statsCache
 	chunkCache            *chunk_cache.TieredChunkCache
+	downloadCache         *filer.DownloadCache
 	readerCacheBudget     *filer.ReaderCacheBudget
 	manifestCache         *filer.ChunkManifestCache
 	writeBufferAccountant *page_writer.WriteBufferAccountant
@@ -367,6 +373,12 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	wfs.option.setupUniqueCacheDirectory()
 	if option.CacheSizeMBForRead > 0 {
 		wfs.chunkCache = chunk_cache.NewTieredChunkCache(option.CacheMemoryEntries, option.getUniqueCacheDirForRead(), option.CacheSizeMBForRead, 1024*1024, option.CacheMinFreeSpace)
+		wfs.downloadCache = &filer.DownloadCache{
+			Cache:           wfs.chunkCache,
+			FillConcurrency: option.CacheFillWorkers,
+			FillQueueSize:   option.CacheFillQueueSize,
+			FillWait:        option.CacheFillWait,
+		}
 	}
 	if option.WriteBufferSizeMB > 0 {
 		wfs.writeBufferAccountant = page_writer.NewWriteBufferAccountant(option.WriteBufferSizeMB * 1024 * 1024)
@@ -1455,6 +1467,8 @@ func (wfs *WFS) ClearCacheDir() {
 	// event still in flight cannot land on a closed store.
 	wfs.stopMetadataFollow()
 	wfs.metaCache.Shutdown()
+	// stop fills before their cache files are removed
+	wfs.downloadCache.Close()
 	os.RemoveAll(wfs.option.getUniqueCacheDirForWrite())
 	os.RemoveAll(wfs.option.getUniqueCacheDirForRead())
 }
