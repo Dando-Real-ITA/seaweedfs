@@ -72,11 +72,12 @@ type S3ApiServerOption struct {
 	Ip                        string // address advertised to the cluster; empty falls back to BindIp
 	BindIp                    string
 	GrpcPort                  int
-	ExternalUrl               string // external URL clients use, tried first during signature verification behind a reverse proxy
-	DefaultFileMode           uint32 // default file permission mode for S3 uploads (e.g. 0660, 0644)
-	CacheSizeMB               int64  // in-memory chunk cache capacity in MB for the shared ReaderCache; 0 disables
-	ReaderCacheSizeMB         int64  // memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs; 0 means unlimited
-	MaxMB                     int32  // filer's -maxMB, read from the filer configuration at startup
+	ExternalUrl               string               // external URL clients use, tried first during signature verification behind a reverse proxy
+	DefaultFileMode           uint32               // default file permission mode for S3 uploads (e.g. 0660, 0644)
+	CacheSizeMB               int64                // in-memory chunk cache capacity in MB for the shared ReaderCache; 0 disables
+	ReaderCacheSizeMB         int64                // memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs; 0 means unlimited
+	DownloadCache             *filer.DownloadCache // owned and closed by the caller
+	MaxMB                     int32                // filer's -maxMB, read from the filer configuration at startup
 	// AllowUntrustedRemoteEndpoints lets a read of a remote-only object dial a
 	// mounted endpoint that resolves to a loopback / private / metadata host.
 	AllowUntrustedRemoteEndpoints bool
@@ -152,12 +153,9 @@ type S3ApiServer struct {
 	// drops it. Bypasses the gateway's filer health tracking, which no-ops for an
 	// owner outside the static -filer list.
 	unreachableOwners sync.Map
-	// Shared ReaderCache used by the S3 GET streaming path. It lives for the
-	// lifetime of the server so that concurrent and repeat reads share a
-	// single in-flight download per chunk, and so that no per-request
-	// teardown waits on context.Background() fetches. The chunkCache field
-	// is nil in this commit; a follow-up wires in an in-memory chunk cache.
-	readerCache *filer.ReaderCache
+	// Shared by concurrent GET and encrypted-stream readers.
+	readerCache   *filer.ReaderCache
+	downloadCache *filer.DownloadCache
 
 	// ownerIndexReady caches the presence of the owner index backfill marker.
 	ownerIndexReady atomic.Bool
@@ -178,13 +176,13 @@ func NewS3ApiServer(router *mux.Router, option *S3ApiServerOption) (s3ApiServer 
 	return NewS3ApiServerWithStore(router, option, "")
 }
 
-// advertisedHost is the address this server registers with the master, which is
+// AdvertisedHost is the address this server registers with the master, which is
 // how peers reach it — IAM changes are pushed to it over gRPC. It must be the
 // advertised -ip, not the bind address: binding 0.0.0.0 and registering the
 // auto-detected interface makes those pushes dial a host that may not route
 // back here at all (a VPN address, a container-internal IP), and the push then
 // fails silently after a 10s deadline.
-func (option *S3ApiServerOption) advertisedHost() string {
+func (option *S3ApiServerOption) AdvertisedHost() string {
 	if option.Ip != "" && !isWildcardHost(option.Ip) {
 		return option.Ip
 	}
@@ -244,7 +242,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		for i, addr := range option.Masters {
 			masterMap[fmt.Sprintf("master%d", i)] = addr
 		}
-		clientHost := option.advertisedHost()
+		clientHost := option.AdvertisedHost()
 		masterClient = wdclient.NewMasterClient(option.GrpcDialOption, option.FilerGroup, cluster.S3Type, pb.ServerAddress(util.JoinHostPort(clientHost, option.GrpcPort)), option.DataCenter, "", *pb.NewServiceDiscoveryFromMap(masterMap))
 		// Build the object-write lock client and subscribe to the master's
 		// lock-ring updates BEFORE starting the master loop, so the initial
@@ -318,61 +316,10 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		}
 	}()
 
-	// Shared ReaderCache for the S3 GET streaming path. Keeping this shared
-	// (rather than per-request) avoids the per-request Close(), which would
-	// otherwise wait for background chunk downloads that run on
-	// context.Background() even after the client disconnects.
-	//
-	// The underlying ChunkCache is controlled by option.CacheSizeMB below:
-	//   - CacheSizeMB == 0: a nil *chunk_cache.TieredChunkCache is used (its
-	//     receiver methods are nil-safe). Completed chunks are not deposited
-	//     into a cross-request cache — concurrent readers still share in-flight
-	//     downloads through the ReaderCache's downloaders map, but repeat reads
-	//     refetch from volume servers.
-	//   - CacheSizeMB > 0: a chunk_cache.ChunkCacheInMemory is created and
-	//     wrapped in the ReaderCache, so repeat and concurrent reads hit
-	//     memory. maxEntries is approximated from the byte budget and the
-	//     assumed chunk size (s3ChunkCacheChunkSizeMB), clamped to a small
-	//     floor so tiny caches still function.
-	//
-	// Downloader slots: each slot holds one in-flight or not-yet-consumed
-	// chunk buffer (~4 MiB by default), so this caps both peak memory for
-	// in-flight chunks (s3ReaderCacheDownloaderLimit × chunkSize) and the
-	// global fetch concurrency across all S3 GET requests. WebDAV uses 32
-	// because it typically has a handful of clients; S3 serves many
-	// concurrent readers, so we pick a more generous default here.
-	const s3ReaderCacheDownloaderLimit = 256
-
-	// Negative CacheSizeMB is a misconfiguration; fail fast rather than
-	// silently behaving like 0.
-	if option.CacheSizeMB < 0 {
-		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be >= 0", option.CacheSizeMB)
+	readerCache, err := newS3ReaderCache(option, filerClient)
+	if err != nil {
+		return nil, err
 	}
-	var chunkCache chunk_cache.ChunkCache
-	if option.CacheSizeMB > 0 {
-		// ccache sizes entries by count; convert the configured byte budget
-		// via the assumed chunk size. Clamp to a floor so tiny caches still
-		// function.
-		maxEntries := option.CacheSizeMB / s3ChunkCacheChunkSizeMB
-		if maxEntries < 8 {
-			maxEntries = 8
-		}
-		chunkCache = chunk_cache.NewChunkCacheInMemory(maxEntries)
-		// Log the effective capacity after the floor clamp, not the configured
-		// value — a user passing `-s3.cacheCapacityMB=1` actually gets 8 entries
-		// ≈ 32 MiB because of the floor.
-		glog.V(0).Infof("s3 chunk cache enabled: in-memory, ~%dMB (%d chunks of ~%dMB)", maxEntries*s3ChunkCacheChunkSizeMB, maxEntries, s3ChunkCacheChunkSizeMB)
-	} else {
-		chunkCache = (*chunk_cache.TieredChunkCache)(nil)
-	}
-	if option.ReaderCacheSizeMB < 0 || option.ReaderCacheSizeMB > math.MaxInt64>>20 {
-		return nil, fmt.Errorf("invalid readerCacheSizeMB %d: must be non-negative and fit in an int64 byte budget", option.ReaderCacheSizeMB)
-	}
-	var readerCacheBudget *filer.ReaderCacheBudget
-	if option.ReaderCacheSizeMB > 0 {
-		readerCacheBudget = filer.NewReaderCacheBudget(option.ReaderCacheSizeMB << 20)
-	}
-	readerCache := filer.NewReaderCache(s3ReaderCacheDownloaderLimit, chunkCache, filerClient.GetLookupFileIdFunction(), filerClient, readerCacheBudget)
 
 	s3ApiServer = &S3ApiServer{
 		option:                option,
@@ -388,6 +335,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		cipher:                option.Cipher,
 		readerCache:           readerCache,
+		downloadCache:         option.DownloadCache,
 	}
 
 	if len(option.Filers) > 0 {
@@ -613,6 +561,36 @@ func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
 	if s3a.iamIntegration != nil {
 		s3a.iamIntegration.SetTrustedProxies(tp)
 	}
+}
+
+func newS3ReaderCache(option *S3ApiServerOption, filerClient *wdclient.FilerClient) (*filer.ReaderCache, error) {
+	const downloaderLimit = 256
+	if option.CacheSizeMB < 0 {
+		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be >= 0", option.CacheSizeMB)
+	}
+	if option.ReaderCacheSizeMB < 0 || option.ReaderCacheSizeMB > math.MaxInt64>>20 {
+		return nil, fmt.Errorf("invalid readerCacheSizeMB %d: must be non-negative and fit in an int64 byte budget", option.ReaderCacheSizeMB)
+	}
+	var chunkCache chunk_cache.ChunkCache
+	if option.DownloadCache != nil && option.DownloadCache.Cache != nil {
+		chunkCache = option.DownloadCache.Cache
+		if option.CacheSizeMB > 0 {
+			glog.V(0).Infof("s3: using the download cache instead of the configured in-memory chunk cache")
+		}
+	} else if option.CacheSizeMB > 0 {
+		maxEntries := max(int64(8), option.CacheSizeMB/s3ChunkCacheChunkSizeMB)
+		chunkCache = chunk_cache.NewChunkCacheInMemory(maxEntries)
+		glog.V(0).Infof("s3 chunk cache enabled: in-memory, ~%dMB (%d chunks of ~%dMB)", maxEntries*s3ChunkCacheChunkSizeMB, maxEntries, s3ChunkCacheChunkSizeMB)
+	} else {
+		chunkCache = (*chunk_cache.TieredChunkCache)(nil)
+	}
+	var budget *filer.ReaderCacheBudget
+	if option.ReaderCacheSizeMB > 0 {
+		budget = filer.NewReaderCacheBudget(option.ReaderCacheSizeMB << 20)
+	}
+	readerCache := filer.NewReaderCache(downloaderLimit, chunkCache, filerClient.GetLookupFileIdFunction(), filerClient, budget)
+	readerCache.SetDownloadCache(option.DownloadCache)
+	return readerCache, nil
 }
 
 func (s3a *S3ApiServer) Shutdown() {

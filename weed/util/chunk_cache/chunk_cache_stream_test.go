@@ -73,6 +73,47 @@ func TestStreamingChunkCacheInsertDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
+func TestStreamingSmallChunksUseSharedMemoryTier(t *testing.T) {
+	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	defer cache.Shutdown()
+
+	const streamedFID = "1,0000000100000001"
+	payload := []byte("small streamed chunk")
+	if err := cache.SetChunkFromReader(streamedFID, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	if got := cache.memCache.GetChunk(streamedFID); !bytes.Equal(got, payload) {
+		t.Fatalf("streamed chunk in memory = %q, want %q", got, payload)
+	}
+
+	const memoryOnlyFID = "1,0000000200000001"
+	cache.memCache.SetChunk(memoryOnlyFID, payload)
+	if !cache.HasChunk(memoryOnlyFID, int64(len(payload))) {
+		t.Fatal("HasChunk did not find a memory-only chunk")
+	}
+	if !cache.IsInCache(memoryOnlyFID, true) {
+		t.Fatal("IsInCache did not find a memory-only chunk")
+	}
+	read := make([]byte, len(payload))
+	if n, err := cache.ReadChunkAt(read, memoryOnlyFID, 0); err != nil || n != len(payload) || !bytes.Equal(read, payload) {
+		t.Fatalf("ReadChunkAt memory hit n=%d err=%v", n, err)
+	}
+	var got bytes.Buffer
+	if hit, err := cache.CopyChunkRange(&got, memoryOnlyFID, int64(len(payload)), 6, 8); !hit || err != nil || got.String() != "streamed" {
+		t.Fatalf("memory range hit=%v bytes=%q err=%v", hit, got.String(), err)
+	}
+
+	const disabledFID = "1,0000000300000001"
+	disabled := NewTieredChunkCache(0, t.TempDir(), 32, 1024*1024, nil)
+	defer disabled.Shutdown()
+	if err := disabled.SetChunkFromReader(disabledFID, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	if got := disabled.memCache.GetChunk(disabledFID); got != nil {
+		t.Fatalf("memory-disabled cache stored %q", got)
+	}
+}
+
 func TestStreamingChunkCacheRecycleKeepsPinnedReadsAndDropsStaleInserts(t *testing.T) {
 	// The largest tier has two 8 MiB segments; each 6 MiB chunk fills one.
 	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)

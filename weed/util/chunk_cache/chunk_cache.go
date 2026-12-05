@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -27,6 +29,8 @@ type ChunkCache interface {
 	ReadChunkAt(data []byte, fileId string, offset uint64) (n int, err error)
 	SetChunk(fileId string, data []byte)
 	IsInCache(fileId string, lockNeeded bool) (answer bool)
+	// GetMaxFilePartSizeInCache is the largest chunk worth caching; readers
+	// cache every chunk up to this size, wherever it sits in the file.
 	GetMaxFilePartSizeInCache() (answer uint64)
 }
 
@@ -50,7 +54,8 @@ var _ ChunkCache = &TieredChunkCache{}
 // diskLayerNames prefix the files of the three disk layers, smallest chunks first.
 var diskLayerNames = [3]string{"c0_2", "c1_3", "c2_2"}
 
-// NewTieredChunkCache keeps chunks in memory and in up to
+// NewTieredChunkCache keeps up to maxEntries small chunks in memory (zero disables
+// that tier) and chunks in up to
 // diskSizeInUnit*unitSize bytes of files in dir. A non-nil minFreeSpace also
 // keeps that much of the disk holding dir free: the disk cache shrinks to fit
 // above it, possibly to nothing, and takes new disk space only while the
@@ -93,9 +98,7 @@ func (c *TieredChunkCache) IsInCache(fileId string, lockNeeded bool) (answer boo
 	if c.closed {
 		return false
 	}
-
-	item := c.memCache.cache.Get(fileId)
-	if item != nil {
+	if c.memCache.IsInCache(fileId, false) {
 		glog.V(4).Infof("fileId %s is in memcache", fileId)
 		return true
 	}
@@ -106,27 +109,8 @@ func (c *TieredChunkCache) IsInCache(fileId string, lockNeeded bool) (answer boo
 		return false
 	}
 
-	// Check disk cache with volume ID and cookie validation
-	for i, diskCacheLayer := range c.diskCaches {
-		for k, v := range diskCacheLayer.diskCaches {
-			if nv, ok := v.nm.Get(fid.Key); ok {
-				// Read cache header to check volume ID and cookie
-				headerBytes := make([]byte, cacheHeaderSize)
-				if readN, readErr := v.DataBackend.ReadAt(headerBytes, nv.Offset.ToActualOffset()); readErr == nil && readN == cacheHeaderSize {
-					// Parse volume ID and cookie from header
-					storedVolumeId, storedCookie := parseCacheHeader(headerBytes)
-
-					if storedVolumeId == fid.VolumeId && storedCookie == fid.Cookie {
-						glog.V(4).Infof("fileId %s is in diskCaches[%d].volume[%d]", fileId, i, k)
-						return true
-					}
-					glog.V(4).Infof("fileId %s header mismatch in diskCaches[%d].volume[%d]: stored volume %d cookie %x, expected volume %d cookie %x",
-						fileId, i, k, storedVolumeId, storedCookie, fid.VolumeId, fid.Cookie)
-				}
-			}
-		}
-	}
-	return false
+	_, _, _, answer = c.findEntry(fid, -1, 0)
+	return answer
 }
 
 func (c *TieredChunkCache) ReadChunkAt(data []byte, fileId string, offset uint64) (n int, err error) {
@@ -134,8 +118,7 @@ func (c *TieredChunkCache) ReadChunkAt(data []byte, fileId string, offset uint64
 		return 0, nil
 	}
 
-	minSize := offset + uint64(len(data))
-	if minSize <= c.onDiskCacheSizeLimit0 {
+	if offset <= c.onDiskCacheSizeLimit0 && uint64(len(data)) <= c.onDiskCacheSizeLimit0-offset {
 		n, err = c.memCache.readChunkAt(data, fileId, offset)
 		if err != nil {
 			glog.Errorf("failed to read from memcache: %s", err)
@@ -162,12 +145,143 @@ func (c *TieredChunkCache) SetChunk(fileId string, data []byte) {
 	}
 
 	glog.V(4).Infof("SetChunk %s size %d\n", fileId, len(data))
-	if len(data) <= int(c.onDiskCacheSizeLimit0) {
-		c.memCache.SetChunk(fileId, data)
-	}
 	if err := c.SetChunkFromReader(fileId, bytes.NewReader(data), int64(len(data))); err != nil {
 		glog.V(1).Infof("cache write %s size %d: %v", fileId, len(data), err)
 	}
+}
+
+// SetChunkFromReader retains a complete decoded chunk without requiring large
+// chunks to be buffered in memory.
+func (c *TieredChunkCache) SetChunkFromReader(fileId string, r io.Reader, size int64) error {
+	if c == nil {
+		return nil
+	}
+	fid, err := needle.ParseFileIdFromString(fileId)
+	if err != nil {
+		return err
+	}
+
+	var memoryData []byte
+	cacheInMemory := c.memCache.enabled && size >= 0 && uint64(size) <= c.onDiskCacheSizeLimit0
+	if cacheInMemory {
+		memoryData, err = io.ReadAll(io.LimitReader(r, size+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(memoryData)) != size {
+			if int64(len(memoryData)) < size {
+				return fmt.Errorf("cache entry ended at %d bytes, expected %d: %w", len(memoryData), size, io.ErrUnexpectedEOF)
+			}
+			return fmt.Errorf("cache entry exceeds expected size %d", size)
+		}
+		r = bytes.NewReader(memoryData)
+	}
+
+	v, start, padded, err := c.reserve(fid, size)
+	if err != nil || v == nil {
+		if cacheInMemory {
+			c.memCache.SetChunk(fileId, memoryData)
+		}
+		return err
+	}
+	header := make([]byte, cacheHeaderSize)
+	binary.BigEndian.PutUint32(header[:4], uint32(fid.VolumeId))
+	types.CookieToBytes(header[4:], fid.Cookie)
+	err = v.writeEntryAt(start, io.MultiReader(bytes.NewReader(header), r), size+cacheHeaderSize, padded)
+	// Release before publishing so recycling never waits on a lock holder.
+	v.release()
+	err = c.publish(v, fid.Key, start, size+cacheHeaderSize, padded, err)
+	if cacheInMemory {
+		c.memCache.SetChunk(fileId, memoryData)
+	}
+	return err
+}
+
+// CanRetain reports whether SetChunkFromReader could store a chunk of this size.
+func (c *TieredChunkCache) CanRetain(size int64) bool {
+	if c == nil {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+	_, _, err := c.retainLayer(size)
+	return err == nil
+}
+
+// CanRetainMany reports whether one cache segment holds count chunks of this
+// size, so retaining one does not recycle most of its layer.
+func (c *TieredChunkCache) CanRetainMany(size, count int64) bool {
+	if c == nil {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+	layer, paddedSize, err := c.retainLayer(size)
+	return err == nil && paddedSize*count <= layer.diskCaches[0].sizeLimit
+}
+
+// CopyChunkRange copies a cache hit to dst without holding the cache lock; the
+// disk segment stays readable even if recycled meanwhile.
+func (c *TieredChunkCache) CopyChunkRange(dst io.Writer, fileId string, chunkSize, offset, size int64) (bool, error) {
+	if c == nil {
+		return false, nil
+	}
+	if offset < 0 || size < 0 || offset > chunkSize || size > chunkSize-offset {
+		return false, fmt.Errorf("invalid cached chunk range")
+	}
+	if chunkSize >= 0 && uint64(chunkSize) <= c.onDiskCacheSizeLimit0 {
+		c.RLock()
+		if c.closed {
+			c.RUnlock()
+			return false, nil
+		}
+		data := c.memCache.GetChunk(fileId)
+		c.RUnlock()
+		if data != nil && int64(len(data)) == chunkSize {
+			n, err := io.CopyN(dst, bytes.NewReader(data[offset:offset+size]), size)
+			if err != nil {
+				return false, err
+			}
+			return n == size, nil
+		}
+	}
+	fid, err := needle.ParseFileIdFromString(fileId)
+	if err != nil {
+		return false, nil
+	}
+	v, start, _, ok := c.acquireEntry(fid, chunkSize, 0)
+	if !ok {
+		return false, nil
+	}
+	defer v.release()
+	n, err := io.CopyN(dst, io.NewSectionReader(v.DataBackend, start+cacheHeaderSize+offset, size), size)
+	if err != nil {
+		return false, err
+	}
+	return n == size, nil
+}
+
+// HasChunk reports whether a complete chunk of chunkSize is retained.
+func (c *TieredChunkCache) HasChunk(fileId string, chunkSize int64) bool {
+	if c == nil {
+		return false
+	}
+	fid, err := needle.ParseFileIdFromString(fileId)
+	if err != nil {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+	if c.closed {
+		return false
+	}
+	if chunkSize >= 0 && uint64(chunkSize) <= c.onDiskCacheSizeLimit0 {
+		if data := c.memCache.GetChunk(fileId); data != nil && int64(len(data)) == chunkSize {
+			return true
+		}
+	}
+	_, _, _, ok := c.findEntry(fid, chunkSize, 0)
+	return ok
 }
 
 func (c *TieredChunkCache) Shutdown() {

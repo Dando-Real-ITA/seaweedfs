@@ -1,8 +1,6 @@
 package chunk_cache
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -14,30 +12,6 @@ import (
 )
 
 var errDiskSpaceLow = errors.New("chunk cache disk is at its minimum free space")
-
-// SetChunkFromReader inserts a complete decoded chunk without allocating the
-// whole chunk in RAM. The copy runs without the cache lock into a reserved
-// range; the entry becomes visible only once complete.
-func (c *TieredChunkCache) SetChunkFromReader(fileId string, r io.Reader, size int64) error {
-	if c == nil {
-		return nil
-	}
-	fid, err := needle.ParseFileIdFromString(fileId)
-	if err != nil {
-		return err
-	}
-	v, start, padded, err := c.reserve(fid, size)
-	if err != nil || v == nil {
-		return err
-	}
-	header := make([]byte, cacheHeaderSize)
-	binary.BigEndian.PutUint32(header[:4], uint32(fid.VolumeId))
-	types.CookieToBytes(header[4:], fid.Cookie)
-	err = v.writeEntryAt(start, io.MultiReader(bytes.NewReader(header), r), size+cacheHeaderSize, padded)
-	// Release before publishing so recycling never waits on a lock holder.
-	v.release()
-	return c.publish(v, fid.Key, start, size+cacheHeaderSize, padded, err)
-}
 
 // reserve returns a pinned segment and range for a new entry, or nil if the
 // chunk is already retained.
@@ -91,29 +65,6 @@ func (c *TieredChunkCache) publish(v *ChunkCacheVolume, key types.NeedleId, star
 	return err
 }
 
-// CanRetain reports whether SetChunkFromReader could store a chunk of this size.
-func (c *TieredChunkCache) CanRetain(size int64) bool {
-	if c == nil {
-		return false
-	}
-	c.RLock()
-	defer c.RUnlock()
-	_, _, err := c.retainLayer(size)
-	return err == nil
-}
-
-// CanRetainMany reports whether one cache segment holds count chunks of this
-// size, so retaining one does not recycle most of its layer.
-func (c *TieredChunkCache) CanRetainMany(size, count int64) bool {
-	if c == nil {
-		return false
-	}
-	c.RLock()
-	defer c.RUnlock()
-	layer, paddedSize, err := c.retainLayer(size)
-	return err == nil && paddedSize*count <= layer.diskCaches[0].sizeLimit
-}
-
 // retainLayer requires the caller to hold the cache lock.
 func (c *TieredChunkCache) retainLayer(size int64) (*OnDiskCacheLayer, int64, error) {
 	if c.closed {
@@ -165,50 +116,6 @@ func (c *TieredChunkCache) readDiskChunkAt(data []byte, fid *needle.FileId, offs
 	}
 	v.dropReadCache(readOffset, int64(len(data)))
 	return len(data), nil
-}
-
-// CopyChunkRange copies a cache hit to dst without holding the cache lock; the
-// segment stays readable even if recycled meanwhile. A missing or
-// differently-sized entry is a cache miss.
-func (c *TieredChunkCache) CopyChunkRange(dst io.Writer, fileId string, chunkSize, offset, size int64) (bool, error) {
-	if c == nil {
-		return false, nil
-	}
-	if offset < 0 || size < 0 || offset > chunkSize || size > chunkSize-offset {
-		return false, fmt.Errorf("invalid cached chunk range")
-	}
-	fid, err := needle.ParseFileIdFromString(fileId)
-	if err != nil {
-		return false, nil
-	}
-	v, start, _, ok := c.acquireEntry(fid, chunkSize, 0)
-	if !ok {
-		return false, nil
-	}
-	defer v.release()
-	n, err := io.CopyN(dst, io.NewSectionReader(v.DataBackend, start+cacheHeaderSize+offset, size), size)
-	if err != nil {
-		return false, err
-	}
-	return n == size, nil
-}
-
-// HasChunk reports whether a complete chunk of chunkSize is retained.
-func (c *TieredChunkCache) HasChunk(fileId string, chunkSize int64) bool {
-	if c == nil {
-		return false
-	}
-	fid, err := needle.ParseFileIdFromString(fileId)
-	if err != nil {
-		return false
-	}
-	c.RLock()
-	defer c.RUnlock()
-	if c.closed {
-		return false
-	}
-	_, _, _, ok := c.findEntry(fid, chunkSize, 0)
-	return ok
 }
 
 // acquireEntry pins the entry's segment so the caller can read it unlocked.
