@@ -125,7 +125,8 @@ type FilerOptions struct {
 	allowUntrustedRemoteEndpoints *bool
 	remoteCacheEvictThreshold     *float64
 
-	downloadCache filerDownloadCacheOptions
+	downloadCache       filerDownloadCacheOptions
+	sharedDownloadCache chan *filer.DownloadCache
 	// shutdownCtx, when non-nil, tells startFiler to gracefully shut down its
 	// HTTP/gRPC servers once the ctx is cancelled. Used by integration tests
 	// and by weed mini; nil for standalone weed filer.
@@ -338,6 +339,8 @@ func runFiler(cmd *Command, args []string) bool {
 	filerAddress := embeddedFilerAddress(*f.ip, *f.port, f.portGrpc)
 	startDelay := time.Duration(2)
 	if *filerStartS3 {
+		f.sharedDownloadCache = make(chan *filer.DownloadCache, 1)
+		filerS3Options.sharedDownloadCache = f.sharedDownloadCache
 		filerS3Options.filer = &filerAddress
 		filerS3Options.homeFiler = filerAddress
 		filerS3Options.ip = f.ip
@@ -657,6 +660,9 @@ func (fo *FilerOptions) startFiler() {
 		shutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
+		if fo.sharedDownloadCache != nil {
+			fo.sharedDownloadCache <- fs.DownloadCache()
+		}
 
 		if fo.shutdownCtx != nil {
 			go func() {
@@ -686,6 +692,9 @@ func (fo *FilerOptions) startFiler() {
 		shutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 
 		grace.OnInterrupt(shutdown)
+		if fo.sharedDownloadCache != nil {
+			fo.sharedDownloadCache <- fs.DownloadCache()
+		}
 
 		if fo.shutdownCtx != nil {
 			go func() {

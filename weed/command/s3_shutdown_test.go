@@ -49,7 +49,8 @@ func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	grpcStopped := make(chan struct{})
-	s3opt := &S3Options{shutdownCtx: ctx}
+	cacheClosed := make(chan struct{})
+	s3opt := &S3Options{shutdownCtx: ctx, closeDownloadCache: func() { close(cacheClosed) }}
 	shutdown := s3opt.newShutdown(func() { close(grpcStopped) }, &s3api.S3ApiServer{}, []*http.Server{server.Config})
 
 	cancel()
@@ -66,6 +67,8 @@ func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 	select {
 	case <-serveReturned:
 		t.Fatal("Serve exit path returned while a request was still active")
+	case <-cacheClosed:
+		t.Fatal("download cache closed while a request was still active")
 	case <-requestDone:
 		t.Fatal("active request ended before it was released")
 	case <-time.After(100 * time.Millisecond):
@@ -77,6 +80,11 @@ func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 	case <-serveReturned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve exit path did not return after the request drained")
+	}
+	select {
+	case <-cacheClosed:
+	default:
+		t.Fatal("owned download cache was not closed during shutdown")
 	}
 }
 

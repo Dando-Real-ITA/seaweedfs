@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/gorilla/mux"
 	"google.golang.org/grpc/reflection"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -31,6 +33,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3vectors"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
@@ -93,6 +96,9 @@ type S3Options struct {
 	defaultFileMode           *string
 	cacheSizeMB               *int64
 	readerCacheSizeMB         *int64
+	downloadCache             filerDownloadCacheOptions
+	sharedDownloadCache       <-chan *filer.DownloadCache
+	closeDownloadCache        func()
 
 	allowUntrustedRemoteEndpoints *bool
 	allowBackslashInKey           *bool
@@ -161,6 +167,7 @@ func init() {
 	s3StandaloneOptions.externalUrl = cmdS3.Flag.String("externalUrl", "", "the external URL clients use to connect (e.g. https://api.example.com:9000). Advertised to Iceberg and Lance clients, and tried first when verifying S3 signatures behind a reverse proxy. Falls back to S3_EXTERNAL_URL env var.")
 	s3StandaloneOptions.defaultFileMode = cmdS3.Flag.String("defaultFileMode", "", "default file mode for S3 uploaded objects, e.g. 0660, 0644, 0666")
 	s3StandaloneOptions.cacheSizeMB = cmdS3.Flag.Int64("cacheCapacityMB", 0, "in-memory chunk cache capacity in MB for S3 GETs shared across requests (0 disables)")
+	s3StandaloneOptions.downloadCache.registerFlags(&cmdS3.Flag, "download.")
 	s3StandaloneOptions.readerCacheSizeMB = cmdS3.Flag.Int64("readerCacheSizeMB", 0, "memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs (0 means unlimited)")
 	s3StandaloneOptions.allowUntrustedRemoteEndpoints = cmdS3.Flag.Bool("allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
 	s3StandaloneOptions.allowBackslashInKey = cmdS3.Flag.Bool("allowBackslashInKey", false, allowBackslashInKeyUsage)
@@ -411,6 +418,30 @@ func (s3opt *S3Options) startS3Server() bool {
 		readerCacheSizeMB = *s3opt.readerCacheSizeMB
 	}
 
+	var downloadCache *filer.DownloadCache
+	s3opt.closeDownloadCache = nil
+	if s3opt.sharedDownloadCache != nil {
+		if s3opt.downloadCache.cacheDir != nil && *s3opt.downloadCache.cacheDir != "" {
+			glog.Fatalf("S3 download cache cannot be configured separately when sharing the embedded filer's cache")
+		}
+		select {
+		case downloadCache = <-s3opt.sharedDownloadCache:
+		case <-s3opt.shutdownDone():
+			return false
+		}
+	} else {
+		var closeCache func()
+		var err error
+		address := &s3api.S3ApiServerOption{Ip: *s3opt.ip, BindIp: *s3opt.bindIp}
+		identity := s3DownloadCacheIdentity(address.AdvertisedHost(), *s3opt.port, filerAddresses, masterAddresses)
+		downloadCache, closeCache, err = weed_server.NewDownloadCache(s3opt.downloadCache.serverOption(), identity)
+		if err != nil {
+			glog.Fatalf("S3 download cache startup error: %v", err)
+		}
+		s3opt.closeDownloadCache = closeCache
+		defer closeCache()
+	}
+
 	lanceListener, lanceLocalListener := s3opt.listenLance(listenOnLocalhost)
 
 	s3ApiServer, s3ApiServer_err = s3api.NewS3ApiServer(router, &s3api.S3ApiServerOption{
@@ -442,6 +473,7 @@ func (s3opt *S3Options) startS3Server() bool {
 		DefaultFileMode:           defaultFileMode,
 		CacheSizeMB:               *s3opt.cacheSizeMB,
 		ReaderCacheSizeMB:         readerCacheSizeMB,
+		DownloadCache:             downloadCache,
 		MaxMB:                     filerMaxMB,
 
 		AllowUntrustedRemoteEndpoints: *s3opt.allowUntrustedRemoteEndpoints,
@@ -630,8 +662,29 @@ func (s3opt *S3Options) startS3Server() bool {
 
 }
 
+func (s3opt *S3Options) shutdownDone() <-chan struct{} {
+	if s3opt.shutdownCtx != nil {
+		return s3opt.shutdownCtx.Done()
+	}
+	return nil
+}
+
+func s3DownloadCacheIdentity(host string, port int, filers, masters []pb.ServerAddress) string {
+	filers = slices.Clone(filers)
+	masters = slices.Clone(masters)
+	slices.Sort(filers)
+	slices.Sort(masters)
+	return fmt.Sprintf("s3-download%s|filers=%v|masters=%v", net.JoinHostPort(host, strconv.Itoa(port)), filers, masters)
+}
+
 func (s3opt *S3Options) newShutdown(stopGrpc func(), s3ApiServer *s3api.S3ApiServer, httpServers []*http.Server) func() {
-	shutdown := newGracefulShutdown(stopGrpc, s3ApiServer.Shutdown, httpServers...)
+	closeServer := func() {
+		s3ApiServer.Shutdown()
+		if s3opt.closeDownloadCache != nil {
+			s3opt.closeDownloadCache()
+		}
+	}
+	shutdown := newGracefulShutdown(stopGrpc, closeServer, httpServers...)
 	var cancelled <-chan struct{}
 	if s3opt.shutdownCtx != nil {
 		cancelled = s3opt.shutdownCtx.Done()

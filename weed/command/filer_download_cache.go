@@ -28,10 +28,10 @@ type filerDownloadCacheOptions struct {
 }
 
 func (o *filerDownloadCacheOptions) registerFlags(fs *flag.FlagSet, prefix string) {
-	o.cacheDir = fs.String(prefix+"cacheDir", "", "local HTTP download chunk cache directory (empty disables retention; do not share with a mount cache)")
-	o.cacheCapacityMB = fs.Int64(prefix+"cacheCapacityMB", defaultDownloadCacheCapacityMB, "HTTP download disk chunk cache capacity in MB, when "+prefix+"cacheDir is set (0 disables retention)")
-	o.cacheMemoryEntries = fs.Int64(prefix+"cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small chunks kept in memory by the HTTP download chunk cache (0 disables memory caching)")
-	o.cacheMinFreeSpace = fs.String(prefix+"cacheMinFreeSpace", "1", "free space the HTTP download chunk cache leaves on the disk holding "+prefix+"cacheDir, as a percentage like 1 or a size like 10GiB: the cache shrinks to fit above it and takes no new disk space while the disk is under it")
+	o.cacheDir = fs.String(prefix+"cacheDir", "", "local download chunk cache directory (empty disables retention; do not share with a mount cache)")
+	o.cacheCapacityMB = fs.Int64(prefix+"cacheCapacityMB", defaultDownloadCacheCapacityMB, "download disk chunk cache capacity in MB, when "+prefix+"cacheDir is set (0 disables retention)")
+	o.cacheMemoryEntries = fs.Int64(prefix+"cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small chunks kept in memory by the download chunk cache (0 disables memory caching)")
+	o.cacheMinFreeSpace = fs.String(prefix+"cacheMinFreeSpace", "1", "free space the download chunk cache leaves on the disk holding "+prefix+"cacheDir, as a percentage like 1 or a size like 10GiB: the cache shrinks to fit above it and takes no new disk space while the disk is under it")
 	o.cacheFillWorkers = fs.Int(prefix+"cacheFillWorkers", defaultCacheFillConcurrency, "background whole-chunk cache fill workers")
 	o.cacheFillQueueSize = fs.Int(prefix+"cacheFillQueueSize", defaultCacheFillQueueSize, "maximum queued background whole-chunk cache fills; excess fills are skipped")
 	o.cachePrefetch = fs.Int(prefix+"cachePrefetch", defaultCachePrefetch, "chunks after the one being streamed queued for background cache fills (0 disables prefetch)")

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -472,6 +473,7 @@ func initMiniMasterFlags() {
 
 // initMiniFilerFlags initializes Filer server flag options
 func initMiniFilerFlags() {
+	miniFilerOptions.downloadCache.registerFlags(&cmdMini.Flag, "filer.")
 	miniFilerOptions.filerGroup = cmdMini.Flag.String("filer.filerGroup", "", "share metadata with other filers in the same filerGroup")
 	miniFilerOptions.collection = cmdMini.Flag.String("filer.collection", "", "all data will be stored in this collection")
 	miniFilerOptions.port = cmdMini.Flag.Int("filer.port", 8888, "filer server http listen port")
@@ -1796,6 +1798,10 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 	waitForServiceReady("Volume", *miniOptions.v.port, bindIp)
 
 	// Start Filer (depends on master and volume)
+	if *miniEnableS3 {
+		miniFilerOptions.sharedDownloadCache = make(chan *filer.DownloadCache, 1)
+		miniS3Options.sharedDownloadCache = miniFilerOptions.sharedDownloadCache
+	}
 	go func() {
 		defer reportMiniStopped("Filer")
 		startMiniService("Filer", func() {
