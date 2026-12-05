@@ -3,6 +3,9 @@
 HTTP file downloads can reuse the same `TieredChunkCache` disk implementation used by `weed mount`. The filer owns a separate instance; it must not open a running mount's cache
 files.
 
+`filer.DownloadCache` is the shared chunk fetcher of the filer, `weed mount` and WebDAV: each service keeps its own `TieredChunkCache`, and its fill workers download whole chunks
+into it, coalesced by file ID, for prefetches and reads alike. See [Mount and WebDAV](#mount-and-webdav).
+
 ## Options
 
 | `weed filer` option | Default | Meaning |
@@ -13,6 +16,8 @@ files.
 | `-cacheMinFreeSpace` | `1` | Percentage or explicit size of disk space the cache keeps free. |
 | `-cacheFillWorkers` | `32` | Concurrent detached whole-chunk cache fills. |
 | `-cacheFillQueueSize` | `1024` | Maximum queued cache fills; excess fills are skipped. |
+| `-cachePrefetch` | `4` | Chunks after the one being streamed queued for fills. Zero disables prefetch. |
+| `-cacheFillWait` | `10s` | How long a download waits for a pending fill of its chunk before reading the volume server. |
 
 For `weed server`, prefix these options with `filer.` (for example `-filer.cacheDir`). These options apply only to the filer's HTTP chunk-backed downloads.
 
@@ -25,19 +30,23 @@ parent directory. Retained entries survive a normal filer restart; they are disc
 ## Read and fill behavior
 
 1. Resolve file chunks and manifests as before.
-2. Try the retained chunk cache. A full cached chunk can serve a partial view without a volume lookup.
-3. On a miss, stream exactly the requested chunk range directly from a volume server to the client. Foreground delivery does not wait for cache activity.
-4. On a partial miss, enqueue a best-effort background fetch of the whole chunk while the range is streamed. For a full-chunk miss, enqueue it after successful delivery.
-   Queue saturation and fill failures do not affect the client response. Each fill is limited to 10 minutes.
-5. Only complete decoded chunks are published. Encrypted chunks bypass retention, and partial or failed background reads never become cache entries.
+2. Before serving each chunk view, queue fills for the next `cachePrefetch` views not yet retained (the same window of 4 as mount read-ahead).
+3. Try the retained chunk cache. A full cached chunk can serve a partial view without a volume lookup.
+4. On a miss with a pending fill of that chunk, start the fill at once if it is still queued, and wait for it up to `cacheFillWait`, then read the cache again.
+5. Otherwise stream exactly the requested chunk range directly from a volume server to the client.
+6. On a partial miss, enqueue a best-effort background fetch of the whole chunk while the range is streamed. For a full-chunk miss, enqueue it after successful delivery.
+   Queue saturation and fill failures do not affect the client response. Each fill is limited to 10 minutes, independent of the clients waiting for it.
+7. Only complete decoded chunks are published. Encrypted chunks are retained decrypted, as mount caches always did; partial or failed background reads never become cache
+   entries.
 
-Background fills for the same file ID are coalesced, but foreground requests never coalesce and never wait for another request's fill. Different file IDs can fill concurrently up
+Fills for the same file ID are coalesced, and a request joins the pending fill of its chunk for at most `cacheFillWait`; a request without a pending fill never waits. Remote
+clients are expected to be slower than filer-to-volume reads, so prefetched chunks are usually retained before the stream reaches them. Different file IDs can fill concurrently up
 to the configured worker count. Cache locks cover only cache metadata operations; cache copies use pinned segments without the global cache lock.
 
 Chunk-backed filer HTTP GET responses include `X-Seaweedfs-Cache: X, Y`: the number of distinct requested chunks found in the download cache and not found, respectively. For
 multipart ranges, a chunk is counted once at its first check. This is a preparation-time snapshot, not a guarantee of the source actually used: cache contents may change before
 streaming.
-Encrypted chunks count as misses. Inline and remote-only responses do not report chunk counts.
+Inline and remote-only responses do not report chunk counts.
 
 ## Capacity and disk placement
 

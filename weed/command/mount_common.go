@@ -241,6 +241,16 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 	if option.cacheMemoryEntries != nil {
 		cacheMemoryEntries = *option.cacheMemoryEntries
 	}
+	cacheFillWorkers, cacheFillQueueSize, cacheFillWait := defaultCacheFillConcurrency, defaultCacheFillQueueSize, defaultCacheFillWait
+	if option.cacheFillWorkers != nil {
+		cacheFillWorkers = *option.cacheFillWorkers
+	}
+	if option.cacheFillQueueSize != nil {
+		cacheFillQueueSize = *option.cacheFillQueueSize
+	}
+	if option.cacheFillWait != nil {
+		cacheFillWait = *option.cacheFillWait
+	}
 	return mount.NewSeaweedFileSystem(&mount.Option{
 		SSES3Reader:                 p.sseS3Reader,
 		MountDirectory:              p.dir,
@@ -262,6 +272,9 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		CacheDirForRead:             p.cacheDirForRead,
 		CacheSizeMBForRead:          *option.cacheSizeMBForRead,
 		CacheMemoryEntries:          cacheMemoryEntries,
+		CacheFillWorkers:            cacheFillWorkers,
+		CacheFillQueueSize:          cacheFillQueueSize,
+		CacheFillWait:               cacheFillWait,
 		CacheMinFreeSpace:           p.cacheMinFree,
 		CacheDirForWrite:            p.cacheDirForWrite,
 		WriteBufferSizeMB:           *option.writeBufferSizeMB,
@@ -449,6 +462,9 @@ func lastSegment(p string) string {
 func configureMountMemory(option *MountOptions) error {
 	if option.cacheMemoryEntries != nil && *option.cacheMemoryEntries < 0 {
 		return fmt.Errorf("cacheInMemoryEntries must be non-negative")
+	}
+	if (option.cacheFillWorkers != nil && *option.cacheFillWorkers < 0) || (option.cacheFillQueueSize != nil && *option.cacheFillQueueSize < 0) || (option.cacheFillWait != nil && *option.cacheFillWait < 0) {
+		return fmt.Errorf("cacheFillWorkers, cacheFillQueueSize and cacheFillWait must be non-negative")
 	}
 	if option.readerCacheSizeMB != nil && (*option.readerCacheSizeMB <= 0 || *option.readerCacheSizeMB > math.MaxInt64>>20) {
 		return fmt.Errorf("readerCacheSizeMB must be positive and fit in an int64 byte budget")

@@ -1,6 +1,8 @@
 package command
 
 import (
+	"time"
+
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 )
@@ -10,6 +12,8 @@ const (
 	defaultCacheFillConcurrency          = 32
 	defaultCacheFillQueueSize            = 1024
 	defaultChunkCacheMemoryEntries int64 = 256
+	defaultCacheFillWait                 = 10 * time.Second
+	defaultCachePrefetch                 = 4
 )
 
 type filerDownloadCacheOptions struct {
@@ -19,6 +23,8 @@ type filerDownloadCacheOptions struct {
 	cacheMinFreeSpace  *string
 	cacheFillWorkers   *int
 	cacheFillQueueSize *int
+	cachePrefetch      *int
+	cacheFillWait      *time.Duration
 }
 
 func (o *filerDownloadCacheOptions) registerFlags(fs *flag.FlagSet, prefix string) {
@@ -28,6 +34,8 @@ func (o *filerDownloadCacheOptions) registerFlags(fs *flag.FlagSet, prefix strin
 	o.cacheMinFreeSpace = fs.String(prefix+"cacheMinFreeSpace", "1", "free space the HTTP download chunk cache leaves on the disk holding "+prefix+"cacheDir, as a percentage like 1 or a size like 10GiB: the cache shrinks to fit above it and takes no new disk space while the disk is under it")
 	o.cacheFillWorkers = fs.Int(prefix+"cacheFillWorkers", defaultCacheFillConcurrency, "background whole-chunk cache fill workers")
 	o.cacheFillQueueSize = fs.Int(prefix+"cacheFillQueueSize", defaultCacheFillQueueSize, "maximum queued background whole-chunk cache fills; excess fills are skipped")
+	o.cachePrefetch = fs.Int(prefix+"cachePrefetch", defaultCachePrefetch, "chunks after the one being streamed queued for background cache fills (0 disables prefetch)")
+	o.cacheFillWait = fs.Duration(prefix+"cacheFillWait", defaultCacheFillWait, "how long a download waits for a pending fill of its chunk before reading the volume server")
 }
 
 // serverOption tolerates commands that embed a filer without registering these flags.
@@ -36,6 +44,8 @@ func (o *filerDownloadCacheOptions) serverOption() weed_server.DownloadCacheOpti
 		DownloadCacheFillConcurrency: defaultCacheFillConcurrency,
 		DownloadCacheFillQueueSize:   defaultCacheFillQueueSize,
 		DownloadCacheMemoryEntries:   defaultChunkCacheMemoryEntries,
+		DownloadCachePrefetch:        defaultCachePrefetch,
+		DownloadCacheFillWait:        defaultCacheFillWait,
 	}
 	if o.cacheDir != nil {
 		opt.DownloadCacheDir = *o.cacheDir
@@ -54,6 +64,12 @@ func (o *filerDownloadCacheOptions) serverOption() weed_server.DownloadCacheOpti
 	}
 	if o.cacheFillQueueSize != nil {
 		opt.DownloadCacheFillQueueSize = *o.cacheFillQueueSize
+	}
+	if o.cachePrefetch != nil {
+		opt.DownloadCachePrefetch = *o.cachePrefetch
+	}
+	if o.cacheFillWait != nil {
+		opt.DownloadCacheFillWait = *o.cacheFillWait
 	}
 	return opt
 }

@@ -197,6 +197,24 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("cacheInMemoryEntries: %s", err))
 			}
+		case "cacheFillWorkers":
+			if parsed, err := strconv.Atoi(parameter.value); err == nil {
+				mountOptions.cacheFillWorkers = &parsed
+			} else {
+				panic(fmt.Errorf("cacheFillWorkers: %s", err))
+			}
+		case "cacheFillQueueSize":
+			if parsed, err := strconv.Atoi(parameter.value); err == nil {
+				mountOptions.cacheFillQueueSize = &parsed
+			} else {
+				panic(fmt.Errorf("cacheFillQueueSize: %s", err))
+			}
+		case "cacheFillWait":
+			if parsed, err := time.ParseDuration(parameter.value); err == nil {
+				mountOptions.cacheFillWait = &parsed
+			} else {
+				panic(fmt.Errorf("cacheFillWait: %s", err))
+			}
 		case "cacheDirWrite":
 			mountOptions.cacheDirForWrite = &parameter.value
 		case "cacheMinFreeSpace":

@@ -30,6 +30,9 @@ type MountOptions struct {
 	cacheDirForWrite     *string
 	cacheSizeMBForRead   *int64
 	cacheMemoryEntries   *int64
+	cacheFillWorkers     *int
+	cacheFillQueueSize   *int
+	cacheFillWait        *time.Duration
 	cacheMinFreeSpace    *string
 	writeBufferSizeMB    *int64
 	dataCenter           *string
@@ -125,6 +128,9 @@ func init() {
 	mountOptions.cacheDirForRead = cmdMount.Flag.String("cacheDir", os.TempDir(), "local cache directory for file chunks and meta data")
 	mountOptions.cacheSizeMBForRead = cmdMount.Flag.Int64("cacheCapacityMB", 128, "file chunk read cache capacity in MB")
 	mountOptions.cacheMemoryEntries = cmdMount.Flag.Int64("cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small file chunks kept in memory (0 disables memory caching)")
+	mountOptions.cacheFillWorkers = cmdMount.Flag.Int("cacheFillWorkers", defaultCacheFillConcurrency, "background workers filling whole chunks into the read cache")
+	mountOptions.cacheFillQueueSize = cmdMount.Flag.Int("cacheFillQueueSize", defaultCacheFillQueueSize, "maximum queued read cache fills; excess prefetches are skipped")
+	mountOptions.cacheFillWait = cmdMount.Flag.Duration("cacheFillWait", defaultCacheFillWait, "how long a read waits for a pending fill of its chunk before reading the volume server")
 	mountOptions.cacheMinFreeSpace = cmdMount.Flag.String("cacheMinFreeSpace", "1", "free space the chunk cache leaves on the disk holding -cacheDir, as a percentage like 1 or a size like 10GiB: the cache shrinks to fit above it and takes no new disk space while the disk is under it")
 	mountOptions.cacheDirForWrite = cmdMount.Flag.String("cacheDirWrite", "", "buffer writes mostly for large files")
 	mountOptions.writeBufferSizeMB = cmdMount.Flag.Int64("writeBufferSizeMB", 0, "global cap on the per-mount write buffer (memory + swap) in MB, 0 means unlimited. Bounds /tmp growth when volume uploads stall")
