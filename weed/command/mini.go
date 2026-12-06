@@ -474,6 +474,7 @@ func initMiniMasterFlags() {
 // initMiniFilerFlags initializes Filer server flag options
 func initMiniFilerFlags() {
 	miniFilerOptions.downloadCache.registerFlags(&cmdMini.Flag, "filer.")
+	miniFilerOptions.downloadCache.registerWebDavCompatibilityFlags(&cmdMini.Flag, "filer.")
 	miniFilerOptions.filerGroup = cmdMini.Flag.String("filer.filerGroup", "", "share metadata with other filers in the same filerGroup")
 	miniFilerOptions.collection = cmdMini.Flag.String("filer.collection", "", "all data will be stored in this collection")
 	miniFilerOptions.port = cmdMini.Flag.Int("filer.port", 8888, "filer server http listen port")
@@ -594,9 +595,6 @@ func initMiniWebDAVFlags() {
 	miniWebDavOptions.disk = cmdMini.Flag.String("webdav.disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	miniWebDavOptions.tlsPrivateKey = cmdMini.Flag.String("webdav.key.file", "", "path to the TLS private key file")
 	miniWebDavOptions.tlsCertificate = cmdMini.Flag.String("webdav.cert.file", "", "path to the TLS certificate file")
-	miniWebDavOptions.cacheDir = cmdMini.Flag.String("webdav.cacheDir", os.TempDir(), "local cache directory for file chunks")
-	miniWebDavOptions.cacheSizeMB = cmdMini.Flag.Int64("webdav.cacheCapacityMB", 0, "local cache capacity in MB")
-	miniWebDavOptions.cacheMemoryEntries = cmdMini.Flag.Int64("webdav.cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small file chunks kept in memory (0 disables memory caching)")
 	miniWebDavOptions.maxMB = cmdMini.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	miniWebDavOptions.filerRootPath = cmdMini.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	miniWebDavOptions.idleTimeout = cmdMini.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
@@ -1464,6 +1462,7 @@ func runMini(cmd *Command, args []string) bool {
 	}
 	// Apply loaded options to flags (explicitly provided flags win)
 	appliedOptions := applyConfigFileOptions(configOptions)
+	miniFilerOptions.downloadCache.applyWebDavCompatibilityFlags(&cmd.Flag, "filer.", appliedOptions)
 	if len(appliedOptions) > 0 {
 		pairs := make([]string, 0, len(appliedOptions))
 		for k, v := range appliedOptions {
@@ -1798,9 +1797,22 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 	waitForServiceReady("Volume", *miniOptions.v.port, bindIp)
 
 	// Start Filer (depends on master and volume)
+	var s3Stopped, webdavStopped chan struct{}
 	if *miniEnableS3 {
-		miniFilerOptions.sharedDownloadCache = make(chan *filer.DownloadCache, 1)
-		miniS3Options.sharedDownloadCache = miniFilerOptions.sharedDownloadCache
+		miniFilerOptions.s3DownloadCache = make(chan *filer.DownloadCache, 1)
+		miniS3Options.sharedDownloadCache = miniFilerOptions.s3DownloadCache
+		s3Stopped = make(chan struct{})
+		miniFilerOptions.s3Stopped = s3Stopped
+	} else {
+		miniFilerOptions.s3Stopped = nil
+	}
+	if *miniEnableWebDAV {
+		miniFilerOptions.webdavDownloadCache = make(chan *filer.DownloadCache, 1)
+		miniWebDavOptions.sharedDownloadCache = miniFilerOptions.webdavDownloadCache
+		webdavStopped = make(chan struct{})
+		miniFilerOptions.webdavStopped = webdavStopped
+	} else {
+		miniFilerOptions.webdavStopped = nil
 	}
 	go func() {
 		defer reportMiniStopped("Filer")
@@ -1819,6 +1831,7 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 		miniS3Options.shutdownCtx = miniClientsCtx()
 		done := trackMiniClient()
 		go func() {
+			defer close(s3Stopped)
 			defer done()
 			defer reportMiniStopped("S3")
 			// Iceberg and Lance live inside the S3 server; report them stopped
@@ -1837,6 +1850,7 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 		miniWebDavOptions.shutdownCtx = miniClientsCtx()
 		done := trackMiniClient()
 		go func() {
+			defer close(webdavStopped)
 			defer done()
 			defer reportMiniStopped("WebDAV")
 			startMiniService("WebDAV", func() {

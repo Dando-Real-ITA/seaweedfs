@@ -20,11 +20,37 @@ type filerDownloadCacheOptions struct {
 	cacheDir           *string
 	cacheCapacityMB    *int64
 	cacheMemoryEntries *int64
+	webdavCacheDir     *string
+	webdavCacheSizeMB  *int64
+	webdavCacheEntries *int64
 	cacheMinFreeSpace  *string
 	cacheFillWorkers   *int
 	cacheFillQueueSize *int
 	cachePrefetch      *int
 	cacheFillWait      *time.Duration
+}
+
+func (o *filerDownloadCacheOptions) registerWebDavCompatibilityFlags(fs *flag.FlagSet, filerPrefix string) {
+	o.webdavCacheDir = fs.String("webdav.cacheDir", "", "deprecated: fallback for "+filerPrefix+"cacheDir")
+	o.webdavCacheSizeMB = fs.Int64("webdav.cacheCapacityMB", 0, "deprecated: fallback for "+filerPrefix+"cacheCapacityMB")
+	o.webdavCacheEntries = fs.Int64("webdav.cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "deprecated: fallback for "+filerPrefix+"cacheInMemoryEntries")
+}
+
+func (o *filerDownloadCacheOptions) applyWebDavCompatibilityFlags(fs *flag.FlagSet, filerPrefix string, savedOptions map[string]string) {
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	for name := range savedOptions {
+		set[name] = true
+	}
+	if set["webdav.cacheDir"] && !set[filerPrefix+"cacheDir"] {
+		*o.cacheDir = *o.webdavCacheDir
+	}
+	if set["webdav.cacheCapacityMB"] && !set[filerPrefix+"cacheCapacityMB"] {
+		*o.cacheCapacityMB = *o.webdavCacheSizeMB
+	}
+	if set["webdav.cacheInMemoryEntries"] && !set[filerPrefix+"cacheInMemoryEntries"] {
+		*o.cacheMemoryEntries = *o.webdavCacheEntries
+	}
 }
 
 func (o *filerDownloadCacheOptions) registerFlags(fs *flag.FlagSet, prefix string) {

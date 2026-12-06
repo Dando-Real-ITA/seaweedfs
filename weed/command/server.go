@@ -138,6 +138,7 @@ func init() {
 	filerOptions.showUIDirectoryDelete = cmdServer.Flag.Bool("filer.ui.deleteDir", true, "enable filer UI show delete directory button")
 	filerOptions.downloadMaxMBps = cmdServer.Flag.Int("filer.downloadMaxMBps", 0, "download max speed for each download request, in MB per second")
 	filerOptions.downloadCache.registerFlags(&cmdServer.Flag, "filer.")
+	filerOptions.downloadCache.registerWebDavCompatibilityFlags(&cmdServer.Flag, "filer.")
 	filerOptions.diskType = cmdServer.Flag.String("filer.disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	filerOptions.exposeDirectoryData = cmdServer.Flag.Bool("filer.exposeDirectoryData", true, "expose directory data via filer. If false, filer UI will be inaccessible.")
 	filerOptions.tusBasePath = cmdServer.Flag.String("filer.tusBasePath", "/.tus", "TUS resumable upload endpoint base path (e.g., /.tus)")
@@ -246,9 +247,6 @@ func init() {
 	webdavOptions.disk = cmdServer.Flag.String("webdav.disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	webdavOptions.tlsPrivateKey = cmdServer.Flag.String("webdav.key.file", "", "path to the TLS private key file")
 	webdavOptions.tlsCertificate = cmdServer.Flag.String("webdav.cert.file", "", "path to the TLS certificate file")
-	webdavOptions.cacheDir = cmdServer.Flag.String("webdav.cacheDir", os.TempDir(), "local cache directory for file chunks")
-	webdavOptions.cacheSizeMB = cmdServer.Flag.Int64("webdav.cacheCapacityMB", 0, "local cache capacity in MB")
-	webdavOptions.cacheMemoryEntries = cmdServer.Flag.Int64("webdav.cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small file chunks kept in memory (0 disables memory caching)")
 	webdavOptions.maxMB = cmdServer.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	webdavOptions.filerRootPath = cmdServer.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	webdavOptions.idleTimeout = cmdServer.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
@@ -273,6 +271,7 @@ func isServerFlagPassed(name string) bool {
 }
 
 func runServer(cmd *Command, args []string) bool {
+	filerOptions.downloadCache.applyWebDavCompatibilityFlags(&cmd.Flag, "filer.", nil)
 
 	if *serverOptions.debug {
 		go http.ListenAndServe(fmt.Sprintf(":%d", *serverOptions.debugPort), nil)
@@ -475,8 +474,12 @@ func runServer(cmd *Command, args []string) bool {
 
 	if *isStartingFiler {
 		if *isStartingS3 {
-			filerOptions.sharedDownloadCache = make(chan *filer.DownloadCache, 1)
-			s3Options.sharedDownloadCache = filerOptions.sharedDownloadCache
+			filerOptions.s3DownloadCache = make(chan *filer.DownloadCache, 1)
+			s3Options.sharedDownloadCache = filerOptions.s3DownloadCache
+		}
+		if *isStartingWebDav {
+			filerOptions.webdavDownloadCache = make(chan *filer.DownloadCache, 1)
+			webdavOptions.sharedDownloadCache = filerOptions.webdavDownloadCache
 		}
 		if *filerOptions.diskType == "" && *serverOptions.v.diskType != "" {
 			filerOptions.diskType = serverOptions.v.diskType

@@ -4,12 +4,60 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 )
+
+type blockingS3ConfigurationFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	entered chan struct{}
+}
+
+func (f *blockingS3ConfigurationFiler) GetFilerConfiguration(ctx context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	close(f.entered)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestS3StartupStopsWhileWaitingForFiler(t *testing.T) {
+	if os.Getenv("WEED_TEST_S3_STARTUP_CANCELLATION") == "" {
+		// startS3Server configures a process-wide outbound address once.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestS3StartupStopsWhileWaitingForFiler$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "WEED_TEST_S3_STARTUP_CANCELLATION=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("S3 startup cancellation subprocess: %v\n%s", err, output)
+		}
+		return
+	}
+	filerServer := &blockingS3ConfigurationFiler{entered: make(chan struct{})}
+	address, _ := startFiler(t, filerServer)
+	filerAddress, bindIP := string(address), "127.0.0.1"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	options := &S3Options{filer: &filerAddress, bindIp: &bindIP, shutdownCtx: ctx}
+	done := make(chan bool, 1)
+	go func() { done <- options.startS3Server() }()
+	select {
+	case <-filerServer.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("S3 did not request filer configuration")
+	}
+	cancel()
+	select {
+	case started := <-done:
+		if started {
+			t.Fatal("S3 reported successful startup after cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("S3 did not stop after cancellation")
+	}
+}
 
 func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 	entered := make(chan struct{})
@@ -52,8 +100,12 @@ func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 	cacheClosed := make(chan struct{})
 	s3opt := &S3Options{shutdownCtx: ctx, closeDownloadCache: func() { close(cacheClosed) }}
 	shutdown := s3opt.newShutdown(func() { close(grpcStopped) }, &s3api.S3ApiServer{}, []*http.Server{server.Config})
+	s3Stopped := make(chan struct{})
+	filerClosed := make(chan struct{})
+	filerShutdown := (&FilerOptions{shutdownCtx: ctx, s3Stopped: s3Stopped}).afterCacheClientsStop(func() { close(filerClosed) })
 
 	cancel()
+	go filerShutdown()
 	select {
 	case <-httpClosing:
 	case <-time.After(5 * time.Second):
@@ -63,12 +115,14 @@ func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 
 	// Model the main Serve path joining shutdown once its listener closes.
 	serveReturned := make(chan struct{})
-	go func() { shutdown(); close(serveReturned) }()
+	go func() { shutdown(); close(s3Stopped); close(serveReturned) }()
 	select {
 	case <-serveReturned:
 		t.Fatal("Serve exit path returned while a request was still active")
 	case <-cacheClosed:
 		t.Fatal("download cache closed while a request was still active")
+	case <-filerClosed:
+		t.Fatal("filer closed while an S3 request was still active")
 	case <-requestDone:
 		t.Fatal("active request ended before it was released")
 	case <-time.After(100 * time.Millisecond):
@@ -80,6 +134,11 @@ func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 	case <-serveReturned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve exit path did not return after the request drained")
+	}
+	select {
+	case <-filerClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("filer did not shut down after S3 stopped")
 	}
 	select {
 	case <-cacheClosed:

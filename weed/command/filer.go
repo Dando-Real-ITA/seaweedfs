@@ -126,7 +126,10 @@ type FilerOptions struct {
 	remoteCacheEvictThreshold     *float64
 
 	downloadCache       filerDownloadCacheOptions
-	sharedDownloadCache chan *filer.DownloadCache
+	s3DownloadCache     chan *filer.DownloadCache
+	webdavDownloadCache chan *filer.DownloadCache
+	s3Stopped           <-chan struct{}
+	webdavStopped       <-chan struct{}
 	// shutdownCtx, when non-nil, tells startFiler to gracefully shut down its
 	// HTTP/gRPC servers once the ctx is cancelled. Used by integration tests
 	// and by weed mini; nil for standalone weed filer.
@@ -177,6 +180,7 @@ func init() {
 	f.showUIDirectoryDelete = cmdFiler.Flag.Bool("ui.deleteDir", true, "enable filer UI show delete directory button")
 	f.downloadMaxMBps = cmdFiler.Flag.Int("downloadMaxMBps", 0, "download max speed for each download request, in MB per second")
 	f.downloadCache.registerFlags(&cmdFiler.Flag, "")
+	f.downloadCache.registerWebDavCompatibilityFlags(&cmdFiler.Flag, "")
 	f.diskType = cmdFiler.Flag.String("disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	f.allowedOrigins = cmdFiler.Flag.String("allowedOrigins", "*", "comma separated list of allowed origins")
 	f.exposeDirectoryData = cmdFiler.Flag.Bool("exposeDirectoryData", true, "whether to return directory metadata and content in Filer UI")
@@ -238,9 +242,6 @@ func init() {
 	filerWebDavOptions.disk = cmdFiler.Flag.String("webdav.disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	filerWebDavOptions.tlsPrivateKey = cmdFiler.Flag.String("webdav.key.file", "", "path to the TLS private key file")
 	filerWebDavOptions.tlsCertificate = cmdFiler.Flag.String("webdav.cert.file", "", "path to the TLS certificate file")
-	filerWebDavOptions.cacheDir = cmdFiler.Flag.String("webdav.cacheDir", os.TempDir(), "local cache directory for file chunks")
-	filerWebDavOptions.cacheSizeMB = cmdFiler.Flag.Int64("webdav.cacheCapacityMB", 0, "local cache capacity in MB")
-	filerWebDavOptions.cacheMemoryEntries = cmdFiler.Flag.Int64("webdav.cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small file chunks kept in memory (0 disables memory caching)")
 	filerWebDavOptions.maxMB = cmdFiler.Flag.Int("webdav.maxMB", 4, "split files larger than the limit")
 	filerWebDavOptions.filerRootPath = cmdFiler.Flag.String("webdav.filer.path", "/", "use this remote path from filer server")
 	filerWebDavOptions.idleTimeout = cmdFiler.Flag.Int("webdav.idleTimeout", 10, "connection idle seconds")
@@ -306,6 +307,7 @@ var cmdFiler = &Command{
 }
 
 func runFiler(cmd *Command, args []string) bool {
+	f.downloadCache.applyWebDavCompatibilityFlags(&cmd.Flag, "", nil)
 	if *f.debug {
 		go http.ListenAndServe(fmt.Sprintf(":%d", *f.debugPort), nil)
 	}
@@ -339,8 +341,8 @@ func runFiler(cmd *Command, args []string) bool {
 	filerAddress := embeddedFilerAddress(*f.ip, *f.port, f.portGrpc)
 	startDelay := time.Duration(2)
 	if *filerStartS3 {
-		f.sharedDownloadCache = make(chan *filer.DownloadCache, 1)
-		filerS3Options.sharedDownloadCache = f.sharedDownloadCache
+		f.s3DownloadCache = make(chan *filer.DownloadCache, 1)
+		filerS3Options.sharedDownloadCache = f.s3DownloadCache
 		filerS3Options.filer = &filerAddress
 		filerS3Options.homeFiler = filerAddress
 		filerS3Options.ip = f.ip
@@ -361,6 +363,8 @@ func runFiler(cmd *Command, args []string) bool {
 	}
 
 	if *filerStartWebDav {
+		f.webdavDownloadCache = make(chan *filer.DownloadCache, 1)
+		filerWebDavOptions.sharedDownloadCache = f.webdavDownloadCache
 		filerWebDavOptions.filer = &filerAddress
 		filerWebDavOptions.ipBind = f.bindIp
 
@@ -657,11 +661,17 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, tlsConfig)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		// Interrupt hooks run in reverse registration order; waiting here for
+		// an unregistered client hook could deadlock hook registration.
+		interruptShutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := fo.afterCacheClientsStop(interruptShutdown)
 
-		grace.OnInterrupt(shutdown)
-		if fo.sharedDownloadCache != nil {
-			fo.sharedDownloadCache <- fs.DownloadCache()
+		grace.OnInterrupt(interruptShutdown)
+		if fo.s3DownloadCache != nil {
+			fo.s3DownloadCache <- fs.DownloadCache()
+		}
+		if fo.webdavDownloadCache != nil {
+			fo.webdavDownloadCache <- fs.DownloadCache()
 		}
 
 		if fo.shutdownCtx != nil {
@@ -689,11 +699,15 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, nil)
 		httpServers = append(httpServers, httpS)
-		shutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		interruptShutdown := newFilerShutdown(fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		shutdown := fo.afterCacheClientsStop(interruptShutdown)
 
-		grace.OnInterrupt(shutdown)
-		if fo.sharedDownloadCache != nil {
-			fo.sharedDownloadCache <- fs.DownloadCache()
+		grace.OnInterrupt(interruptShutdown)
+		if fo.s3DownloadCache != nil {
+			fo.s3DownloadCache <- fs.DownloadCache()
+		}
+		if fo.webdavDownloadCache != nil {
+			fo.webdavDownloadCache <- fs.DownloadCache()
 		}
 
 		if fo.shutdownCtx != nil {
@@ -709,6 +723,23 @@ func (fo *FilerOptions) startFiler() {
 		// Join the same shutdown sequence instead of closing the filer here.
 		shutdown()
 	}
+}
+
+func (fo *FilerOptions) afterCacheClientsStop(shutdown func()) func() {
+	if fo.s3Stopped == nil && fo.webdavStopped == nil {
+		return shutdown
+	}
+	return sync.OnceFunc(func() {
+		if fo.shutdownCtx != nil && fo.shutdownCtx.Err() != nil {
+			if fo.s3Stopped != nil {
+				<-fo.s3Stopped
+			}
+			if fo.webdavStopped != nil {
+				<-fo.webdavStopped
+			}
+		}
+		shutdown()
+	})
 }
 
 // newFilerShutdown joins shutdown callers while gRPC and HTTP drain concurrently.

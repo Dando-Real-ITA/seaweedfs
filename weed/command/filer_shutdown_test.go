@@ -1,6 +1,7 @@
 package command
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,93 @@ import (
 	"testing"
 	"time"
 )
+
+func TestMiniFilerWaitsForCacheClients(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		s3, webdav  bool
+		s3StopsLast bool
+	}{
+		{name: "S3 only", s3: true},
+		{name: "WebDAV only", webdav: true},
+		{name: "S3 stops last", s3: true, webdav: true, s3StopsLast: true},
+		{name: "WebDAV stops last", s3: true, webdav: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			options := &FilerOptions{shutdownCtx: ctx}
+			var stopS3, stopWebDav func()
+			if tc.s3 {
+				stopped := make(chan struct{})
+				options.s3Stopped = stopped
+				stopS3 = sync.OnceFunc(func() { close(stopped) })
+				t.Cleanup(stopS3)
+			}
+			if tc.webdav {
+				stopped := make(chan struct{})
+				options.webdavStopped = stopped
+				stopWebDav = sync.OnceFunc(func() { close(stopped) })
+				t.Cleanup(stopWebDav)
+			}
+			shutdownStarted := make(chan struct{})
+			shutdown := options.afterCacheClientsStop(func() { close(shutdownStarted) })
+			done := make(chan struct{})
+			go func() { shutdown(); close(done) }()
+			if tc.s3 && tc.webdav {
+				if tc.s3StopsLast {
+					stopWebDav()
+				} else {
+					stopS3()
+				}
+			}
+			select {
+			case <-shutdownStarted:
+				t.Fatal("filer shut down before all cache clients finished")
+			case <-time.After(100 * time.Millisecond):
+			}
+			if tc.s3 {
+				stopS3()
+			}
+			if tc.webdav {
+				stopWebDav()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("filer did not shut down after cache clients")
+			}
+			shutdown()
+		})
+	}
+}
+
+func TestFilerShutdownDoesNotWaitForUnstartedCacheClients(t *testing.T) {
+	s3Stopped, webdavStopped := make(chan struct{}), make(chan struct{})
+	defer close(s3Stopped)
+	defer close(webdavStopped)
+	called := false
+	shutdown := (&FilerOptions{shutdownCtx: context.Background(), s3Stopped: s3Stopped, webdavStopped: webdavStopped}).afterCacheClientsStop(func() { called = true })
+	shutdown()
+	if !called {
+		t.Fatal("filer did not shut down")
+	}
+}
+
+func TestEmbeddedWebDavUsesFilerCacheFlags(t *testing.T) {
+	for _, cmd := range []*Command{cmdFiler, cmdServer, cmdMini} {
+		for _, name := range []string{"webdav.cacheDir", "webdav.cacheCapacityMB", "webdav.cacheInMemoryEntries"} {
+			if cmd.Flag.Lookup(name) == nil {
+				t.Errorf("%s does not expose %s", cmd.UsageLine, name)
+			}
+		}
+	}
+	for _, name := range []string{"cacheDir", "cacheCapacityMB", "cacheInMemoryEntries"} {
+		if cmdWebDav.Flag.Lookup(name) == nil {
+			t.Errorf("standalone WebDAV no longer exposes %s", name)
+		}
+	}
+}
 
 func TestFilerShutdownJoinsServeDuringParallelDrain(t *testing.T) {
 	var servers []*http.Server

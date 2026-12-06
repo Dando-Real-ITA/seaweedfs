@@ -3,8 +3,8 @@
 HTTP file downloads can reuse the same `TieredChunkCache` disk implementation used by `weed mount`. The filer owns a separate instance; it must not open a running mount's cache
 files.
 
-`filer.DownloadCache` is the shared chunk fetcher of the filer, `weed mount` and WebDAV: each service keeps its own `TieredChunkCache`, and its fill workers download whole chunks
-into it, coalesced by file ID, for prefetches and reads alike. See [Mount and WebDAV](#mount-and-webdav).
+`filer.DownloadCache` is the shared chunk fetcher of the filer, S3, `weed mount` and WebDAV. Fill workers download whole chunks into a `TieredChunkCache`, coalesced by file ID.
+Embedded S3 and WebDAV share the filer's instance; standalone S3, mount and WebDAV use their own. See [S3](#s3) and [Mount and WebDAV](#mount-and-webdav).
 
 ## Options
 
@@ -19,7 +19,7 @@ into it, coalesced by file ID, for prefetches and reads alike. See [Mount and We
 | `-cachePrefetch` | `4` | Chunks after the one being streamed queued for fills. Zero disables prefetch. |
 | `-cacheFillWait` | `10s` | How long a download waits for a pending fill of its chunk before reading the volume server. |
 
-For `weed server`, prefix these options with `filer.` (for example `-filer.cacheDir`). These options apply only to the filer's HTTP chunk-backed downloads.
+For `weed server` and `weed mini`, prefix these options with `filer.` (for example `-filer.cacheDir`). Embedded S3 and WebDAV use the same cache and fill settings.
 
 The memory tier holds chunks up to 1 MiB, with the configured entry limit; larger chunks remain streamed to disk.
 The in-memory tier is independent of the segmented-FIFO disk eviction policy.
@@ -74,7 +74,7 @@ that fails after bytes were sent still fails the response: it falls back to the 
 
 ## Mount and WebDAV
 
-`weed mount` (when `-cacheCapacityMB` is positive) and WebDAV (when its cache capacity is positive) read through the same fetcher with their own chunk caches:
+`weed mount` and standalone WebDAV (when their `-cacheCapacityMB` is positive) read through the same fetcher with their own chunk caches:
 
 - A chunk the cache can retain is read with `ReadAt` from the cache. On a miss, a full-chunk view starts or joins the chunk's fill and reads it back once retained, so
   concurrent readers and read-ahead download it once. A view clipped to part of its chunk, and random-pattern reads, fetch just their range, as before.
@@ -91,11 +91,23 @@ that fails after bytes were sent still fails the response: it falls back to the 
 | `-cacheFillQueueSize` | `1024` | Maximum queued fills; excess prefetches are skipped. |
 | `-cacheFillWait` | `10s` | How long a read waits for a pending fill before reading the volume server. |
 
-WebDAV uses the default fill settings.
+Standalone WebDAV uses the default fill settings. Embedded WebDAV shares the filer's cache and its prefetch and fill settings with filer HTTP and embedded S3.
+The legacy embedded `-webdav.cacheDir`, `-webdav.cacheCapacityMB` and `-webdav.cacheInMemoryEntries` flags remain as deprecated fallbacks for the corresponding filer cache
+options. Each explicitly set filer option takes precedence over its WebDAV fallback, including when set to an empty value or zero. These flags configure the shared cache for
+all embedded services, not a separate WebDAV cache.
+When the filer cache is disabled, embedded WebDAV falls back to in-memory read-ahead without opening a separate retained cache. Standalone `weed webdav` keeps its own
+`-cacheDir`, `-cacheCapacityMB` and `-cacheInMemoryEntries` flags.
 
 ## S3
 
-The S3 gateway is a separate process with its own `ReaderCache` and no download cache, so its reads keep the in-memory `ReaderCache` path and its read-ahead. Like the other
-readers it now caches every chunk that fits its in-memory chunk cache (up to 8 MiB) rather than only the first 8 MiB of each object. Its server-side
-encrypted streams, which lost their prefetch with `PrepareStreamContentWithPrefetch`, read without one. Giving the gateway a `DownloadCache` over its chunk cache (and passing
-it to `getEncryptedStreamFromVolumes`) would let it share this fetcher; that is left for later.
+Embedded S3 shares its filer's cache, fill workers and prefetch settings. Configure `-cacheDir` on `weed filer`, or `-filer.cacheDir` on `weed server` and `weed mini`.
+The filer owns and closes the shared cache after S3 shuts down.
+
+Standalone `weed s3` can create its own cache with `-download.cacheDir`. The options in the table above use the `download.` prefix, for example
+`-download.cacheCapacityMB`, `-download.cachePrefetch` and `-download.cacheFillWait`. For `weed server` with S3 but without an embedded filer, use `-s3.download.` instead.
+Standalone S3 owns a locked cache directory scoped to its advertised host, S3 port, and configured filer and master addresses. It must not open another service's cache files.
+
+Ordinary S3 GETs and server-side encrypted streams use the shared cache and read-ahead. Volume-level encryption is decoded before caching; S3 SSE ciphertext remains encrypted
+in the cache and is decrypted by the S3 layer when serving the object. If the disk cache is disabled, S3 retains its existing `ReaderCache` read-ahead, including for encrypted
+streams. `-cacheCapacityMB` on standalone S3 (or `-s3.cacheCapacityMB` when embedded) remains the legacy in-memory chunk cache; when the download cache is enabled, its memory
+and disk tiers take precedence. `-readerCacheSizeMB` still bounds in-memory fallback buffers.

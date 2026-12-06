@@ -344,9 +344,16 @@ func (s3opt *S3Options) startS3Server() bool {
 	var filerCipher bool
 	var filerDigest string
 
+	ctx := context.Background()
+	if s3opt.shutdownCtx != nil {
+		ctx = s3opt.shutdownCtx
+	}
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		err := pb.WithOneOfGrpcFilerClients(false, filerAddresses, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return fmt.Errorf("get filer configuration: %v", err)
 			}
@@ -366,12 +373,24 @@ func (s3opt *S3Options) startS3Server() bool {
 			return nil
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return false
+			}
 			glog.V(2).Infof("wait to connect to filers %v grpc address", filerAddresses)
-			time.Sleep(time.Second)
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return false
+			}
 		} else {
 			glog.V(0).Infof("connected to filers %v", filerAddresses)
 			break
 		}
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 	adoptFilerDigest(*s3opt.filer, filerDigest)
 
@@ -440,6 +459,9 @@ func (s3opt *S3Options) startS3Server() bool {
 		}
 		s3opt.closeDownloadCache = closeCache
 		defer closeCache()
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 
 	lanceListener, lanceLocalListener := s3opt.listenLance(listenOnLocalhost)

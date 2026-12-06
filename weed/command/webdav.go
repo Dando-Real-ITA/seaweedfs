@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -18,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 )
 
 var (
@@ -25,20 +27,21 @@ var (
 )
 
 type WebDavOption struct {
-	filer              *string
-	ipBind             *string
-	filerRootPath      *string
-	port               *int
-	collection         *string
-	replication        *string
-	disk               *string
-	tlsPrivateKey      *string
-	tlsCertificate     *string
-	cacheDir           *string
-	cacheSizeMB        *int64
-	cacheMemoryEntries *int64
-	maxMB              *int
-	idleTimeout        *int
+	filer               *string
+	ipBind              *string
+	filerRootPath       *string
+	port                *int
+	collection          *string
+	replication         *string
+	disk                *string
+	tlsPrivateKey       *string
+	tlsCertificate      *string
+	cacheDir            *string
+	cacheSizeMB         *int64
+	cacheMemoryEntries  *int64
+	sharedDownloadCache <-chan *filer.DownloadCache
+	maxMB               *int
+	idleTimeout         *int
 	// shutdownCtx, when non-nil, tells startWebDav to gracefully shut down the
 	// HTTP server once the ctx is cancelled. Used by weed mini; nil for
 	// standalone weed webdav.
@@ -86,7 +89,9 @@ func runWebDav(cmd *Command, args []string) bool {
 // resolvePaths expands "~" in every user-supplied path flag.
 // Idempotent — safe to call from any entry point.
 func (wo *WebDavOption) resolvePaths() {
-	*wo.cacheDir = util.ResolvePath(*wo.cacheDir)
+	if wo.cacheDir != nil {
+		*wo.cacheDir = util.ResolvePath(*wo.cacheDir)
+	}
 	*wo.tlsCertificate = util.ResolvePath(*wo.tlsCertificate)
 	*wo.tlsPrivateKey = util.ResolvePath(*wo.tlsPrivateKey)
 }
@@ -118,10 +123,17 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	var cipher bool
 	var digest string
+	ctx := context.Background()
+	if wo.shutdownCtx != nil {
+		ctx = wo.shutdownCtx
+	}
 	// connect to filer
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return fmt.Errorf("get filer %s configuration: %v", filerAddress, err)
 			}
@@ -131,7 +143,17 @@ func (wo *WebDavOption) startWebDav() bool {
 		})
 		if err != nil {
 			glog.V(2).Infof("wait to connect to filer %s grpc address %s", *wo.filer, filerAddress.ToGrpcAddress())
-			time.Sleep(time.Second)
+			if wo.shutdownCtx == nil {
+				time.Sleep(time.Second)
+			} else {
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-timer.C:
+				case <-wo.shutdownCtx.Done():
+					timer.Stop()
+					return false
+				}
+			}
 		} else {
 			glog.V(0).Infof("connected to filer %s grpc address %s", *wo.filer, filerAddress.ToGrpcAddress())
 			break
@@ -139,6 +161,22 @@ func (wo *WebDavOption) startWebDav() bool {
 	}
 	adoptFilerDigest(*wo.filer, digest)
 
+	var downloadCache *filer.DownloadCache
+	var cacheDir string
+	var cacheSizeMB, cacheMemoryEntries int64
+	if wo.sharedDownloadCache != nil {
+		var done <-chan struct{}
+		if wo.shutdownCtx != nil {
+			done = wo.shutdownCtx.Done()
+		}
+		select {
+		case downloadCache = <-wo.sharedDownloadCache:
+		case <-done:
+			return false
+		}
+	} else {
+		cacheDir, cacheSizeMB, cacheMemoryEntries = *wo.cacheDir, *wo.cacheSizeMB, *wo.cacheMemoryEntries
+	}
 	ws, webdavServer_err := weed_server.NewWebDavServer(&weed_server.WebDavOption{
 		Filer:              filerAddress,
 		FilerRootPath:      *wo.filerRootPath,
@@ -149,9 +187,10 @@ func (wo *WebDavOption) startWebDav() bool {
 		Uid:                uid,
 		Gid:                gid,
 		Cipher:             cipher,
-		CacheDir:           *wo.cacheDir,
-		CacheSizeMB:        *wo.cacheSizeMB,
-		CacheMemoryEntries: *wo.cacheMemoryEntries,
+		CacheDir:           cacheDir,
+		CacheSizeMB:        cacheSizeMB,
+		CacheMemoryEntries: cacheMemoryEntries,
+		DownloadCache:      downloadCache,
 		MaxMB:              *wo.maxMB,
 		BasicAuth:          basicAuth,
 	})
@@ -169,10 +208,12 @@ func (wo *WebDavOption) startWebDav() bool {
 		glog.Fatalf("WebDav Server listener on %s error: %v", listenAddress, err)
 	}
 
+	shutdown := newGracefulShutdown(func() {}, ws.Shutdown, httpS)
+	grace.OnInterrupt(shutdown)
 	if wo.shutdownCtx != nil {
 		go func() {
 			<-wo.shutdownCtx.Done()
-			httpS.Shutdown(context.Background())
+			shutdown()
 		}()
 	}
 
@@ -194,6 +235,7 @@ func (wo *WebDavOption) startWebDav() bool {
 		}
 	}
 
+	shutdown()
 	return true
 
 }
