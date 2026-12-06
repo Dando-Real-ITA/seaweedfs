@@ -242,9 +242,9 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 			}
 			urlStrings := fileId2Url[chunkView.FileId]
 			start := time.Now()
-			jwt := jwtFunc(chunkView.FileId)
+			fileId := chunkView.FileId
 			invalidator, _ := masterClient.(CacheInvalidator)
-			_, err := retriedStreamFetchChunkData(ctx, writer, urlStrings, jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
+			_, err := fetchChunkDataWithRetry(ctx, writer, urlStrings, func() string { return jwtFunc(fileId) }, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
 
 			if err != nil && ctx.Err() != nil {
 				return ctx.Err()

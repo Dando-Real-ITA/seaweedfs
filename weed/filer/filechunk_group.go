@@ -58,6 +58,11 @@ func NewChunkGroup(lookupFn wdclient.LookupFileIdFunctionType, chunkCache chunk_
 	return group, err
 }
 
+// SetDownloadCache sets the cache used for eligible reads and prefetches.
+func (group *ChunkGroup) SetDownloadCache(dc *DownloadCache) {
+	group.readerCache.SetDownloadCache(dc)
+}
+
 // GetPrefetchCount returns the number of chunks to prefetch ahead during sequential reads.
 // This is derived from concurrentReaders to keep the network pipeline full.
 func (group *ChunkGroup) GetPrefetchCount() int {

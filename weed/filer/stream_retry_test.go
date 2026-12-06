@@ -2,11 +2,16 @@ package filer
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,8 +37,7 @@ func TestChunkFetchRetriesSingleVolume(t *testing.T) {
 					}
 					return
 				}
-				w.Header().Set("Range", r.Header.Get("Range"))
-				_, _ = io.WriteString(w, "0123456789")
+				serveRange(w, r, "0123456789")
 			}))
 			defer srv.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
@@ -91,7 +95,7 @@ func TestChunkFetchRetriesReplicaBeforeBackoff(t *testing.T) {
 	defer bad.Close()
 	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		second.Add(1)
-		_, _ = io.WriteString(w, "0123456789")
+		serveRange(w, r, "0123456789")
 	}))
 	defer good.Close()
 	var output bytes.Buffer
@@ -101,22 +105,172 @@ func TestChunkFetchRetriesReplicaBeforeBackoff(t *testing.T) {
 	}
 }
 
-func TestChunkFetchDoesNotRetryPublishedPrefix(t *testing.T) {
+func serveRange(w http.ResponseWriter, r *http.Request, data string) {
+	http.ServeContent(w, r, "", time.Time{}, strings.NewReader(data))
+}
+
+func shortenStreamHedgeDelays(t *testing.T, answer, stall time.Duration) {
+	oldAnswer, oldStall := streamHedgeAnswerDelay, streamHedgeStallDelay
+	streamHedgeAnswerDelay, streamHedgeStallDelay = answer, stall
+	t.Cleanup(func() { streamHedgeAnswerDelay, streamHedgeStallDelay = oldAnswer, oldStall })
+}
+
+func TestChunkFetchResumesLiveStreamFromWrittenOffset(t *testing.T) {
 	util_http.InitGlobalHttpClient()
 	var attempts atomic.Int32
+	var resumeRange atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "10")
 		if attempts.Add(1) == 1 {
-			_, _ = io.WriteString(w, "BAD")
-		} else {
-			_, _ = io.WriteString(w, "0123456789")
+			w.Header().Set("Content-Length", "10")
+			_, _ = io.WriteString(w, "012")
+			return
 		}
+		resumeRange.Store(r.Header.Get("Range"))
+		serveRange(w, r, "0123456789")
 	}))
 	defer srv.Close()
 	var out bytes.Buffer
 	writer := struct{ io.Writer }{&out}
 	n, err := retriedStreamFetchChunkData(t.Context(), writer, []string{srv.URL}, "", nil, false, true, 0, 10, nil)
-	if err == nil || n != 3 || out.String() != "BAD" || attempts.Load() != 1 {
-		t.Fatalf("written=%d body=%q attempts=%d err=%v", n, out.String(), attempts.Load(), err)
+	if err != nil || n != 10 || out.String() != "0123456789" || attempts.Load() != 2 || resumeRange.Load() != "bytes=3-9" {
+		t.Fatalf("written=%d body=%q attempts=%d range=%v err=%v", n, out.String(), attempts.Load(), resumeRange.Load(), err)
+	}
+}
+
+func TestChunkFetchResumesGzippedChunkBySkipping(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	data := make([]byte, 4<<20)
+	rand.New(rand.NewSource(1)).Read(data)
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	_, _ = gz.Write(data)
+	_ = gz.Close()
+	var attempts atomic.Int32
+	var ranges []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		mu.Unlock()
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(compressed.Len()))
+		if attempts.Add(1) == 1 {
+			_, _ = w.Write(compressed.Bytes()[:compressed.Len()/2])
+			return
+		}
+		_, _ = w.Write(compressed.Bytes())
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	writer := struct{ io.Writer }{&out}
+	n, err := retriedStreamFetchChunkData(t.Context(), writer, []string{srv.URL}, "", nil, true, true, 0, len(data), nil)
+	if err != nil || n != int64(len(data)) || !bytes.Equal(out.Bytes(), data) || attempts.Load() != 2 {
+		t.Fatalf("written=%d equal=%v attempts=%d err=%v", n, bytes.Equal(out.Bytes(), data), attempts.Load(), err)
+	}
+	if ranges[1] != "" {
+		t.Fatalf("a gzipped chunk must be read again whole, got range %q", ranges[1])
+	}
+}
+
+func TestChunkFetchHedgesStalledBody(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	shortenStreamHedgeDelays(t, time.Second, 20*time.Millisecond)
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		_, _ = io.WriteString(w, "01234")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer stalled.Close()
+	var hedgeRange atomic.Value
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hedgeRange.Store(r.Header.Get("Range"))
+		serveRange(w, r, "0123456789")
+	}))
+	defer healthy.Close()
+	var out bytes.Buffer
+	writer := struct{ io.Writer }{&out}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	n, err := retriedStreamFetchChunkData(ctx, writer, []string{stalled.URL, healthy.URL}, "", nil, false, true, 0, 10, nil)
+	if err != nil || n != 10 || out.String() != "0123456789" || hedgeRange.Load() != "bytes=5-9" {
+		t.Fatalf("written=%d body=%q range=%v err=%v", n, out.String(), hedgeRange.Load(), err)
+	}
+}
+
+func TestChunkFetchHedgesSilentLocation(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	shortenStreamHedgeDelays(t, 20*time.Millisecond, 20*time.Millisecond)
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer silent.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRange(w, r, "0123456789")
+	}))
+	defer healthy.Close()
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	n, err := retriedStreamFetchChunkData(ctx, &out, []string{silent.URL, healthy.URL}, "", nil, false, true, 0, 10, nil)
+	if err != nil || n != 10 || out.String() != "0123456789" {
+		t.Fatalf("written=%d body=%q err=%v", n, out.String(), err)
+	}
+}
+
+type slowWriter struct {
+	out   bytes.Buffer
+	delay time.Duration
+}
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return w.out.Write(p)
+}
+
+func TestChunkFetchSlowWriterIsNotHedged(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	shortenStreamHedgeDelays(t, 20*time.Millisecond, 5*time.Millisecond)
+	data := strings.Repeat("x", 1<<20)
+	var first, second atomic.Int32
+	serve := func(count *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			count.Add(1)
+			serveRange(w, r, data)
+		}))
+	}
+	a, b := serve(&first), serve(&second)
+	defer a.Close()
+	defer b.Close()
+	writer := &slowWriter{delay: 30 * time.Millisecond}
+	n, err := retriedStreamFetchChunkData(t.Context(), writer, []string{a.URL, b.URL}, "", nil, false, true, 0, len(data), nil)
+	if err != nil || n != int64(len(data)) || writer.out.String() != data || first.Load()+second.Load() != 1 {
+		t.Fatalf("written=%d requests=%d/%d err=%v", n, first.Load(), second.Load(), err)
+	}
+}
+
+func TestChunkFetchNotFoundOnlyWhenEveryLocationSaysSo(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	missing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer missing.Close()
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	for _, tc := range []struct {
+		urls     []string
+		notFound bool
+	}{
+		{[]string{missing.URL, missing.URL}, true},
+		{[]string{missing.URL, down.URL}, false},
+		{[]string{down.URL, missing.URL}, false},
+	} {
+		f := &chunkFetch{writer: io.Discard, jwt: func() string { return "" }, isFullChunk: true, size: 10, rangeable: true}
+		p := f.pass(t.Context(), tc.urls)
+		if p.err == nil || errors.Is(p.err, util_http.ErrNotFound) != tc.notFound {
+			t.Fatalf("urls=%v err=%v, want not found %v", tc.urls, p.err, tc.notFound)
+		}
 	}
 }

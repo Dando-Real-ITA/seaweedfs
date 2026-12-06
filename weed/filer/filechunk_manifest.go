@@ -453,7 +453,7 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 // answers. refreshUrls may be nil; when a location failed and a later one
 // answered, it is called so the reads that follow start from a fresh list.
 func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, jwt string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
-	return fetchChunkDataWithRetry(ctx, writer, urlStrings, jwt, cipherKey, isGzipped, isFullChunk, offset, size, refreshUrls)
+	return fetchChunkDataWithRetry(ctx, writer, urlStrings, func() string { return jwt }, cipherKey, isGzipped, isFullChunk, offset, size, refreshUrls)
 }
 
 // SmallChunkManifestBatch is how many chunks under smallChunkSize fold into one

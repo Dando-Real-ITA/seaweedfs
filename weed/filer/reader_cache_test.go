@@ -18,6 +18,9 @@ type mockChunkCacheForReaderCache struct {
 	data     map[string][]byte
 	hitCount int32
 	mu       sync.Mutex
+	// noRetain makes readers keep every chunk out of the cache, so tests of
+	// in-memory downloads are not served from it
+	noRetain bool
 }
 
 type mockCacheInvalidatorForReaderCache struct {
@@ -45,6 +48,12 @@ func newMockChunkCacheForReaderCache() *mockChunkCacheForReaderCache {
 	}
 }
 
+func newNonRetainingChunkCache() *mockChunkCacheForReaderCache {
+	c := newMockChunkCacheForReaderCache()
+	c.noRetain = true
+	return c
+}
+
 func (m *mockChunkCacheForReaderCache) GetChunk(fileId string, minSize uint64) []byte {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -69,10 +78,14 @@ func (m *mockChunkCacheForReaderCache) ReadChunkAt(data []byte, fileId string, o
 func (m *mockChunkCacheForReaderCache) SetChunk(fileId string, data []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.data[fileId] = data
+	// a copy, as the real caches keep: readers recycle the buffer
+	m.data[fileId] = append([]byte(nil), data...)
 }
 
 func (m *mockChunkCacheForReaderCache) GetMaxFilePartSizeInCache() uint64 {
+	if m.noRetain {
+		return 0
+	}
 	return 1024 * 1024 // 1MB
 }
 
@@ -1174,6 +1187,40 @@ func TestReaderCacheDestroyCancelsDownloadAfterItsLastStream(t *testing.T) {
 	}
 	if err := <-fetchEnded; err != context.Canceled {
 		t.Fatalf("orphaned download: got %v, want context.Canceled", err)
+	}
+}
+
+// Every chunk that fits the cache is retained, wherever it sits in the file:
+// the old cutoff cached only chunks ending within the cache's max file part.
+func TestMaybeCacheRetainsChunkPastFileOffsetCutoff(t *testing.T) {
+	cache := newMockChunkCacheForReaderCache()
+	data := []byte("a chunk far into a large file")
+	rc := NewReaderCache(10, cache, func(context.Context, string) ([]string, error) {
+		return []string{"http://volume/unused"}, nil
+	}, nil)
+	defer rc.destroy()
+	rc.fetchChunkDataFn = func(ctx context.Context, buffer []byte, urlStrings []string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, fileId string, refreshUrls util_http.RefreshUrlsFunc) (int, error) {
+		return copy(buffer, data), nil
+	}
+
+	fileId := "3077,02c3475d67aaf564"
+	viewOffset := int64(cache.GetMaxFilePartSizeInCache()) * 4
+	rc.MaybeCache(&Interval[*ChunkView]{Value: &ChunkView{
+		FileId: fileId, ViewOffset: viewOffset, ViewSize: uint64(len(data)), ChunkSize: uint64(len(data)),
+	}}, 1)
+
+	rc.RLock()
+	cacher := rc.downloaders[fileId]
+	rc.RUnlock()
+	if cacher == nil {
+		t.Fatal("MaybeCache started no download")
+	}
+	<-cacher.done
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if string(cache.data[fileId]) != string(data) {
+		t.Fatalf("chunk at offset %d not cached: got %q", viewOffset, cache.data[fileId])
 	}
 }
 

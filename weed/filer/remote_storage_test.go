@@ -2,6 +2,7 @@ package filer
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -138,11 +139,21 @@ func (e assertError) Error() string { return string(e) }
 func TestLoadRemoteStorageConfigurationsAndMapping_DropsClientsOfRemovedRemotes(t *testing.T) {
 	remote_storage.ResetRemoteStorageClients()
 	t.Cleanup(remote_storage.ResetRemoteStorageClients)
+	var closedMu sync.Mutex
 	closed := map[string]int{}
+	closeCount := func(name string) int {
+		closedMu.Lock()
+		defer closedMu.Unlock()
+		return closed[name]
+	}
 	cache := func(name string) {
 		conf := &remote_pb.RemoteConf{Name: name, Type: "s3", S3Endpoint: "https://s3.example.com", S3Region: "us-east-1"}
 		_, err := remote_storage.GetRemoteStorageWith("guarded", conf, "", func(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, func(), error) {
-			return &stubRemoteClient{}, func() { closed[name]++ }, nil
+			return &stubRemoteClient{}, func() {
+				closedMu.Lock()
+				closed[name]++
+				closedMu.Unlock()
+			}, nil
 		})
 		require.NoError(t, err)
 	}
@@ -157,14 +168,14 @@ func TestLoadRemoteStorageConfigurationsAndMapping_DropsClientsOfRemovedRemotes(
 	cache("gone")
 	f := newTestFiler(t, store, NewFilerRemoteStorage())
 	require.NoError(t, f.RemoteStorage.LoadRemoteStorageConfigurationsAndMapping(f))
-	assert.Zero(t, closed["good"], "a configured remote keeps its client")
-	assert.Positive(t, closed["gone"], "a removed remote's client is closed")
+	assert.Zero(t, closeCount("good"), "a configured remote keeps its client")
+	assert.Positive(t, closeCount("gone"), "a removed remote's client is closed")
 
 	// no /etc/remote at all (the listing answers ErrNotFound): every remote is gone
 	empty := newTestFiler(t, newStubFilerStore(), NewFilerRemoteStorage())
 	empty.Store = NewFilerStoreWrapper(etcRemoteNotFoundStore{newStubFilerStore()})
 	require.NoError(t, empty.RemoteStorage.LoadRemoteStorageConfigurationsAndMapping(empty))
-	assert.Positive(t, closed["good"], "with no /etc/remote, no remote keeps a client")
+	assert.Positive(t, closeCount("good"), "with no /etc/remote, no remote keeps a client")
 }
 
 // a store in which /etc/remote does not exist: its listing answers filer_pb.ErrNotFound

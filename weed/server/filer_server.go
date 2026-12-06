@@ -535,6 +535,11 @@ func (fs *FilerServer) checkWithMaster() {
 	}
 }
 
+// DownloadCache returns the cache owned by the filer for in-process readers.
+func (fs *FilerServer) DownloadCache() *filer.DownloadCache {
+	return fs.downloadCache
+}
+
 // Shutdown gracefully shuts down the filer server by waiting for in-flight uploads to complete.
 // This prevents data corruption when the process receives SIGTERM during active uploads.
 func (fs *FilerServer) Shutdown() {

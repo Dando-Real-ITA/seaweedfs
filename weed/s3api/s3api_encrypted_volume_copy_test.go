@@ -4,10 +4,24 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // TestCreateDestinationChunkPreservesEncryption tests that createDestinationChunk preserves CipherKey and IsCompressed
@@ -267,6 +281,170 @@ func TestGetEncryptedStreamFromVolumesRangesInlineContent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEncryptedStreamPrefetchAndSharedDownloadCache(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	key := GenerateTestSSECKey(9)
+	customerKey := &SSECustomerKey{Algorithm: s3_constants.SSEAlgorithmAES256, Key: key.Key, KeyMD5: key.KeyMD5}
+	plain := []byte("first part of a secret and second part of a secret")
+	encrypted, iv, err := CreateSSECEncryptedReader(bytes.NewReader(plain), customerKey)
+	require.NoError(t, err)
+	ciphertext, err := io.ReadAll(encrypted)
+	require.NoError(t, err)
+	split := len(ciphertext) / 2
+	chunks := []*filer_pb.FileChunk{
+		{Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 1, Cookie: 1}, Size: uint64(split)},
+		{Fid: &filer_pb.FileId{VolumeId: 9, FileKey: 1, Cookie: 1}, Offset: int64(split), Size: uint64(len(ciphertext) - split)},
+	}
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(ciphertext))}, Chunks: chunks}
+
+	for _, tc := range []struct {
+		name     string
+		cache    bool
+		prefetch int
+	}{
+		{name: "without disk cache"},
+		{name: "shared disk cache", cache: true, prefetch: 1},
+		{name: "prefetch disabled", cache: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := map[string][]byte{
+				chunks[0].GetFileIdString(): ciphertext[:split],
+				chunks[1].GetFileIdString(): ciphertext[split:],
+			}
+			secondRequested := make(chan struct{})
+			var once sync.Once
+			volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fid := strings.TrimPrefix(r.URL.Path, "/")
+				data, ok := objects[fid]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				if fid == chunks[1].GetFileIdString() {
+					once.Do(func() { close(secondRequested) })
+				}
+				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+			}))
+			defer volume.Close()
+			addr := startFakeFiler(t, &manifestVolumeFiler{volumeServer: strings.TrimPrefix(volume.URL, "http://")})
+			client := wdclient.NewFilerClient([]pb.ServerAddress{addr}, grpc.WithTransportCredentials(insecure.NewCredentials()), "")
+			defer client.Close()
+
+			option := &S3ApiServerOption{}
+			if tc.cache {
+				tiered := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
+				defer tiered.Shutdown()
+				option.DownloadCache = &filer.DownloadCache{Cache: tiered, PrefetchCount: tc.prefetch}
+				defer option.DownloadCache.Close()
+			}
+			readerCache, err := newS3ReaderCache(option, client)
+			require.NoError(t, err)
+			s3a := &S3ApiServer{option: option, filerClient: client, readerCache: readerCache, downloadCache: option.DownloadCache}
+
+			stream, err := s3a.getEncryptedStreamFromVolumes(t.Context(), entry, 0, int64(len(ciphertext)))
+			require.NoError(t, err)
+			first := make([]byte, 1)
+			_, err = io.ReadFull(stream, first)
+			require.NoError(t, err)
+			if tc.cache && tc.prefetch == 0 {
+				select {
+				case <-secondRequested:
+					t.Fatal("prefetch disabled but next chunk was requested")
+				case <-time.After(100 * time.Millisecond):
+				}
+			} else {
+				select {
+				case <-secondRequested:
+				case <-time.After(5 * time.Second):
+					t.Fatal("next chunk was not prefetched while reading the first")
+				}
+			}
+			rest, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.NoError(t, stream.Close())
+			got := append(first, rest...)
+			require.Equal(t, ciphertext, got)
+			decrypted, err := CreateSSECDecryptedReader(bytes.NewReader(got), customerKey, iv)
+			require.NoError(t, err)
+			gotPlain, err := io.ReadAll(decrypted)
+			require.NoError(t, err)
+			require.Equal(t, plain, gotPlain)
+
+			if tc.cache {
+				require.Eventually(t, func() bool {
+					return option.DownloadCache.Cache.HasChunk(chunks[0].GetFileIdString(), int64(split)) &&
+						option.DownloadCache.Cache.HasChunk(chunks[1].GetFileIdString(), int64(len(ciphertext)-split))
+				}, 5*time.Second, 10*time.Millisecond)
+				volume.Close()
+				request := httptest.NewRequest(http.MethodGet, "/bucket/object", nil)
+				request.Header.Set("Range", "bytes=3-8")
+				response := httptest.NewRecorder()
+				require.NoError(t, s3a.streamFromVolumeServers(response, request, entry, "", "bucket", "object", ""))
+				require.Equal(t, http.StatusPartialContent, response.Code)
+				require.Equal(t, ciphertext[3:9], response.Body.Bytes())
+
+				stream, err = s3a.getEncryptedStreamFromVolumes(t.Context(), entry, 3, 6)
+				require.NoError(t, err)
+				got, err = io.ReadAll(stream)
+				require.NoError(t, err)
+				require.NoError(t, stream.Close())
+				require.Equal(t, ciphertext[3:9], got)
+
+				start := int64(split - 3)
+				stream, err = s3a.getEncryptedStreamFromVolumes(t.Context(), entry, start, 6)
+				require.NoError(t, err)
+				got, err = io.ReadAll(stream)
+				require.NoError(t, err)
+				require.NoError(t, stream.Close())
+				require.Equal(t, ciphertext[start:start+6], got)
+			} else {
+				start := int64(split - 3)
+				stream, err = s3a.getEncryptedStreamFromVolumes(t.Context(), entry, start, 6)
+				require.NoError(t, err)
+				got, err = io.ReadAll(stream)
+				require.NoError(t, err)
+				require.NoError(t, stream.Close())
+				require.Equal(t, ciphertext[start:start+6], got)
+			}
+		})
+	}
+}
+
+func TestS3DownloadCacheColdGetReusedByEncryptedStream(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	payload := []byte("chunk stored in the shared cache")
+	chunk := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 8, FileKey: 1, Cookie: 1}, Size: uint64(len(payload))}
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(payload))}, Chunks: []*filer_pb.FileChunk{chunk}}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(payload))
+	}))
+	defer volume.Close()
+	addr := startFakeFiler(t, &manifestVolumeFiler{volumeServer: strings.TrimPrefix(volume.URL, "http://")})
+	client := wdclient.NewFilerClient([]pb.ServerAddress{addr}, grpc.WithTransportCredentials(insecure.NewCredentials()), "")
+	defer client.Close()
+	tiered := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
+	defer tiered.Shutdown()
+	cache := &filer.DownloadCache{Cache: tiered, PrefetchCount: 1}
+	defer cache.Close()
+	option := &S3ApiServerOption{DownloadCache: cache}
+	readerCache, err := newS3ReaderCache(option, client)
+	require.NoError(t, err)
+	s3a := &S3ApiServer{option: option, filerClient: client, readerCache: readerCache, downloadCache: cache}
+	response := httptest.NewRecorder()
+	err = s3a.streamFromVolumeServers(response, httptest.NewRequest(http.MethodGet, "/bucket/object", nil), entry, "", "bucket", "object", "")
+	require.NoError(t, err)
+	require.Equal(t, payload, response.Body.Bytes())
+	require.True(t, tiered.HasChunk(chunk.GetFileIdString(), int64(len(payload))))
+
+	volume.Close()
+	stream, err := s3a.getEncryptedStreamFromVolumes(t.Context(), entry, 2, 8)
+	require.NoError(t, err)
+	got, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.NoError(t, stream.Close())
+	require.Equal(t, payload[2:10], got)
 }
 
 func TestDetermineUnifiedCopyStrategySSES3(t *testing.T) {

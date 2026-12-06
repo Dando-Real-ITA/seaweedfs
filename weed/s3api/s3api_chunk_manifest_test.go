@@ -15,9 +15,11 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/require"
 )
@@ -143,6 +145,9 @@ func TestSSECReadsResolveChunkManifests(t *testing.T) {
 	)
 	t.Cleanup(filerClient.Close)
 	s3a := &S3ApiServer{option: &S3ApiServerOption{}, filerClient: filerClient}
+	readerCache, err := newS3ReaderCache(s3a.option, filerClient)
+	require.NoError(t, err)
+	s3a.readerCache = readerCache
 
 	newEntry := func() *filer_pb.Entry {
 		entryManifests := make([]*filer_pb.FileChunk, len(manifests))
@@ -171,6 +176,22 @@ func TestSSECReadsResolveChunkManifests(t *testing.T) {
 		sseType := s3a.detectPrimarySSEType(entry)
 		w := httptest.NewRecorder()
 		err := s3a.streamFromVolumeServersWithSSE(w, newRequest(), entry, sseType, "bucket", "object", "")
+		require.NoError(t, err)
+		require.Equal(t, plaintext, w.Body.Bytes())
+	})
+
+	t.Run("full object with download cache", func(t *testing.T) {
+		tiered := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
+		defer tiered.Shutdown()
+		cache := &filer.DownloadCache{Cache: tiered, PrefetchCount: 1}
+		defer cache.Close()
+		cachedServer := &S3ApiServer{option: &S3ApiServerOption{DownloadCache: cache}, filerClient: filerClient, downloadCache: cache}
+		var err error
+		cachedServer.readerCache, err = newS3ReaderCache(cachedServer.option, filerClient)
+		require.NoError(t, err)
+		entry := newEntry()
+		w := httptest.NewRecorder()
+		err = cachedServer.streamFromVolumeServersWithSSE(w, newRequest(), entry, cachedServer.detectPrimarySSEType(entry), "bucket", "object", "")
 		require.NoError(t, err)
 		require.Equal(t, plaintext, w.Body.Bytes())
 	})

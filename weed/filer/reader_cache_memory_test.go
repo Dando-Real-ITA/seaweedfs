@@ -276,7 +276,8 @@ func TestReaderCacheDropsConsumedChunks(t *testing.T) {
 // later read fetches again.
 func TestReaderCachePrefetchBufferDroppedAfterRead(t *testing.T) {
 	var fetchCount int32
-	rc := NewReaderCache(10, newMockChunkCacheForReaderCache(), func(context.Context, string) ([]string, error) {
+	// a non-retaining cache, so the prefetch does not land in the chunk cache
+	rc := NewReaderCache(10, newNonRetainingChunkCache(), func(context.Context, string) ([]string, error) {
 		return []string{"unused"}, nil
 	}, nil)
 	defer rc.destroy()
@@ -285,8 +286,7 @@ func TestReaderCachePrefetchBufferDroppedAfterRead(t *testing.T) {
 		buffer[0] = 42
 		return len(buffer), nil
 	}
-	// Past the 1 MiB cache cutoff, so the prefetch does not land in the chunk cache.
-	rc.MaybeCache(&Interval[*ChunkView]{Value: &ChunkView{FileId: "chunk", ViewOffset: 2 << 20, ViewSize: 4 << 10, ChunkSize: 4 << 10}}, 1)
+	rc.MaybeCache(&Interval[*ChunkView]{Value: &ChunkView{FileId: "chunk", ViewSize: 4 << 10, ChunkSize: 4 << 10}}, 1)
 
 	buf := make([]byte, 4<<10)
 	n, err := rc.ReadChunkAt(context.Background(), buf, "chunk", nil, false, 0, 4<<10, false)

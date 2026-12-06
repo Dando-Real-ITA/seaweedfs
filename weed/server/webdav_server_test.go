@@ -1,6 +1,7 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +25,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/buffered_writer"
+	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
 )
@@ -144,6 +148,130 @@ func TestFileInfoETag(t *testing.T) {
 
 type noVolumeFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+type webDavVolumeFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	address string
+}
+
+func (f *webDavVolumeFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	locations := make(map[string]*filer_pb.Locations, len(req.VolumeIds))
+	for _, id := range req.VolumeIds {
+		locations[id] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.address}}}
+	}
+	return &filer_pb.LookupVolumeResponse{LocationsMap: locations}, nil
+}
+
+func TestWebDavSharedDownloadCache(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	first, second := "1,0000000100000001", "2,0000000200000001"
+	parts := map[string][]byte{first: []byte("first part"), second: []byte("second part")}
+	for _, count := range []int{0, 1} {
+		t.Run(fmt.Sprintf("prefetch_%d", count), func(t *testing.T) {
+			secondRequested := make(chan struct{})
+			var once sync.Once
+			volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				id := strings.TrimPrefix(r.URL.Path, "/")
+				data, ok := parts[id]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				if id == second {
+					once.Do(func() { close(secondRequested) })
+				}
+				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+			}))
+			defer volume.Close()
+			filerAddr := startFakeWebDavFiler(t, &webDavVolumeFiler{address: strings.TrimPrefix(volume.URL, "http://")})
+			cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
+			defer cache.Shutdown()
+			downloadCache := &filer.DownloadCache{Cache: cache, PrefetchCount: count}
+			defer downloadCache.Close()
+			if err := cache.SetChunkFromReader(first, bytes.NewReader(parts[first]), int64(len(parts[first]))); err != nil {
+				t.Fatal(err)
+			}
+			ws, err := NewWebDavServer(&WebDavOption{Filer: filerAddr, GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), DownloadCache: downloadCache})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Shutdown()
+			if ws.fs.chunkCache != cache || ws.fs.ownCache {
+				t.Fatal("WebDAV did not use the caller-owned cache")
+			}
+			entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(parts[first]) + len(parts[second]))}, Chunks: []*filer_pb.FileChunk{
+				{FileId: first, Size: uint64(len(parts[first]))},
+				{FileId: second, Offset: int64(len(parts[first])), Size: uint64(len(parts[second]))},
+			}}
+			file := &WebDavFile{fs: ws.fs, name: "/file", entry: entry, ctx: t.Context()}
+			firstByte := make([]byte, 1)
+			if _, err := io.ReadFull(file, firstByte); err != nil || firstByte[0] != parts[first][0] {
+				t.Fatalf("cached read = %q, %v", firstByte, err)
+			}
+			if count == 0 {
+				select {
+				case <-secondRequested:
+					t.Fatal("prefetch requested a chunk when disabled")
+				case <-time.After(100 * time.Millisecond):
+				}
+			} else {
+				select {
+				case <-secondRequested:
+				case <-time.After(5 * time.Second):
+					t.Fatal("WebDAV did not prefetch the next chunk")
+				}
+			}
+			rest, err := io.ReadAll(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := append(bytes.Clone(parts[first]), parts[second]...)
+			if got := append(firstByte, rest...); !bytes.Equal(got, want) {
+				t.Fatalf("read = %q, want %q", got, want)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ws.Shutdown()
+			if !cache.HasChunk(first, int64(len(parts[first]))) || !cache.HasChunk(second, int64(len(parts[second]))) {
+				t.Fatal("shared cache was closed or did not retain the WebDAV read")
+			}
+		})
+	}
+}
+
+func TestWebDavOwnedAndDisabledDownloadCache(t *testing.T) {
+	filerAddr := startFakeWebDavFiler(t, &noVolumeFiler{})
+	for _, tc := range []struct {
+		name   string
+		shared bool
+	}{
+		{name: "standalone"},
+		{name: "disabled shared cache", shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option := &WebDavOption{Filer: filerAddr, GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), CacheDir: t.TempDir(), CacheSizeMB: 32}
+			if tc.shared {
+				option.DownloadCache = &filer.DownloadCache{}
+			}
+			ws, err := NewWebDavServer(option)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.shared && (ws.fs.ownCache || ws.fs.chunkCache != nil) {
+				t.Fatal("disabled shared cache unexpectedly opened a private cache")
+			}
+			if !tc.shared && (!ws.fs.ownCache || ws.fs.chunkCache == nil) {
+				t.Fatal("standalone WebDAV did not open its own cache")
+			}
+			ws.Shutdown()
+			ws.Shutdown()
+			if !tc.shared && ws.fs.chunkCache.CanRetain(10) {
+				t.Fatal("standalone cache was not closed")
+			}
+		})
+	}
 }
 
 func (f *noVolumeFiler) LookupVolume(_ context.Context, _ *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
