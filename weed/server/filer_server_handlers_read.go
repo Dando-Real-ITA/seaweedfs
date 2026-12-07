@@ -262,6 +262,7 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Access-Control-Expose-Headers", strings.Join(seaweedHeaders, ","))
 
 	SetCache(w, ext)
+	w.Header().Add("Access-Control-Expose-Headers", "X-Seaweedfs-Cache")
 	SetEtag(w, etag)
 
 	AdjustPassthroughHeaders(w, r, filename)
@@ -296,6 +297,7 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	entryDir, entryName := entry.FullPath.DirAndName()
 	statOrigin := statOriginAt(fs.filer.RemoteReadPath(entry, entryDir, entryName))
+	var cacheSnapshot filer.DownloadCacheSnapshot
 
 	ProcessRangeRequest(r, w, totalSize, mimeType, func(offset int64, size int64) (filer.DoStreamContent, error) {
 		if offset+size <= int64(len(entry.Content)) {
@@ -368,17 +370,25 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 			chunks = resp.Entry.GetChunks()
 		}
 
-		// Downloads are read-only. Cancel upstream reads and release spool
-		// reservations when the client disconnects, including while waiting
-		// for a prefetched chunk before the first response write.
+		// Cancel upstream reads when the client disconnects.
 		streamCtx, streamCancel := context.WithCancel(ctx)
 
-		streamFn, err := filer.PrepareStreamContentWithPrefetch(streamCtx, fs.filer.MasterClient, fs.maybeGetVolumeReadJwtAuthorizationToken, chunks, offset, size, fs.option.DownloadMaxBytesPs, 4, fs.downloadCache)
+		var streamFn filer.DoStreamContent
+		var err error
+		if fs.downloadCache != nil {
+			streamFn, err = filer.PrepareStreamContentWithCacheSnapshot(streamCtx, fs.filer.MasterClient, fs.maybeGetVolumeReadJwtAuthorizationToken, chunks, offset, size, fs.option.DownloadMaxBytesPs, fs.downloadCache, &cacheSnapshot)
+		} else {
+			streamFn, err = filer.PrepareStreamContentWithCache(streamCtx, fs.filer.MasterClient, fs.maybeGetVolumeReadJwtAuthorizationToken, chunks, offset, size, fs.option.DownloadMaxBytesPs)
+		}
 		if err != nil {
+			w.Header().Del("X-Seaweedfs-Cache")
 			streamCancel()
 			stats.FilerHandlerCounter.WithLabelValues(stats.ErrorReadStream).Inc()
 			glog.ErrorfCtx(ctx, "failed to prepare stream content %s: %v", r.URL, err)
 			return nil, err
+		}
+		if fs.downloadCache != nil {
+			w.Header().Set("X-Seaweedfs-Cache", fmt.Sprintf("%d, %d", cacheSnapshot.Hits, cacheSnapshot.Misses))
 		}
 		return func(writer io.Writer) error {
 			defer streamCancel()

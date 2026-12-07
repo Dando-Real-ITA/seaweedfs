@@ -15,7 +15,9 @@ import (
 )
 
 // prepareCachedStreamContent resolves manifests through the download cache and
-// serves retained ranges directly. Cache misses are always streamed without staging.
+// serves retained ranges directly. Views after the one being streamed are
+// queued for fills; a miss waits for a pending fill of its chunk up to the
+// cache's fill wait, then streams from the volume without staging.
 func prepareCachedStreamContent(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, jwtFunc VolumeServerJwtFunction, chunks []*filer_pb.FileChunk, offset int64, size int64, downloadMaxBytesPs int64, cache *DownloadCache, snapshot *DownloadCacheSnapshot) (DoStreamContent, error) {
 	glog.V(4).InfofCtx(ctx, "prepare to stream content for chunks: %d", len(chunks))
 	resolved, _, err := resolveChunkManifestCached(ctx, masterClient.GetLookupFileIdFunction(), chunks, offset, offset+size, cache.Manifests)
@@ -36,15 +38,17 @@ func prepareCachedStreamContent(ctx context.Context, masterClient wdclient.HasLo
 		if len(fileId2Url[cv.FileId]) != 0 {
 			continue
 		}
-		urls, err := lookupChunkUrls(ctx, masterClient, cv.FileId)
+		urls, err := lookupChunkUrls(ctx, masterClient.GetLookupFileIdFunction(), cv.FileId)
 		if err != nil {
 			return nil, err
 		}
 		fileId2Url[cv.FileId] = urls
 	}
 
+	invalidator, _ := masterClient.(CacheInvalidator)
+	source := ChunkSource{LookupFn: masterClient.GetLookupFileIdFunction(), Invalidator: invalidator, JwtFunc: jwtFunc}
 	return func(writer io.Writer) error {
-		return streamChunksCached(ctx, writer, chunkViews, fileId2Url, jwtFunc, masterClient, offset, size, downloadMaxBytesPs, cache)
+		return streamChunksCached(ctx, writer, chunkViews, fileId2Url, source, offset, size, downloadMaxBytesPs, cache)
 	}, nil
 }
 
@@ -58,14 +62,14 @@ func resolveChunkManifestCached(ctx context.Context, lookupFileIdFn wdclient.Loo
 	return resolver.resolve(chunks, startOffset, stopOffset)
 }
 
-func lookupChunkUrls(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, fileId string) ([]string, error) {
+func lookupChunkUrls(ctx context.Context, lookupFn wdclient.LookupFileIdFunctionType, fileId string) ([]string, error) {
 	var urlStrings []string
 	var err error
 	for _, backoff := range getLookupFileIdBackoffSchedule {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		urlStrings, err = masterClient.GetLookupFileIdFunction()(ctx, fileId)
+		urlStrings, err = lookupFn(ctx, fileId)
 		if err == nil && len(urlStrings) > 0 {
 			break
 		}
@@ -99,7 +103,7 @@ func lookupChunkUrls(ctx context.Context, masterClient wdclient.HasLookupFileIdF
 const minRetainedChunksPerSegment = 4
 
 func (c *DownloadCache) cacheable(cv *ChunkView) bool {
-	return c != nil && c.Cache != nil && len(cv.CipherKey) == 0
+	return c != nil && c.Cache != nil
 }
 
 type cacheCopyWriter struct {
@@ -119,8 +123,25 @@ func (w *cacheCopyWriter) Write(p []byte) (int, error) {
 	return n, w.err
 }
 
-func streamChunksCached(ctx context.Context, writer io.Writer, chunkViews *IntervalList[*ChunkView], fileId2Url map[string][]string, jwtFunc VolumeServerJwtFunction, masterClient wdclient.HasLookupFileIdFunction, offset int64, size int64, downloadMaxBytesPs int64, cache *DownloadCache) error {
-	invalidator, _ := masterClient.(CacheInvalidator)
+// copyCached serves cv from the cache. An error means bytes already reached
+// writer, so the response cannot fall back to the volume.
+func (c *DownloadCache) copyCached(ctx context.Context, writer io.Writer, cv *ChunkView) (bool, error) {
+	if !c.cacheable(cv) {
+		return false, nil
+	}
+	cw := &cacheCopyWriter{Writer: writer}
+	hit, err := c.Cache.CopyChunkRange(cw, cv.FileId, int64(cv.ChunkSize), cv.OffsetInChunk, int64(cv.ViewSize))
+	if err != nil {
+		if cw.written != 0 || cw.err != nil {
+			return false, fmt.Errorf("write cached chunk: %w", err)
+		}
+		glog.WarningfCtx(ctx, "read cached chunk %s failed, passing through: %v", cv.FileId, err)
+		return false, nil
+	}
+	return hit, nil
+}
+
+func streamChunksCached(ctx context.Context, writer io.Writer, chunkViews *IntervalList[*ChunkView], fileId2Url map[string][]string, source ChunkSource, offset int64, size int64, downloadMaxBytesPs int64, cache *DownloadCache) error {
 	throttler := util.NewWriteThrottler(downloadMaxBytesPs)
 	remaining := size
 
@@ -134,19 +155,19 @@ func streamChunksCached(ctx context.Context, writer io.Writer, chunkViews *Inter
 			remaining -= gap
 			offset = cv.ViewOffset
 		}
+		if cache.PrefetchCount > 0 {
+			cache.prefetch(x.Next, cache.PrefetchCount, fileId2Url, source)
+		}
 
 		start := time.Now()
-		hit := false
-		var err error
-		if cache.cacheable(cv) {
-			cw := &cacheCopyWriter{Writer: writer}
-			hit, err = cache.Cache.CopyChunkRange(cw, cv.FileId, int64(cv.ChunkSize), cv.OffsetInChunk, int64(cv.ViewSize))
-			if err != nil {
-				if cw.written != 0 || cw.err != nil {
-					return fmt.Errorf("write cached chunk: %w", err)
-				}
-				glog.WarningfCtx(ctx, "read cached chunk %s failed, passing through: %v", cv.FileId, err)
-			}
+		hit, err := cache.copyCached(ctx, writer, cv)
+		if err == nil && !hit {
+			// look again even without a pending fill: one may have just ended
+			cache.awaitFill(ctx, cv, fileId2Url[cv.FileId], source, false, cache.fillWait())
+			hit, err = cache.copyCached(ctx, writer, cv)
+		}
+		if err != nil {
+			return err
 		}
 		var n int64
 		if hit {
@@ -154,21 +175,20 @@ func streamChunksCached(ctx context.Context, writer io.Writer, chunkViews *Inter
 		} else {
 			urls := fileId2Url[cv.FileId]
 			if len(urls) == 0 {
-				urls, err = lookupChunkUrls(ctx, masterClient, cv.FileId)
+				urls, err = lookupChunkUrls(ctx, source.LookupFn, cv.FileId)
 				if err != nil {
 					return err
 				}
 				fileId2Url[cv.FileId] = urls
 			}
-			jwt := jwtFunc(cv.FileId)
 			if !cv.IsFullChunk() {
-				cache.TryFillAsync(cv, urls, jwtFunc, masterClient, invalidator)
+				cache.TryFillAsync(cv, urls, source)
 			}
-			n, err = retriedStreamFetchChunkData(ctx, writer, urls, jwt,
+			n, err = fetchChunkDataWithRetry(ctx, writer, urls, source.jwtFor(urls, cv.FileId),
 				cv.CipherKey, cv.IsGzipped, cv.IsFullChunk(), cv.OffsetInChunk, int(cv.ViewSize),
-				refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), cv.FileId))
+				refreshUrls(ctx, source.Invalidator, source.LookupFn, cv.FileId))
 			if cv.IsFullChunk() && err == nil && n == int64(cv.ViewSize) {
-				cache.TryFillAsync(cv, urls, jwtFunc, masterClient, invalidator)
+				cache.TryFillAsync(cv, urls, source)
 			}
 		}
 		if err != nil {

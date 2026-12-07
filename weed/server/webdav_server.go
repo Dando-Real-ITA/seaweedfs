@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -31,27 +32,30 @@ import (
 )
 
 type WebDavOption struct {
-	Filer          pb.ServerAddress
-	FilerRootPath  string
-	DomainName     string
-	BucketsPath    string
-	GrpcDialOption grpc.DialOption
-	Collection     string
-	Replication    string
-	DiskType       string
-	Uid            uint32
-	Gid            uint32
-	Cipher         bool
-	CacheDir       string
-	CacheSizeMB    int64
-	MaxMB          int
-	BasicAuth      *security.BasicAuth
+	Filer              pb.ServerAddress
+	FilerRootPath      string
+	DomainName         string
+	BucketsPath        string
+	GrpcDialOption     grpc.DialOption
+	Collection         string
+	Replication        string
+	DiskType           string
+	Uid                uint32
+	Gid                uint32
+	Cipher             bool
+	CacheDir           string
+	CacheSizeMB        int64
+	CacheMemoryEntries int64
+	DownloadCache      *filer.DownloadCache // owned by the caller when set
+	MaxMB              int
+	BasicAuth          *security.BasicAuth
 }
 
 type WebDavServer struct {
 	option         *WebDavOption
 	grpcDialOption grpc.DialOption
 	Handler        http.Handler
+	fs             *WebDavFileSystem
 }
 
 func max(x, y int64) int64 {
@@ -62,8 +66,11 @@ func max(x, y int64) int64 {
 }
 
 func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
-
-	fs, _ := NewWebDavFileSystem(option)
+	filesystem, err := newWebDavFileSystem(option)
+	if err != nil {
+		return nil, err
+	}
+	var fs webdav.FileSystem = filesystem
 
 	// Fix no set filer.path , accessing "/" returns "//"
 	if option.FilerRootPath == "/" {
@@ -91,9 +98,17 @@ func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 		option:         option,
 		grpcDialOption: security.LoadClientTLS(util.GetViper(), "grpc.filer"),
 		Handler:        handler,
+		fs:             filesystem,
 	}
 
 	return ws, nil
+}
+
+// Shutdown releases resources owned by the WebDAV server after requests drain.
+func (ws *WebDavServer) Shutdown() {
+	if ws.fs != nil {
+		ws.fs.shutdown()
+	}
 }
 
 type basicAuthHandler struct {
@@ -364,11 +379,14 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 // adapted from https://github.com/mattn/davfs/blob/master/plugin/mysql/mysql.go
 
 type WebDavFileSystem struct {
-	option      *WebDavOption
-	chunkCache  *chunk_cache.TieredChunkCache
-	readerCache *filer.ReaderCache
-	filerClient *wdclient.FilerClient
-	signature   int32
+	option        *WebDavOption
+	chunkCache    *chunk_cache.TieredChunkCache
+	readerCache   *filer.ReaderCache
+	downloadCache *filer.DownloadCache
+	ownCache      bool
+	closeOnce     sync.Once
+	filerClient   *wdclient.FilerClient
+	signature     int32
 }
 
 type FileInfo struct {
@@ -410,16 +428,39 @@ type WebDavFile struct {
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
+	return newWebDavFileSystem(option)
+}
 
-	cacheUniqueId := util.Md5String([]byte("webdav" + string(option.Filer) + version.Version()))[0:8]
-	cacheDir := path.Join(option.CacheDir, cacheUniqueId)
+func newWebDavFileSystem(option *WebDavOption) (*WebDavFileSystem, error) {
+	if option == nil {
+		return nil, fmt.Errorf("WebDAV options are required")
+	}
+	if option.CacheMemoryEntries < 0 {
+		return nil, fmt.Errorf("invalid WebDAV cache in-memory entry count %d", option.CacheMemoryEntries)
+	}
 
-	os.MkdirAll(cacheDir, os.FileMode(0755))
-	chunkCache := chunk_cache.NewTieredChunkCache(256, cacheDir, option.CacheSizeMB, 1024*1024, nil)
+	var chunkCache *chunk_cache.TieredChunkCache
+	downloadCache := option.DownloadCache
+	ownCache := downloadCache == nil
+	if ownCache {
+		cacheUniqueId := util.Md5String([]byte("webdav" + string(option.Filer) + version.Version()))[0:8]
+		cacheDir := path.Join(option.CacheDir, cacheUniqueId)
+		if err := os.MkdirAll(cacheDir, os.FileMode(0755)); err != nil {
+			return nil, fmt.Errorf("create WebDAV cache directory: %w", err)
+		}
+		chunkCache = chunk_cache.NewTieredChunkCache(option.CacheMemoryEntries, cacheDir, option.CacheSizeMB, 1024*1024, nil)
+		if option.CacheSizeMB > 0 {
+			downloadCache = &filer.DownloadCache{Cache: chunkCache, PrefetchCount: filer.DefaultPrefetchCount}
+		}
+	} else {
+		chunkCache = downloadCache.Cache
+	}
 	t := &WebDavFileSystem{
-		option:     option,
-		chunkCache: chunkCache,
-		signature:  util.RandomInt32(),
+		option:        option,
+		chunkCache:    chunkCache,
+		downloadCache: downloadCache,
+		ownCache:      ownCache,
+		signature:     util.RandomInt32(),
 	}
 	// FilerClient rather than filer.LookupFn: its cache is bounded, which the
 	// LookupFn doc asks long-running processes to prefer, and it can invalidate
@@ -430,7 +471,18 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 		FilerTokenSource: security.FilerAdminToken,
 	})
 	t.readerCache = filer.NewReaderCache(32, chunkCache, t.filerClient.GetLookupFileIdFunction(), t.filerClient)
+	t.readerCache.SetDownloadCache(downloadCache)
 	return t, nil
+}
+
+func (fs *WebDavFileSystem) shutdown() {
+	fs.closeOnce.Do(func() {
+		if fs.ownCache {
+			fs.downloadCache.Close()
+			fs.chunkCache.Shutdown()
+		}
+		fs.filerClient.Close()
+	})
 }
 
 var _ = filer_pb.FilerClient(&WebDavFileSystem{})
@@ -978,7 +1030,11 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 	}
 	if f.reader == nil {
 		chunkViews := filer.ViewFromVisibleIntervals(f.visibleIntervals, 0, fileSize)
-		f.reader = filer.NewChunkReaderAtFromClient(f.ctx, f.fs.readerCache, chunkViews, fileSize, filer.DefaultPrefetchCount)
+		prefetch := filer.DefaultPrefetchCount
+		if f.fs.downloadCache != nil && f.fs.downloadCache.Cache != nil {
+			prefetch = f.fs.downloadCache.PrefetchCount
+		}
+		f.reader = filer.NewChunkReaderAtFromClient(f.ctx, f.fs.readerCache, chunkViews, fileSize, prefetch)
 	}
 
 	if f.off >= fileSize {

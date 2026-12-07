@@ -1417,22 +1417,10 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 		return newStreamErrorWithResponse(fmt.Errorf("failed to resolve chunks: %v", err))
 	}
 
-	// Build a ChunkReadAt backed by the server-wide ReaderCache. This mirrors
-	// the WebDAV read path (server/webdav_server.go) and outperforms the
-	// io.Pipe-based streamChunksPrefetched path: ReaderCache prefetches whole
-	// chunks into memory buffers that the consumer can memcpy out of, so
-	// prefetchCount translates into actual in-flight bytes rather than just
-	// parallel TCP handshakes.
-	//
-	// We do NOT call reader.Close() here — ChunkReadAt.Close() would destroy
-	// the ReaderCache's downloaders map, which is shared across concurrent
-	// requests. Eviction is handled by the ReaderCache's own downloader
-	// limit. JWT for volume-server requests is generated internally by
-	// util_http.RetriedFetchChunkData from jwtSigningReadKey, matching the
-	// WebDAV and mount read paths.
+	// Release the stream without destroying the server-wide ReaderCache.
 	tStreamPrep := time.Now()
 	chunkViews := filer.ViewFromVisibleIntervals(visibleIntervals, offset, size)
-	reader := filer.NewChunkReaderAtFromClient(ctx, s3a.readerCache, chunkViews, totalSize, filer.DefaultPrefetchCount)
+	reader := filer.NewChunkReaderAtFromClient(ctx, s3a.readerCache, chunkViews, totalSize, s3a.chunkPrefetchCount())
 	defer reader.ReleaseStream()
 	streamPrepTime = time.Since(tStreamPrep)
 
@@ -2427,8 +2415,22 @@ func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry
 		return nil, err
 	}
 
+	if (s3a.downloadCache == nil || s3a.downloadCache.Cache == nil) && s3a.readerCache != nil {
+		intervals, err := filer.NonOverlappingVisibleIntervals(ctx, lookupFileIdFn, resolvedChunks, offset, offset+size)
+		if err != nil {
+			return nil, err
+		}
+		views := filer.ViewFromVisibleIntervals(intervals, offset, size)
+		reader := filer.NewChunkReaderAtFromClient(ctx, s3a.readerCache, views, max(int64(filer.FileSize(entry)), offset+size), filer.DefaultPrefetchCount)
+		return &chunkStreamReader{Reader: io.NewSectionReader(reader, offset, size), reader: reader}, nil
+	}
+
+	cache := s3a.downloadCache
+	if cache != nil && cache.Cache == nil {
+		cache = nil
+	}
 	// Create streaming reader - use filerClient directly for cache invalidation support
-	streamFn, err := filer.PrepareStreamContentWithPrefetch(
+	streamFn, err := filer.PrepareStreamContentWithCache(
 		ctx,
 		s3a.filerClient,
 		filer.JwtForVolumeServer, // Use filer's JWT function (loads config once, generates JWT locally)
@@ -2436,7 +2438,7 @@ func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry
 		offset,
 		size,
 		0,
-		4, // prefetch 4 chunks ahead for overlapped fetching
+		cache,
 	)
 	if err != nil {
 		return nil, err
@@ -2453,6 +2455,23 @@ func (s3a *S3ApiServer) getEncryptedStreamFromVolumes(ctx context.Context, entry
 	}()
 
 	return pipeReader, nil
+}
+
+func (s3a *S3ApiServer) chunkPrefetchCount() int {
+	if s3a.downloadCache != nil && s3a.downloadCache.Cache != nil {
+		return s3a.downloadCache.PrefetchCount
+	}
+	return filer.DefaultPrefetchCount
+}
+
+type chunkStreamReader struct {
+	io.Reader
+	reader *filer.ChunkReadAt
+}
+
+func (r *chunkStreamReader) Close() error {
+	r.reader.ReleaseStream()
+	return nil
 }
 
 // addSSEResponseHeadersFromEntry adds appropriate SSE response headers based on entry metadata
