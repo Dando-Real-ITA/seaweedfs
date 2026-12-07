@@ -8,7 +8,9 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -28,6 +30,11 @@ type SftpServer struct {
 	filerSigningKey          []byte
 	filerSigningExpiresAfter int
 	bucketsDir               string
+
+	downloads *downloads // shared by all sessions
+
+	uploadsMu sync.Mutex
+	uploads   map[string][]*SeaweedSftpFileWriter
 }
 
 // NewSftpServer constructs the server.
@@ -50,6 +57,10 @@ func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, d
 // This implements chroot-like behavior where the user's home directory
 // becomes their root.
 func (fs *SftpServer) toAbsolutePath(userPath string) (string, error) {
+	// util.FullPath would turn invalid bytes into "_" and act on another entry
+	if !utf8.ValidString(userPath) {
+		return "", fmt.Errorf("%w: path %q is not valid UTF-8", sftp.ErrSSHFxBadMessage, userPath)
+	}
 	// If user has root as home directory, no translation needed
 	if fs.user.HomeDir == "" || fs.user.HomeDir == "/" {
 		return path.Clean(userPath), nil
@@ -75,6 +86,17 @@ func (fs *SftpServer) Fileread(req *sftp.Request) (io.ReaderAt, error) {
 // Filewrite is invoked for “put” requests.
 func (fs *SftpServer) Filewrite(req *sftp.Request) (io.WriterAt, error) {
 	return fs.newFileWriter(req)
+}
+
+// OpenFile is invoked for opens that ask to read and write. Without it
+// pkg/sftp gives such an open a write-only handle and serves each read on it
+// as a write of the empty read buffer, which overwrites the file with zeros.
+func (fs *SftpServer) OpenFile(req *sftp.Request) (sftp.WriterAtReaderAt, error) {
+	w, err := fs.newFileWriter(req)
+	if err != nil {
+		return nil, err
+	}
+	return w.(*SeaweedSftpFileWriter), nil
 }
 
 // Filecmd handles Remove, Rename, Mkdir, Rmdir, etc.
@@ -103,7 +125,7 @@ func (fs *SftpServer) EnsureHomeDirectory() error {
 			dir, _ := util.FullPath(fs.user.HomeDir).DirAndName()
 			entry.Attributes.Uid = fs.user.Uid
 			entry.Attributes.Gid = fs.user.Gid
-			return fs.updateEntry(dir, entry)
+			return fs.updateEntry(dir, entry, nil)
 		}
 		return nil
 	}

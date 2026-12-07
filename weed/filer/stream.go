@@ -333,6 +333,8 @@ type bufferedChunk struct {
 }
 
 type ChunkStreamReader struct {
+	// bounds the chunk lookups and fetches, as it bounded resolving the chunks
+	ctx               context.Context
 	head              *Interval[*ChunkView]
 	chunkView         *Interval[*ChunkView]
 	totalSize         int64
@@ -360,6 +362,7 @@ func doNewChunkStreamReader(ctx context.Context, lookupFileIdFn wdclient.LookupF
 	chunkViews, err := ViewFromChunks(ctx, lookupFileIdFn, chunks, 0, math.MaxInt64)
 	if err != nil {
 		return &ChunkStreamReader{
+			ctx:          ctx,
 			lookupFileId: lookupFileIdFn,
 			sourceErr:    err,
 		}
@@ -372,6 +375,7 @@ func doNewChunkStreamReader(ctx context.Context, lookupFileIdFn wdclient.LookupF
 	}
 
 	return &ChunkStreamReader{
+		ctx:          ctx,
 		head:         chunkViews.Front(),
 		chunkView:    chunkViews.Front(),
 		lookupFileId: lookupFileIdFn,
@@ -498,7 +502,11 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		c.chunk = chunkView.FileId
 		return nil
 	}
-	urlStrings, err := c.lookupFileId(context.Background(), chunkView.FileId)
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	urlStrings, err := c.lookupFileId(ctx, chunkView.FileId)
 	if err != nil {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return c.rememberSourceError(err)
@@ -509,7 +517,7 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 	var shouldRetry bool
 	jwt := ChunkReadJwt(urlStrings, chunkView.FileId)
 	for _, urlString := range urlStrings {
-		shouldRetry, err = util_http.ReadUrlAsStream(context.Background(), util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
+		shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
 			buffer.Write(data)
 		})
 		if !shouldRetry {

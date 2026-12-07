@@ -238,8 +238,12 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 	var bucketTags map[string]string
 
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		entry, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return err
+		}
 		// Get metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata)
+		data, err := extendedAttr(entry, ExtendedKeyMetadata)
 		if err != nil {
 			return err
 		}
@@ -248,11 +252,11 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 		}
 
 		// Get policy
-		policy, err = h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyPolicy)
+		policy, err = extendedAttr(entry, ExtendedKeyPolicy)
 		if err != nil {
 			return err
 		}
-		bucketTags, err = h.readTags(r.Context(), client, bucketPath)
+		bucketTags, err = tagsFromEntry(entry)
 		return err
 	})
 
@@ -580,7 +584,11 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Get metadata for ownership check
-		data, err := h.readTableMetadataAttr(r.Context(), client, tablePath)
+		table, err := h.lookupEntry(r.Context(), client, tablePath)
+		if err != nil {
+			return err
+		}
+		data, err := tableMetadata(table)
 		if err != nil {
 			return err
 		}
@@ -589,18 +597,20 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 		}
 
 		// Get policy
-		policy, err = h.getExtendedAttribute(r.Context(), client, tablePath, ExtendedKeyPolicy)
+		policy, err = extendedAttr(table, ExtendedKeyPolicy)
 		if err != nil {
 			return err
 		}
 
-		if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
+		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
+		if err != nil {
+			return fmt.Errorf("failed to read policy: %w", err)
+		}
+		bucketPolicy = policyFromEntry(bucket)
+		if bucketTags, err = tagsFromEntry(bucket); err != nil {
 			return err
 		}
-		if bucketTags, err = h.readTags(r.Context(), client, bucketPath); err != nil {
-			return err
-		}
-		tableTags, err = h.readTags(r.Context(), client, tablePath)
+		tableTags, err = tagsFromEntry(table)
 		return err
 	})
 
@@ -799,7 +809,7 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 	requestTagKeys := mapKeys(req.Tags)
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, resourcePath, ExtendedKeyMetadata)
+		data, err := h.readResourceMetadata(r.Context(), client, resourcePath, rType)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "TagResource", "not authorized to tag resource", req.ResourceARN, rType)
@@ -965,7 +975,11 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 	var tableNamespace, tableName string
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, resourcePath, ExtendedKeyMetadata)
+		entry, err := h.lookupEntry(r.Context(), client, resourcePath)
+		var data []byte
+		if err == nil {
+			data, err = resourceMetadata(entry, rType)
+		}
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "ListTagsForResource", "not authorized to list tags for resource", req.ResourceARN, rType)
@@ -980,12 +994,15 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 
 		// Fetch bucket policy if we have a bucket name
 		if bucketName != "" {
-			bucketPath := GetTableBucketPath(bucketName)
-			if bucketPolicy, err = h.readPolicy(r, client, bucketPath); err != nil {
-				return err
+			// A bucket's tags are listed from the entry already read.
+			bucketEntry := entry
+			if bucketPath := GetTableBucketPath(bucketName); bucketPath != resourcePath {
+				if bucketEntry, err = h.lookupEntry(r.Context(), client, bucketPath); err != nil {
+					return fmt.Errorf("failed to read policy: %w", err)
+				}
 			}
-			bucketTags, err = h.readTags(r.Context(), client, bucketPath)
-			if err != nil {
+			bucketPolicy = policyFromEntry(bucketEntry)
+			if bucketTags, err = tagsFromEntry(bucketEntry); err != nil {
 				return err
 			}
 		}
@@ -994,18 +1011,13 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 			if _, tableNamespace, tableName, err = parseTableFromARN(req.ResourceARN); err != nil {
 				return err
 			}
-			if tablePolicy, err = h.readPolicy(r, client, resourcePath); err != nil {
-				return err
-			}
+			tablePolicy = policyFromEntry(entry)
 		}
 
-		data, err = h.getExtendedAttribute(r.Context(), client, resourcePath, extendedKey)
-		if err != nil {
-			if !errors.Is(err, ErrAttributeNotFound) {
+		if data, err := extendedAttr(entry, extendedKey); err == nil {
+			if err := json.Unmarshal(data, &tags); err != nil {
 				return err
 			}
-		} else if err := json.Unmarshal(data, &tags); err != nil {
-			return err
 		}
 
 		// Checked after the reads, so they all came from the bound bucket.
@@ -1094,7 +1106,7 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 	var createdAt time.Time
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// Read metadata for ownership check
-		data, err := h.getExtendedAttribute(r.Context(), client, resourcePath, ExtendedKeyMetadata)
+		data, err := h.readResourceMetadata(r.Context(), client, resourcePath, rType)
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, ErrAttributeNotFound) {
 				return h.absentTagTargetError(r, client, "UntagResource", "not authorized to untag resource", req.ResourceARN, rType)
@@ -1237,6 +1249,25 @@ func (h *S3TablesHandler) absentTagTargetError(r *http.Request, client filer_pb.
 		return NewAuthError(operation, h.getAccountID(r), deniedMessage)
 	}
 	return filer_pb.ErrNotFound
+}
+
+// readResourceMetadata returns the metadata xattr of a tagging target. A table
+// ARN reads it the way the table operations do, so a view or an unfinished
+// record at that name is absent.
+func (h *S3TablesHandler) readResourceMetadata(ctx context.Context, client filer_pb.SeaweedFilerClient, resourcePath string, rType ResourceType) ([]byte, error) {
+	entry, err := h.lookupEntry(ctx, client, resourcePath)
+	if err != nil {
+		return nil, err
+	}
+	return resourceMetadata(entry, rType)
+}
+
+// resourceMetadata is readResourceMetadata on an entry already read.
+func resourceMetadata(entry *filer_pb.Entry, rType ResourceType) ([]byte, error) {
+	if rType == ResourceTypeTable {
+		return tableMetadata(entry)
+	}
+	return extendedAttr(entry, ExtendedKeyMetadata)
 }
 
 // resolveResourcePath determines the resource path and extended attribute key from a resource ARN

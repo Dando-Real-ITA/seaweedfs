@@ -102,7 +102,7 @@ func TestS3ShutdownDrainsActiveRequestBeforeServeReturns(t *testing.T) {
 	shutdown := s3opt.newShutdown(func() { close(grpcStopped) }, &s3api.S3ApiServer{}, []*http.Server{server.Config})
 	s3Stopped := make(chan struct{})
 	filerClosed := make(chan struct{})
-	filerShutdown := (&FilerOptions{shutdownCtx: ctx, s3Stopped: s3Stopped}).afterCacheClientsStop(func() { close(filerClosed) })
+	filerShutdown := (&FilerOptions{shutdownCtx: ctx, s3Stopped: s3Stopped}).afterCacheClientsStop(func() {}, func() { close(filerClosed) })
 
 	cancel()
 	go filerShutdown()

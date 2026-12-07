@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -44,6 +45,17 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 	if errCode := ValidateRequestEncryption(r.Header); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
+	}
+	if _, err := ParseSSECHeaders(r); err != nil {
+		s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+		return
+	}
+	if contextHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionContext); contextHeader != "" {
+		bucketKeyEnabled := strings.ToLower(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)) == "true"
+		if _, err := buildRequestEncryptionContext(bucket, object, bucketKeyEnabled, contextHeader); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
 	}
 
 	// Check if bucket exists, and create it if it doesn't (auto-create bucket)
@@ -122,6 +134,10 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if errCode := s3a.applyBucketDefaultStorageClass(r.Header, bucket, metadata); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	for k, v := range metadata {
 		createMultipartUploadInput.Metadata[k] = aws.String(string(v))
 	}
@@ -145,6 +161,7 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 			w.Header().Set(s3_constants.AmzChecksumType, response.ChecksumType)
 		}
 	}
+	s3a.setSSEResponseHeaders(w, r, response.SSE)
 
 	writeSuccessResponseXML(w, r, response)
 
@@ -192,6 +209,7 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 		return
 	}
 
+	r, commit := withObjectCommit(r)
 	response, errCode := s3a.completeMultipartUpload(r, &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(bucket),
 		Key:      objectKey(aws.String(object)),
@@ -208,6 +226,17 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	// Set version ID in HTTP header if present
 	if response.VersionId != nil {
 		w.Header().Set("x-amz-version-id", *response.VersionId)
+	}
+	// The object's encryption comes from its entry, never from this request's headers.
+	s3a.setSSEResponseHeaders(w, &http.Request{Header: http.Header{}}, response.SSE)
+	// A retry answered from the completion that already committed has its
+	// event behind it, as AWS sends one per completion that created the object.
+	if commit.committed() {
+		logTsNs, size := commit.noted()
+		s3a.publishObjectEvent(r, s3notification.Event{
+			Name: s3notification.EventObjectCreatedCompleteMultipartUpload, Bucket: bucket, Key: object,
+			Size: size, ETag: aws.StringValue(response.ETag), VersionID: aws.StringValue(response.VersionId), LogTsNs: logTsNs,
+		})
 	}
 
 	stats_collect.RecordBucketActiveTime(bucket)
@@ -436,7 +465,8 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 
 			var encryptionContext map[string]string
 			if contextBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSEncryptionContext]; exists {
-				if err := json.Unmarshal(contextBytes, &encryptionContext); err != nil {
+				var err error
+				if encryptionContext, err = parseEncryptionContext(string(contextBytes)); err != nil {
 					glog.Errorf("Failed to parse encryption context for upload %s: %v", uploadID, err)
 					encryptionContext = BuildEncryptionContext(bucket, object, bucketKeyEnabled)
 				}

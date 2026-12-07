@@ -19,6 +19,11 @@ service SeaweedFiler {
     rpc ListEntries (ListEntriesRequest) returns (stream ListEntriesResponse) {
     }
 
+    // Lists every entry below a directory in path order, for stores that hold
+    // a subtree in one ordered range. Unimplemented when the store cannot.
+    rpc ListEntriesRecursive (ListEntriesRecursiveRequest) returns (stream ListEntriesRecursiveResponse) {
+    }
+
     rpc CreateEntry (CreateEntryRequest) returns (CreateEntryResponse) {
     }
 
@@ -148,6 +153,20 @@ message ListEntriesRequest {
 message ListEntriesResponse {
     Entry entry = 1;
     int64 snapshot_ts_ns = 2;
+}
+
+message ListEntriesRecursiveRequest {
+    string directory = 1;
+    // a path prefix below the directory, which may hold "/"
+    string prefix = 2;
+    // a full path; the entries after it are listed
+    string start_from = 3;
+    uint32 limit = 4;
+}
+
+message ListEntriesRecursiveResponse {
+    string directory = 1;
+    Entry entry = 2;
 }
 
 message RemoteEntry {
@@ -416,6 +435,9 @@ message ObjectTransactionResponse {
     string error = 1;
     FilerError error_code = 2;
     optional int32 failed_mutation = 3;  // index of the mutation that failed (its condition or its apply); unset when the request-level condition failed
+    // filer log position stamped under the lock after the last mutation
+    // committed; 0 when the transaction was refused or failed
+    int64 log_ts_ns = 4;
 }
 
 // PosixLockRange is one advisory byte-range lock. Owner identity is (sid, owner):

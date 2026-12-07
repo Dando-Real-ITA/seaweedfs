@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 )
 
@@ -75,14 +76,23 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 		}
 		return fmt.Errorf("failed to get entry for path %s: %w", path, err)
 	}
+	return fs.checkEntryPermission(path, entry, perm)
+}
 
-	// Rest of the function remains the same...
+// checkEntryPermission is CheckFilePermission for an entry already looked up
+// at path, so a caller can decide on the same entry it then acts on.
+func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, perm string) error {
+	if fs.user == nil {
+		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
+		return os.ErrPermission
+	}
+	var err error
+
 	// Handle symlinks by resolving them
-	if entry.Attributes.GetSymlinkTarget() != "" {
-		// Get the actual entry for the resolved path
-		entry, err = fs.getEntry(entry.Attributes.GetSymlinkTarget())
+	if target := entry.Attributes.GetSymlinkTarget(); target != "" && !entry.IsDirectory {
+		entry, err = fs.getEntry(target)
 		if err != nil {
-			return fmt.Errorf("failed to get entry for resolved path %s: %w", entry.Attributes.SymlinkTarget, err)
+			return fmt.Errorf("failed to get entry for resolved path %s: %w", target, err)
 		}
 	}
 

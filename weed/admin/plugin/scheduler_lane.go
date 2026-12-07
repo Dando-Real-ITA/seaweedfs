@@ -86,13 +86,15 @@ var jobTypeLaneMap = map[string]SchedulerLane{
 	"erasure_coding": LaneDefault,
 	"admin_script":   LaneDefault,
 
-	// Iceberg table maintenance
+	// Iceberg table maintenance and MQ topic table appends
 	"iceberg_maintenance": LaneIceberg,
+	"mq_topic_table":      LaneIceberg,
 
 	// S3 lifecycle management
 	"s3_lifecycle":   LaneLifecycle,
 	"filer_ttl":      LaneLifecycle,
 	"meta_log_purge": LaneLifecycle,
+	"dir_usage":      LaneLifecycle,
 
 	// Lance table maintenance. Without these the job types fall back to the
 	// default lane, which serialises everything under the cluster admin lock

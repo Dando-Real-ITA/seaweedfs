@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -302,7 +303,8 @@ func streamCanceled(ctx context.Context, err error) bool {
 // shared lookup canceled by another request both cancel it while the client is
 // still connected, and returning silently would send that client an empty 200.
 // A client that has gone away never sees the write; it is answered
-// ClientDisconnected so that an aborted download does not count as a 5xx.
+// ClientDisconnected so that an aborted download does not count as a 5xx. A
+// KMS refusal to decrypt gets its KMS error, as PUT and CopyObject answer it.
 func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
@@ -316,7 +318,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 		s3err.WriteErrorResponse(w, r, s3err.ErrClientDisconnected)
 		return
 	}
-	s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+	s3err.WriteErrorResponse(w, r, MapKMSErrorToS3Error(err))
 }
 
 // logCanceledStream logs a canceled stream at V(3) when the request context is
@@ -693,7 +695,7 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	}
 	if err != nil {
 		glog.Errorf("decryptDirectoryContent: %v", err)
-		return nil, s3err.ErrInternalError
+		return nil, MapKMSErrorToS3Error(err)
 	}
 	content, readErr := io.ReadAll(reader)
 	if readErr != nil {
@@ -871,6 +873,17 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 // missing-key answer still carries the delete marker's headers when the
 // condition failed against one, so a resuming client can tell a deleted key
 // from one that never existed.
+// writeLatestVersionLookupError answers NoSuchKey only when the object is
+// missing; a lookup that failed answers a server error the client can retry.
+func (s3a *S3ApiServer) writeLatestVersionLookupError(w http.ResponseWriter, r *http.Request, bucket string, err error) {
+	code := classifyCopySourceError(nil, err)
+	if code == s3err.ErrNoSuchKey {
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, code)
+		return
+	}
+	s3err.WriteErrorResponse(w, r, code)
+}
+
 func (s3a *S3ApiServer) writeConditionalCheckError(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string, result ConditionalHeaderResult) {
 	if result.ErrorCode == s3err.ErrNoSuchKey && result.DeleteMarker != nil {
 		s3a.writeDeleteMarkerResponse(w, r, bucket, object, handlerName, result.DeleteMarker, "", "")
@@ -1040,7 +1053,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -1063,7 +1076,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
@@ -2506,6 +2519,26 @@ func (s3a *S3ApiServer) addSSEResponseHeadersFromEntry(w http.ResponseWriter, r 
 	}
 }
 
+// objectContentType is the Content-Type GET and HEAD send for entry, and a
+// metadata=true listing shows: the stored type, else inode/symlink for a
+// symlink, else one guessed from the name.
+func objectContentType(entry *filer_pb.Entry) string {
+	mimeType := entry.GetAttributes().GetMime()
+	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+		// The name says nothing about an empty body; call it what file(1) does.
+		mimeType = s3_constants.SymlinkContentType
+	}
+	if mimeType == "" && entry.GetName() != "" {
+		if ext := filepath.Ext(entry.GetName()); ext != "" {
+			mimeType = mime.TypeByExtension(ext)
+		}
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return mimeType
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2532,25 +2565,11 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
 	}
 
-	// Set Content-Type
-	mimeType := ""
-	if entry.Attributes != nil && entry.Attributes.Mime != "" {
-		mimeType = entry.Attributes.Mime
-	}
-	if mimeType == "" {
-		// Try to detect from entry name
-		if entry.Name != "" {
-			ext := filepath.Ext(entry.Name)
-			if ext != "" {
-				mimeType = mime.TypeByExtension(ext)
-			}
-		}
-	}
-	if mimeType != "" {
-		w.Header().Set("Content-Type", mimeType)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-	}
+	// A symlink made through a mount holds no data, so it reads as an empty
+	// object; its type and target below tell it apart from an empty file.
+	isSymlink := os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
+
+	w.Header().Set("Content-Type", objectContentType(entry))
 
 	// Set custom headers from entry.Extended (user metadata)
 	// Use direct map assignment to preserve original header casing (matches proxy behavior)
@@ -2573,6 +2592,14 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 			}
 			w.Header()[headerKey] = []string{string(v)}
 		}
+	}
+
+	// The target goes out as user metadata, the one place AWS has for an
+	// object's own fields. It is not followed: it names a path on the client
+	// that made it. A target may hold any byte but NUL, so it is escaped like a
+	// key under encoding-type=url.
+	if isSymlink {
+		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
 	// Set tag count header (matches filer logic)
@@ -2753,7 +2780,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -2776,7 +2803,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
@@ -3258,7 +3285,7 @@ func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*f
 				glog.V(4).Infof("Decrypting SSE-KMS chunk %s with KeyID=%s", fileId, kmsKey.KeyID)
 				dec, decErr := CreateSSEKMSDecryptedReader(raw, kmsKey)
 				if decErr != nil {
-					return nil, fmt.Errorf("failed to decrypt chunk: %v", decErr)
+					return nil, fmt.Errorf("failed to decrypt chunk: %w", decErr)
 				}
 				return dec, nil
 			},

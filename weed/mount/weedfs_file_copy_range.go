@@ -95,6 +95,9 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	// lock source and target file handles
 	unlockHandles := lockCopyFileRangeHandles(fhIn, fhOut)
 	defer unlockHandles()
+	if wfs.shuttingDown.Load() {
+		return 0, fuse.EIO
+	}
 
 	if fhOut.entry == nil {
 		return 0, fuse.ENOENT
@@ -195,6 +198,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
 			fhOut.dirtyContent = true
+			fhOut.entry.Attributes.Md5 = nil
 		}
 		if err != nil {
 			glog.Errorf("AddPage error: %v", err)

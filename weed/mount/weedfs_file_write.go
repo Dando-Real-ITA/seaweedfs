@@ -61,6 +61,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if wfs.shuttingDown.Load() {
+		return 0, fuse.EIO
+	}
 
 	entry := fh.GetEntry()
 	if entry == nil {
@@ -98,6 +101,7 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	oldFileSize := int64(entry.Attributes.FileSize)
 	newFileSize := max(offset+int64(len(data)), oldFileSize)
 	entry.Attributes.FileSize = uint64(newFileSize)
+	entry.Attributes.Md5 = nil
 
 	// POSIX: writes update mtime and ctime. Stamp the entry now so the
 	// flush path persists the write time rather than overwriting any

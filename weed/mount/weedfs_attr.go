@@ -121,6 +121,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 		active := wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
 		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
+		if wfs.shuttingDown.Load() {
+			return fuse.EIO
+		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
 		// entry is the handle's shared LockedEntry.Entry. Async upload workers
@@ -208,6 +211,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		truncNow := time.Now()
 		entry.Attributes.Mtime = truncNow.Unix()
 		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
+		if size != oldFileSize {
+			entry.Attributes.Md5 = nil
+		}
 		entry.Attributes.FileSize = size
 		if size == 0 {
 			clearS3Encryption(entry)
@@ -253,7 +259,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		return fuse.OK
 	}
 
-	return wfs.saveEntry(path, entry)
+	return wfs.saveEntry(path, entry, false)
 
 }
 
@@ -457,6 +463,8 @@ func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
 
 // touchDirMtimeCtime updates a directory's mtime and ctime on the filer.
 // POSIX requires this when entries are created or removed in the directory.
+// It is tried once: callers ignore the outcome, and retrying a write conflict
+// on a directory many writers share only stalls them.
 func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
 	// The mount root reports its own times (setRootAttr), and maybeLoadEntry
 	// synthesizes its entry from the mount options instead of reading the
@@ -475,7 +483,7 @@ func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
 	dirEntry.Attributes.MtimeNs = int32(now.Nanosecond())
 	dirEntry.Attributes.Ctime = now.Unix()
 	dirEntry.Attributes.CtimeNs = int32(now.Nanosecond())
-	wfs.saveEntry(dirPath, dirEntry)
+	wfs.saveEntry(dirPath, dirEntry, true)
 }
 
 // touchDirMtimeCtimeLocal updates a directory's mtime and ctime in an in-memory

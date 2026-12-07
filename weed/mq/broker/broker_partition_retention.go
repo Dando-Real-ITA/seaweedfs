@@ -15,9 +15,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
+	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // retentionPurgeInterval is how often a leader purges its partitions' files past retention.
@@ -33,13 +37,26 @@ func (b *MessageQueueBroker) loopPurgeRetention() {
 			return
 		case <-ticker.C:
 			b.purgeTopicsPastRetention(b.ctx)
+			b.purgeTableCoveredLogs(b.ctx)
+			if b.isLockOwner() {
+				b.loadPartitionsPastRetention(b.ctx)
+				b.sealOrphanedPartitions(b.ctx)
+			}
 		}
 	}
 }
 
-func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
-	for _, t := range b.localTopicManager.ListTopicsInMemory() {
-		conf, err := b.getTopicConfFromCache(t)
+// loadPartitionsPastRetention hands each partition holding files past its topic's
+// retention to its leader, whose load purges them under its fence, since the
+// periodic purge only visits partitions that happen to be loaded.
+func (b *MessageQueueBroker) loadPartitionsPastRetention(ctx context.Context) {
+	// what could not be listed is tried again on the next pass
+	topics, err := b.listStoredTopics(ctx)
+	if err != nil {
+		glog.Warningf("list topics to purge: %v", err)
+	}
+	for _, t := range topics {
+		conf, err := b.getTopicConfFromCache(ctx, t)
 		if err != nil {
 			continue
 		}
@@ -47,15 +64,263 @@ func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
 		if retention <= 0 {
 			continue
 		}
+		var expired []*mq_pb.BrokerPartitionAssignment
 		for _, assignment := range conf.BrokerPartitionAssignments {
-			p := b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition))
-			if p == nil || p.Fence == nil {
+			if assignment.LeaderBroker == "" {
 				continue
 			}
-			if err := b.purgeExpiredLogFiles(ctx, t, p, time.Now().Add(-retention)); err != nil {
-				glog.Warningf("purge %s %s past retention %v: %v", t, p.Partition, retention, err)
+			groups, _, err := b.expiredLogFiles(ctx, t, topic.FromPbPartition(assignment.Partition), time.Now().Add(-retention))
+			if err != nil {
+				glog.Warningf("list %s %v past retention: %v", t, assignment.Partition, err)
+				continue
+			}
+			if len(groups) > 0 {
+				expired = append(expired, proto.Clone(assignment).(*mq_pb.BrokerPartitionAssignment))
 			}
 		}
+		if len(expired) > 0 {
+			// a leader that stops answering must not hold up the other topics or the next pass
+			assignCtx, cancel := context.WithTimeout(ctx, generationPassTimeout)
+			b.assignTopicPartitionsToBrokers(assignCtx, t.ToPbTopic(), expired, true)
+			cancel()
+		}
+		b.purgeRetiredPartitions(ctx, t, conf, time.Now().Add(-retention))
+	}
+}
+
+// purgeRetiredPartitions purges the sealed ranges a repartition retired, which
+// have no leader to load them. As for a live partition the newest file stays,
+// so the range keeps its high-water mark and a read below its log start is out
+// of range.
+func (b *MessageQueueBroker) purgeRetiredPartitions(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, cutoff time.Time) {
+	// a filer that stops answering must not hold up the other topics or the next pass
+	ctx, cancel := context.WithTimeout(ctx, generationPassTimeout)
+	defer cancel()
+	retired, err := b.listRetiredPartitions(ctx, t, conf)
+	if err != nil {
+		glog.Warningf("list retired partitions of %s to purge: %v", t, err)
+		return
+	}
+	for _, r := range retired {
+		partition := topic.FromPbPartition(r.Partition)
+		if err := b.purgeRetiredPartition(ctx, t, partition, cutoff); err != nil {
+			glog.Warningf("purge retired %s %s past retention: %v", t, partition, err)
+		}
+	}
+}
+
+func (b *MessageQueueBroker) purgeRetiredPartition(ctx context.Context, t topic.Topic, partition topic.Partition, cutoff time.Time) error {
+	fencePath := topic.PartitionFencePath(t, partition)
+	fence, _, _, err := filer_pb.GetEntry(ctx, b, util.FullPath(fencePath))
+	if err != nil {
+		return err
+	}
+	if fence == nil || !fenceSealed(fence) {
+		return nil
+	}
+	groups, _, err := b.expiredLogFiles(ctx, t, partition, cutoff)
+	if err != nil || len(groups) == 0 {
+		return err
+	}
+	guard, err := b.guardTableDeletes(ctx, t, partition)
+	if err != nil {
+		return err
+	}
+	defer guard.release()
+	partitionDir := topic.PartitionDir(t, partition)
+	for _, group := range groups {
+		if covered, err := guard.covers(group.last, group.tabled); err != nil || !covered {
+			return err
+		}
+		mutations := make([]*filer_pb.ObjectMutation, 0, len(group.names))
+		for _, name := range group.names {
+			mutations = append(mutations, &filer_pb.ObjectMutation{
+				Type:         filer_pb.ObjectMutation_DELETE,
+				Directory:    partitionDir,
+				Name:         name,
+				IsDeleteData: true,
+			})
+		}
+		// the sealed fence must stay as read, so nothing reopened the range meanwhile
+		if err := b.fencedTransaction(ctx, fencePath, currentFenceCondition(fence), uuid.NewString(), mutations...); err != nil {
+			return fmt.Errorf("delete %s/%v: %w", partitionDir, group.names, err)
+		}
+		glog.V(1).Infof("purged retired %s/%v past retention", partitionDir, group.names)
+	}
+	b.retiredReadersMu.Lock()
+	delete(b.retiredReaders, partitionDir)
+	b.retiredReadersMu.Unlock()
+	return nil
+}
+
+func (b *MessageQueueBroker) purgeTopicsPastRetention(ctx context.Context) {
+	for _, t := range b.localTopicManager.ListTopicsInMemory() {
+		conf, err := b.getTopicConfFromCache(ctx, t)
+		if err != nil {
+			continue
+		}
+		if topicRetention(conf) <= 0 {
+			continue
+		}
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			b.purgePastRetention(ctx, t, conf, b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition)))
+		}
+	}
+}
+
+// purgeLoadedPartition purges a partition its leader has just loaded, so a topic
+// too cold to stay loaded until the next purge still loses its expired files.
+func (b *MessageQueueBroker) purgeLoadedPartition(t topic.Topic, p *topic.LocalPartition) {
+	ctx := context.Background()
+	if b.ctx != nil {
+		ctx = b.ctx
+	}
+	if err := b.deleteTableCoveredLogs(ctx, t, p, time.Now()); err != nil {
+		glog.Warningf("delete %s %s log files its table holds: %v", t, p.Partition, err)
+	}
+	conf, err := b.getTopicConfFromCache(ctx, t)
+	if err != nil {
+		return
+	}
+	b.purgePastRetention(ctx, t, conf, p)
+}
+
+// purgeTableCoveredLogs deletes, in every partition this broker leads, the
+// log files its topic's table holds, which a writer that crashed after its
+// commit left behind.
+func (b *MessageQueueBroker) purgeTableCoveredLogs(ctx context.Context) {
+	for _, t := range b.localTopicManager.ListTopicsInMemory() {
+		conf, err := b.getTopicConfFromCache(ctx, t)
+		if err != nil || conf.Table == nil {
+			continue
+		}
+		for _, assignment := range conf.BrokerPartitionAssignments {
+			p := b.localTopicManager.GetLocalPartition(t, topic.FromPbPartition(assignment.Partition))
+			if p == nil {
+				continue
+			}
+			if err := b.deleteTableCoveredLogs(ctx, t, p, time.Now()); err != nil {
+				glog.Warningf("delete %s %s log files its table holds: %v", t, p.Partition, err)
+			}
+		}
+	}
+}
+
+// deleteTableCoveredLogs deletes p's log files below the offsets of its
+// table's snapshot LogDeleteGrace older than now, each under p's fence like a
+// purge and under guardTableDeletes.
+func (b *MessageQueueBroker) deleteTableCoveredLogs(ctx context.Context, t topic.Topic, p *topic.LocalPartition, now time.Time) error {
+	fence := p.Fence
+	if fence == nil || fence.IsLost() {
+		return nil
+	}
+	view, err := b.topicTableView(ctx, t, 0)
+	if err != nil || view == nil {
+		return err
+	}
+	mark, err := view.DeletableMark(topictable.PartitionName(t, p.Partition), now)
+	if err != nil || mark <= 0 {
+		return err
+	}
+	var covered []*filer_pb.Entry
+	if err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) (err error) {
+		covered, err = topictable.CoveredLogFiles(ctx, client, t, p.Partition, mark)
+		return err
+	}); err != nil || len(covered) == 0 {
+		return err
+	}
+	guard, err := b.guardTableDeletesAt(ctx, t, p.Partition, now)
+	if err != nil {
+		return err
+	}
+	defer guard.release()
+	partitionDir := topic.PartitionDir(t, p.Partition)
+	for _, file := range covered {
+		_, last, ok := logstore.LogFileOffsets(file)
+		if !ok {
+			return nil
+		}
+		if held, err := guard.covers(last, true); err != nil || !held {
+			return err
+		}
+		mutation := &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: partitionDir, Name: file.Name, IsDeleteData: true}
+		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutation); err != nil {
+			if errors.Is(err, errFenceLost) {
+				fence.MarkLost()
+			}
+			return fmt.Errorf("delete %s/%s: %w", partitionDir, file.Name, err)
+		}
+		glog.V(1).Infof("deleted %s/%s below its table's offset", partitionDir, file.Name)
+	}
+	return nil
+}
+
+// deletableNow is the clock a delete measures LogDeleteGrace by.
+var deletableNow = time.Now
+
+// tableDeletes guards deleting a table-backed topic's log files: it holds the
+// table writer's lock, so the topic cannot leave the table meanwhile, and
+// before each delete reads topic.conf and the table afresh, as a rollback can
+// lower the offset the table holds a partition below. nil, for a topic
+// without a table, guards nothing.
+type tableDeletes struct {
+	unlock func()
+	mark   func() (int64, error)
+}
+
+// guardTableDeletes is tableDeletes for partition of t by deletableNow.
+func (b *MessageQueueBroker) guardTableDeletes(ctx context.Context, t topic.Topic, partition topic.Partition) (*tableDeletes, error) {
+	return b.guardTableDeletesAt(ctx, t, partition, deletableNow())
+}
+
+// guardTableDeletesAt is guardTableDeletes measuring the grace from now.
+func (b *MessageQueueBroker) guardTableDeletesAt(ctx context.Context, t topic.Topic, partition topic.Partition, now time.Time) (*tableDeletes, error) {
+	view, err := b.topicTableView(ctx, t, 0)
+	if err != nil || view == nil {
+		return nil, err
+	}
+	held, unlock, err := b.lockTopicTable(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	name := topictable.PartitionName(t, partition)
+	return &tableDeletes{unlock: unlock, mark: func() (int64, error) {
+		if !held() {
+			return 0, fmt.Errorf("lost lock %s", topictable.LockKey(t))
+		}
+		view, err := b.topicTableView(ctx, t, 0)
+		if err != nil || view == nil {
+			// a topic that left its table holds nothing below a mark
+			return 0, err
+		}
+		return view.DeletableMark(name, now)
+	}}, nil
+}
+
+// covers reports whether the table holds every offset up to last now. With
+// no table now, files chosen by its rules are kept and others are not its.
+func (g *tableDeletes) covers(last int64, tabled bool) (bool, error) {
+	if g == nil {
+		return !tabled, nil
+	}
+	mark, err := g.mark()
+	return err == nil && last < mark, err
+}
+
+func (g *tableDeletes) release() {
+	if g != nil {
+		g.unlock()
+	}
+}
+
+// purgePastRetention purges p, a partition this broker leads, past its topic's retention.
+func (b *MessageQueueBroker) purgePastRetention(ctx context.Context, t topic.Topic, conf *mq_pb.ConfigureTopicResponse, p *topic.LocalPartition) {
+	retention := topicRetention(conf)
+	if retention <= 0 || p == nil || p.Fence == nil {
+		return
+	}
+	if err := b.purgeExpiredLogFiles(ctx, t, p, time.Now().Add(-retention)); err != nil {
+		glog.Warningf("purge %s %s past retention %v: %v", t, p.Partition, retention, err)
 	}
 }
 
@@ -75,10 +340,64 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	if fence == nil || fence.IsLost() {
 		return fmt.Errorf("%s %s: %w", t, p.Partition, errFenceLost)
 	}
+	groups, earliestOffset, err := b.expiredLogFiles(ctx, t, p.Partition, cutoff)
+	if err != nil || len(groups) == 0 {
+		return err
+	}
+	if earliestOffset, _, err = b.tieredOffsetBounds(ctx, t, p.Partition, earliestOffset, 0); err != nil {
+		return err
+	}
+
+	guard, err := b.guardTableDeletes(ctx, t, p.Partition)
+	if err != nil {
+		return err
+	}
+	defer guard.release()
+
+	// raised first, so no read is answered from a file purged under it
+	p.LogBuffer.SetLogStartOffset(earliestOffset)
+
 	partitionDir := topic.PartitionDir(t, p.Partition)
+	for _, group := range groups {
+		if covered, err := guard.covers(group.last, group.tabled); err != nil || !covered {
+			return err
+		}
+		mutations := make([]*filer_pb.ObjectMutation, 0, len(group.names))
+		for _, name := range group.names {
+			mutations = append(mutations, &filer_pb.ObjectMutation{
+				Type:         filer_pb.ObjectMutation_DELETE,
+				Directory:    partitionDir,
+				Name:         name,
+				IsDeleteData: true,
+			})
+		}
+		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutations...); err != nil {
+			if errors.Is(err, errFenceLost) {
+				fence.MarkLost()
+			}
+			return fmt.Errorf("delete %s/%v: %w", partitionDir, group.names, err)
+		}
+		glog.V(1).Infof("purged %s/%v past retention", partitionDir, group.names)
+	}
+	return nil
+}
+
+// expiredGroup is files a purge deletes together, and the last offset they hold.
+type expiredGroup struct {
+	names []string
+	last  int64
+	// chosen by the table's rules too, so a topic that left the table since keeps it
+	tabled bool
+}
+
+// expiredLogFiles lists the groups of the partition's files a purge at cutoff deletes,
+// each deleted together, and the earliest offset the files left behind hold.
+func (b *MessageQueueBroker) expiredLogFiles(ctx context.Context, t topic.Topic, partition topic.Partition, cutoff time.Time) (out []expiredGroup, earliestOffset int64, err error) {
+	var groups [][]string
+	partitionDir := topic.PartitionDir(t, partition)
 
 	var files []*filer_pb.Entry
-	err := b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err = b.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return filer_pb.SeaweedList(ctx, client, partitionDir, "", func(entry *filer_pb.Entry, isLast bool) error {
 			if !entry.IsDirectory {
 				files = append(files, entry)
@@ -87,7 +406,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		}, "", false, math.MaxInt32)
 	})
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
 
@@ -126,7 +445,7 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		if firstOffset[entry.Name] < 0 {
 			// without its offsets the oldest run cannot be told apart, so keep everything
 			glog.V(1).Infof("not purging %s: %s records no offsets", partitionDir, entry.Name)
-			return nil
+			return nil, 0, nil
 		}
 	}
 	sort.SliceStable(data, func(i, j int) bool { return firstOffset[data[i].Name] < firstOffset[data[j].Name] })
@@ -137,7 +456,6 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 	}
 	expired := func(name string) bool { return newestMessageTime(byName[name]).Before(cutoff) }
 
-	var groups [][]string
 	purged := make(map[string]bool)
 	for _, entry := range data {
 		if purged[entry.Name] {
@@ -185,6 +503,27 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		}
 		return last
 	}
+	// a table-backed topic's logs hold what its table may not yet: only what the table holds expires here
+	view, err := b.topicTableView(ctx, t, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	if view != nil {
+		mark, err := view.DeletableMark(topictable.PartitionName(t, partition), deletableNow())
+		if err != nil {
+			return nil, 0, err
+		}
+		if kept := slices.IndexFunc(groups, func(group []string) bool {
+			return slices.ContainsFunc(group, func(name string) bool { return lastOffset(name) >= mark })
+		}); kept >= 0 {
+			for _, group := range groups[kept:] {
+				for _, name := range group {
+					delete(purged, name)
+				}
+			}
+			groups = groups[:kept]
+		}
+	}
 	for {
 		firstRetained := int64(math.MaxInt64)
 		for _, entry := range data {
@@ -206,38 +545,24 @@ func (b *MessageQueueBroker) purgeExpiredLogFiles(ctx context.Context, t topic.T
 		groups = groups[:kept]
 	}
 	if len(groups) == 0 {
-		return nil
+		return nil, 0, nil
 	}
 
-	// raised first, so no read is answered from a file purged under it
 	var retained mq.OffsetRange
 	for _, entry := range files {
 		if !purged[entry.Name] {
 			retained.Add(entry)
 		}
 	}
-	earliestOffset, _ := retained.Bounds()
-	p.LogBuffer.SetLogStartOffset(earliestOffset)
-
+	earliestOffset, _ = retained.Bounds()
 	for _, group := range groups {
-		mutations := make([]*filer_pb.ObjectMutation, 0, len(group))
+		last := int64(-1)
 		for _, name := range group {
-			mutations = append(mutations, &filer_pb.ObjectMutation{
-				Type:         filer_pb.ObjectMutation_DELETE,
-				Directory:    partitionDir,
-				Name:         name,
-				IsDeleteData: true,
-			})
+			last = max(last, lastOffset(name))
 		}
-		if err := b.fencedTransaction(ctx, fence.Path, fenceTokenCondition(fence.Token()), uuid.NewString(), mutations...); err != nil {
-			if errors.Is(err, errFenceLost) {
-				fence.MarkLost()
-			}
-			return fmt.Errorf("delete %s/%v: %w", partitionDir, group, err)
-		}
-		glog.V(1).Infof("purged %s/%v past retention", partitionDir, group)
+		out = append(out, expiredGroup{names: group, last: last, tabled: view != nil})
 	}
-	return nil
+	return out, earliestOffset, nil
 }
 
 // isPartitionDataFile reports a flushed log file or a parquet file compacted from them.

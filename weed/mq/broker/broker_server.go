@@ -14,7 +14,9 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topictable"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	icebergcatalog "github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
@@ -64,21 +66,38 @@ type MessageQueueBroker struct {
 	lockAsBalancer atomic.Pointer[cluster.LiveLock]
 	balancerSettle balancerSettle
 	balancerRing   lockRing
+
+	// new generations saved to topic.conf that their leaders have not taken yet
+	pendingGenerations pendingGenerations
+	generationsPending chan struct{}
+
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
 	offsetManager  *BrokerOffsetManager
 	SubCoordinator *sub_coordinator.SubCoordinator
 	// Removed gatewayRegistry - no longer needed
 	accessLock sync.Mutex
+	// stops the renewals of each stale copy's fence while its last flush lands; guarded by accessLock
+	retiringFences map[*topic.LocalPartition]func()
 	// orders read-modify-writes of topic.conf, all of which run on the balancer
-	topicConfLock sync.Mutex
+	topicConfLock topicConfMutex
 	fca           *filer_client.FilerClientAccessor
+	// the Iceberg catalog of the table buckets topic tables live in, and the filers it reads
+	topicTables *icebergcatalog.Server
+	tableFilers icebergcatalog.FilerClient
+	// views of topic tables, made on first use from topicTables
+	tableViews     *topictable.Tables
+	tableViewsOnce sync.Once
 	// Unified topic cache for both existence and configuration
 	// Caches topic config (positive: conf != nil) and non-existence (negative: conf == nil)
 	// Eliminates 60% CPU overhead from repeated filer reads and JSON unmarshaling
 	topicCache    map[string]*topicCacheEntry
 	topicCacheMu  sync.RWMutex
 	topicCacheTTL time.Duration
+
+	// readers of sealed generations a repartition retired, by partition directory
+	retiredReaders   map[string]*retiredReader
+	retiredReadersMu sync.Mutex
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -124,6 +143,8 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		},
 	}
 	mqBroker.fca = fca
+	mqBroker.tableFilers = mqBroker.newTopicTableFilers()
+	mqBroker.topicTables = icebergcatalog.NewServer(mqBroker.tableFilers, nil)
 	subCoordinator.FilerClientAccessor = fca
 
 	mqBroker.MasterClient.SetOnPeerUpdateFn(mqBroker.OnBrokerUpdate)
@@ -139,6 +160,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 		mqBroker.balancerRing.reset()
 	})
 	pubBalancer.OnPartitionChange = mqBroker.SubCoordinator.OnPartitionChange
+	mqBroker.generationsPending = make(chan struct{}, 1)
 
 	go mqBroker.MasterClient.KeepConnectedToMaster(ctx)
 
@@ -159,6 +181,7 @@ func NewMessageBroker(option *MessageQueueBrokerOption, grpcDialOption grpc.Dial
 
 	go mqBroker.joinBalancer()
 	go mqBroker.loopPurgeRetention()
+	go mqBroker.loopRepairAssignments()
 
 	return mqBroker, nil
 }

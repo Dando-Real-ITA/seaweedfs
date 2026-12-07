@@ -65,18 +65,20 @@ const (
 )
 
 var (
-	miniOptions       MiniOptions
-	miniMasterOptions MasterOptions
-	miniFilerOptions  FilerOptions
-	miniS3Options     S3Options
-	miniWebDavOptions WebDavOption
-	miniAdminOptions  AdminOptions
+	miniOptions         MiniOptions
+	miniMasterOptions   MasterOptions
+	miniFilerOptions    FilerOptions
+	miniS3Options       S3Options
+	miniMqBrokerOptions MessageQueueBrokerOptions
+	miniWebDavOptions   WebDavOption
+	miniAdminOptions    AdminOptions
 	// Flags explicitly provided on the command line or via WEED_* env vars,
 	// captured before the saved options file is applied
 	explicitFlags                 map[string]bool
 	miniEnableWebDAV              *bool
 	miniWebDavAllowInsecureBind   *bool
 	miniEnableS3                  *bool
+	miniEnableMqBroker            *bool
 	miniEnableAdminUI             *bool
 	miniAdminWorkerBindIP         *string
 	miniS3IamReadOnly             *bool
@@ -225,6 +227,9 @@ func miniStartupServices() []string {
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			services = append(services, "Lance")
 		}
+		if miniEnableMqBroker != nil && *miniEnableMqBroker {
+			services = append(services, "MQ Broker")
+		}
 	}
 	services = append(services, "Admin")
 	return services
@@ -349,7 +354,7 @@ var cmdMini = &Command{
 	Long: `start a complete SeaweedFS setup with all components optimized for small/dev use cases
 
 This command starts all components in one process (master, volume, filer,
-S3 gateway, WebDAV gateway, and Admin UI).
+S3 gateway with its message queue broker, WebDAV gateway, and Admin UI).
 
 All settings are optimized for small/dev use cases:
 - Volume size limit: auto configured based on disk space (64MB-1024MB)
@@ -379,6 +384,7 @@ After starting, you can access:
 - Iceberg Catalog: http://localhost:8181
 - WebDAV:          http://localhost:7333
 - Admin UI:        http://localhost:12535
+- MQ Broker:       localhost:17777 (gRPC; -mq.broker=false to turn off)
 
 S3 Access:
 The S3 endpoint is available at http://localhost:8333. For client
@@ -585,6 +591,36 @@ func initMiniS3Flags() {
 	// In mini mode, S3 uses the shared debug server started at line 681, not its own separate debug server
 	miniS3Options.debug = new(bool) // explicitly false
 	miniS3Options.debugPort = cmdMini.Flag.Int("s3.debug.port", 6060, "http port for debugging (unused in mini mode)")
+	miniEnableMqBroker = cmdMini.Flag.Bool("mq.broker", true, "start a message queue broker beside the S3 gateway, on its own gRPC port, with or without grpc.msg_broker TLS")
+	miniMqBrokerOptions.port = cmdMini.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
+}
+
+// miniRunsMqBroker reports whether mini starts the broker beside its S3 gateway.
+func miniRunsMqBroker() bool {
+	return *miniEnableS3 && *miniEnableMqBroker
+}
+
+// miniMqBrokerAddress is the broker address for the welcome banner, or empty
+// when the broker is off or did not bind.
+func miniMqBrokerAddress() string {
+	if !miniRunsMqBroker() || !miniMqBrokerOptions.bound.Load() {
+		return ""
+	}
+	return util.JoinHostPort(*miniIp, *miniMqBrokerOptions.port)
+}
+
+// setMiniExpectedReporter mirrors a single-master weed server: the embedded
+// volume server's first clean inventory collapses the post-mint allocation
+// hold to a confirm pulse, while volume servers started later against this
+// master are still admitted. Multi-master minis keep the regular hold.
+// Re-derived on every run: the package-level options survive in-process
+// reruns, so a multi-master mini after a single-master one must not inherit
+// the expected reporter.
+func setMiniExpectedReporter() {
+	miniMasterOptions.expectedReporterAddr = ""
+	if isSingleMasterMode(*miniMasterOptions.peers) {
+		miniMasterOptions.expectedReporterAddr = util.JoinHostPort(*miniIp, *miniOptions.v.port)
+	}
 }
 
 // initMiniWebDAVFlags initializes WebDAV server flag options
@@ -968,6 +1004,16 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 			}{miniS3Options.portLance, "Lance", "s3.port.lance", nil, listenOnLocalhost})
 		}
 	}
+	if miniRunsMqBroker() {
+		// The broker port is itself gRPC; there is no derived port to reserve.
+		portConfigs = append(portConfigs, struct {
+			port      *int
+			name      string
+			flagName  string
+			grpcPtr   *int
+			localhost bool
+		}{miniMqBrokerOptions.port, "MQ Broker", "mq.broker.port", nil, listenOnLocalhost})
+	}
 	if *miniVector {
 		portConfigs = append(portConfigs, struct {
 			port      *int
@@ -1006,14 +1052,21 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 
 	// First, reserve all gRPC ports that will be calculated to prevent HTTP port allocation from using them
 	// This prevents collisions like: HTTP port moves to X, then gRPC port is calculated as Y where Y == X
-	reservedPorts := make(map[int]bool)
-	for _, config := range portConfigs {
-		if config.grpcPtr != nil && *config.grpcPtr == 0 {
-			// This gRPC port will be calculated as httpPort + GrpcPortOffset
-			calculatedGrpcPort := *config.port + GrpcPortOffset
-			reservedPorts[calculatedGrpcPort] = true
+	reserveGrpcPorts := func() map[int]bool {
+		reserved := make(map[int]bool)
+		for _, config := range portConfigs {
+			if config.grpcPtr != nil && *config.grpcPtr == 0 {
+				// This gRPC port will be calculated as httpPort + GrpcPortOffset
+				reserved[*config.port+GrpcPortOffset] = true
+			} else if config.grpcPtr != nil {
+				// A gRPC port given outright is reserved too, or a port without a
+				// gRPC companion (the broker's) could take it first.
+				reserved[*config.grpcPtr] = true
+			}
 		}
+		return reserved
 	}
+	reservedPorts := reserveGrpcPorts()
 
 	chosenPorts := make(map[int]string)
 	for _, config := range portConfigs {
@@ -1054,10 +1107,10 @@ func ensureAllPortsAvailableOnIP(bindIp string, listenOnLocalhost bool) error {
 		if *config.port > 0 {
 			chosenPorts[*config.port] = config.flagName
 		}
-		// If port was changed, update the reserved gRPC ports mapping
+		// If port was changed, rebuild the reserved gRPC ports: the old derived
+		// port may also be another service's explicit gRPC port.
 		if *config.port != original && config.grpcPtr != nil && *config.grpcPtr == 0 {
-			delete(reservedPorts, original+GrpcPortOffset)
-			reservedPorts[*config.port+GrpcPortOffset] = true
+			reservedPorts = reserveGrpcPorts()
 		}
 	}
 
@@ -1163,6 +1216,9 @@ func initializeGrpcPortsOnIP(bindIp string, listenOnLocalhost bool) map[int]bool
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			allocatedPorts[*miniS3Options.portLance] = true
 		}
+	}
+	if miniRunsMqBroker() {
+		allocatedPorts[*miniMqBrokerOptions.port] = true
 	}
 
 	if *miniVector {
@@ -1551,6 +1607,13 @@ func runMini(cmd *Command, args []string) bool {
 	miniS3Options.ip = miniIp
 	miniS3Options.bindIp = miniBindIp
 	miniS3Options.listenOnLocalhost = &listenOnLocalhost
+	miniS3Options.mqBroker = nil
+	miniMqBrokerOptions.bound.Store(false)
+	if miniRunsMqBroker() {
+		miniS3Options.mqBroker = miniS3Options.brokerBeside(&miniMqBrokerOptions)
+		miniMqBrokerOptions.dataCenter = miniDataCenter
+		miniMqBrokerOptions.rack = miniRack
+	}
 	webDavBindIP := miniWebDavBindIP(*miniBindIp)
 	if *miniEnableWebDAV && webDavBindIP != *miniBindIp {
 		glog.Warningf("WebDAV has no authentication; binding it to %s instead of %s. Set [webdav.basic_auth] in security.toml, or use -webdav.allowInsecureBind to keep the network bind.", webDavBindIP, *miniBindIp)
@@ -1651,23 +1714,8 @@ func runMini(cmd *Command, args []string) bool {
 	// tear those services down too. On Ctrl+C they rely on their own
 	// OnInterrupt hooks (see grace's LIFO ordering).
 	miniMasterOptions.shutdownCtx = MiniClusterCtx
-	// In single-master mode mini's embedded volume server is the only reporter
-	// of prior cluster state; its first heartbeat already carries the full
-	// inventory, so the post-mint allocation hold ends there instead of
-	// running the whole warmup window on every fresh start. The master pins
-	// the embedded address and refuses any other volume server, keeping the
-	// single-reporter assumption true. Multi-master minis can field
-	// late-reporting volume servers and keep the regular hold.
-	// Both fields are re-derived on every run: the package-level options
-	// survive in-process reruns, so a multi-master mini after a
-	// single-master one must not inherit the release or the stale pin.
-	singleMaster := isSingleMasterMode(*miniMasterOptions.peers)
-	miniMasterOptions.releaseAllocOnFirstReport = singleMaster
-	miniMasterOptions.singleReporterAddr = ""
-	miniFilerOptions.skipEmptyMembershipConfirm = singleMaster
-	if singleMaster {
-		miniMasterOptions.singleReporterAddr = util.JoinHostPort(*miniIp, *miniOptions.v.port)
-	}
+	setMiniExpectedReporter()
+	miniFilerOptions.skipEmptyMembershipConfirm = isSingleMasterMode(*miniMasterOptions.peers)
 	miniOptions.v.shutdownCtx = MiniClusterCtx
 	miniFilerOptions.shutdownCtx = MiniClusterCtx
 	// Mini is a small/dev setup with short-lived RPCs; cap the filer's
@@ -1842,6 +1890,9 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 			if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 				defer reportMiniStopped("Lance")
 			}
+			if miniRunsMqBroker() {
+				defer reportMiniStopped("MQ Broker")
+			}
 			startMiniService("S3", startS3Service, *miniS3Options.port)
 		}()
 	}
@@ -1891,6 +1942,19 @@ func startMiniServices(miniWhiteList []string, allServicesReady chan struct{}) {
 					miniProgressBoard.failed("Lance")
 				}
 				glog.Warningf("Lance namespace server on port %d did not start; see S3 startup log", *miniS3Options.portLance)
+			}
+		}
+		if miniRunsMqBroker() {
+			// The S3 gateway binds the broker before it serves, so this is final.
+			if miniMqBrokerOptions.bound.Load() {
+				if miniProgressBoard != nil {
+					miniProgressBoard.ready("MQ Broker")
+				}
+			} else {
+				if miniProgressBoard != nil {
+					miniProgressBoard.failed("MQ Broker")
+				}
+				glog.Warningf("message queue broker on port %d did not start; see S3 startup log", *miniMqBrokerOptions.port)
 			}
 		}
 	}
@@ -2412,6 +2476,9 @@ func printWelcomeMessage() {
 		}
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
 			fmt.Fprintf(&sb, "    Lance Namespace: http://%s:%d\n", *miniIp, *miniS3Options.portLance)
+		}
+		if addr := miniMqBrokerAddress(); addr != "" {
+			fmt.Fprintf(&sb, "    MQ Broker:       %s (gRPC)\n", addr)
 		}
 	}
 	if *miniEnableAdminUI {

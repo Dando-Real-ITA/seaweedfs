@@ -119,12 +119,19 @@ func (store *TikvStore) FindEntry(ctx context.Context, path util.FullPath) (*fil
 		return err
 	})
 
-	if isNotExists(err) || value == nil {
+	// A failed read must not look like a missing entry: value is nil after any
+	// error, and a lookup that answers "not found" while TiKV is unreachable
+	// makes clients treat an existing file as gone.
+	if isNotExists(err) {
 		return nil, filer_pb.ErrNotFound
 	}
 
 	if err != nil {
 		return nil, fmt.Errorf("get %s : %v", path, err)
+	}
+
+	if value == nil {
+		return nil, filer_pb.ErrNotFound
 	}
 
 	entry := &filer.Entry{
@@ -174,8 +181,10 @@ func (store *TikvStore) deleteExpiredEntry(ctx context.Context, path util.FullPa
 	})
 }
 
+// isLogicallyExpired applies the filer's own rule, since a listing removes what it finds expired.
 func isLogicallyExpired(entry *filer.Entry) bool {
-	return entry.TtlSec > 0 && entry.Crtime.Add(time.Duration(entry.TtlSec)*time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // ~ Entry APIs

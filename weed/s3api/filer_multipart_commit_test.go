@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -104,7 +105,8 @@ func (f *memCompleteFiler) remove(dir, name string, isDeleteData bool) {
 }
 
 // ObjectTransaction applies PUT and DELETE as given and points a recompute at
-// the transaction's PUT, the newest version.
+// the transaction's PUT, the newest version; without a PUT the recompute scans
+// by name as the filer does.
 func (f *memCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -116,7 +118,15 @@ func (f *memCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.
 			f.put(m.Directory, m.Entry)
 		case filer_pb.ObjectMutation_DELETE:
 			f.remove(m.Directory, m.Name, m.IsDeleteData)
+			if m.RemoveEmptyParent && len(f.entries[m.Directory]) == 0 {
+				dir, name := util.FullPath(m.Directory).DirAndName()
+				delete(f.entries[dir], name)
+			}
 		case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
+			if put == nil {
+				f.recomputeLatest(m)
+				continue
+			}
 			f.put(m.Directory, &filer_pb.Entry{Name: m.Name, IsDirectory: true, Extended: map[string][]byte{
 				s3_constants.ExtLatestVersionIdKey:       put.Extended[s3_constants.ExtVersionIdKey],
 				s3_constants.ExtLatestVersionFileNameKey: []byte(put.Name),
@@ -127,6 +137,33 @@ func (f *memCompleteFiler) ObjectTransaction(ctx context.Context, req *filer_pb.
 		return nil, f.createFailure
 	}
 	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
+func (f *memCompleteFiler) recomputeLatest(m *filer_pb.ObjectMutation) {
+	rc := m.Recompute
+	pointer := f.entries[m.Directory][m.Name]
+	if pointer == nil || rc.OnlyIfCurrentName != "" && string(pointer.Extended[rc.NameToKey]) != rc.OnlyIfCurrentName {
+		return
+	}
+	if pointer.Extended == nil {
+		pointer.Extended = map[string][]byte{}
+	}
+	var chosen *filer_pb.Entry
+	for name, entry := range f.entries[rc.ScanDir] {
+		if name != rc.ExcludeName && (chosen == nil || (name > chosen.Name) == rc.Descending) {
+			chosen = entry
+		}
+	}
+	delete(pointer.Extended, rc.NameToKey)
+	for pointerKey, sourceKey := range rc.CopyExtended {
+		delete(pointer.Extended, pointerKey)
+		if chosen != nil && chosen.Extended[sourceKey] != nil {
+			pointer.Extended[pointerKey] = chosen.Extended[sourceKey]
+		}
+	}
+	if chosen != nil {
+		pointer.Extended[rc.NameToKey] = []byte(chosen.Name)
+	}
 }
 
 func newCompleteTestServer(t *testing.T, f *memCompleteFiler) *S3ApiServer {
@@ -188,6 +225,53 @@ func TestCompleteMultipartUploadCommittedDespiteFailure(t *testing.T) {
 	}
 	if deleteData, ok := f.deletedData["u1"]; !ok || deleteData {
 		t.Errorf("upload directory deleted = %v, with data = %v; want metadata only, its parts are the object's", ok, deleteData)
+	}
+}
+
+// The recovered completion is the commit's only answer, so it carries the
+// commit to the event; one answered from another attempt's commit does not.
+func TestCompleteMultipartUploadCommittedDespiteFailureNotesTheCommit(t *testing.T) {
+	other := &filer_pb.Entry{
+		Name:       "a.bin",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 11},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 11}},
+		Extended:   map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("u1")},
+	}
+	const ownerStamp = 1796165098673197123
+	for _, c := range []struct {
+		name      string
+		stored    func(*filer_pb.Entry) *filer_pb.Entry
+		want      bool
+		wantStamp int64
+	}{
+		{"own commit", func(entry *filer_pb.Entry) *filer_pb.Entry {
+			entry.CommitTsNs = ownerStamp
+			return entry
+		}, true, ownerStamp},
+		{"own commit from a filer without commit stamps", func(entry *filer_pb.Entry) *filer_pb.Entry { return entry }, true, 0},
+		{"another attempt's commit", func(*filer_pb.Entry) *filer_pb.Entry { return other }, false, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}, createFailure: status.Error(codes.Internal, "response lost after commit"), storedOnFailure: c.stored}
+			s3a := newCompleteTestServer(t, f)
+			input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin"), UploadId: aws.String("u1")}
+			parts := &CompleteMultipartUpload{Parts: []CompletedPart{{PartNumber: 1, ETag: `"5eb63bbbe01eeed093cb22bb8f5acdc3"`}}}
+			r, commit := withObjectCommit(httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil))
+			if _, code := s3a.completeMultipartUpload(r, input, parts); code != s3err.ErrNone {
+				t.Fatalf("code = %v, want success", s3err.GetAPIError(code).Code)
+			}
+			if commit.committed() != c.want {
+				t.Fatalf("committed = %v, want %v", commit.committed(), c.want)
+			}
+			logTsNs, size := commit.noted()
+			if c.want && size != 11 {
+				t.Errorf("noted size %d, want 11", size)
+			}
+			// the stored entry's commit stamp sequences the event, as the routed commit's would have
+			if logTsNs != c.wantStamp {
+				t.Errorf("noted stamp %d, want %d", logTsNs, c.wantStamp)
+			}
+		})
 	}
 }
 

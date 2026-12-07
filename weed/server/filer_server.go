@@ -45,6 +45,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres2"
+	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres_flat"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis2"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis3"
@@ -538,6 +539,11 @@ func (fs *FilerServer) checkWithMaster() {
 // DownloadCache returns the cache owned by the filer for in-process readers.
 func (fs *FilerServer) DownloadCache() *filer.DownloadCache {
 	return fs.downloadCache
+}
+
+// FlushMetadataLog persists the metadata events logged so far.
+func (fs *FilerServer) FlushMetadataLog() {
+	fs.filer.LocalMetaLogBuffer.ForceFlush()
 }
 
 // Shutdown gracefully shuts down the filer server by waiting for in-flight uploads to complete.
