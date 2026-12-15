@@ -73,6 +73,72 @@ func TestGenerateLevelDbFileStaleWatermarkRebuilds(t *testing.T) {
 	}
 }
 
+func TestGenerateLevelDbFileRetainsDeletedPayloadMapping(t *testing.T) {
+	dir := t.TempDir()
+	indexPath := filepath.Join(dir, "retained.idx")
+	indexFile, err := os.OpenFile(indexPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatalf("create index: %v", err)
+	}
+	defer indexFile.Close()
+
+	retainedKey := types.Uint64ToNeedleId(1)
+	missingKey := types.Uint64ToNeedleId(2)
+	for _, row := range [][]byte{
+		needle_map.ToBytes(retainedKey, types.ToOffset(64), 100),
+		needle_map.ToBytes(retainedKey, types.ToOffset(256), types.TombstoneFileSize),
+		needle_map.ToBytes(missingKey, types.ToOffset(512), types.TombstoneFileSize),
+	} {
+		if _, err := indexFile.Write(row); err != nil {
+			t.Fatalf("write index row: %v", err)
+		}
+	}
+
+	dbPath := filepath.Join(dir, "retained.ldb")
+	staleDb, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatalf("create stale leveldb: %v", err)
+	}
+	staleKey := types.Uint64ToNeedleId(99)
+	if err := levelDbWrite(staleDb, staleKey, types.ToOffset(1024), 50, false, 0); err != nil {
+		t.Fatalf("write stale leveldb row: %v", err)
+	}
+	if err := staleDb.Close(); err != nil {
+		t.Fatalf("close stale leveldb: %v", err)
+	}
+	if err := generateLevelDbFile(dbPath, indexFile); err != nil {
+		t.Fatalf("generate leveldb: %v", err)
+	}
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatalf("open generated leveldb: %v", err)
+	}
+	defer db.Close()
+
+	keyBytes := make([]byte, types.NeedleIdSize)
+	types.NeedleIdToBytes(keyBytes, retainedKey)
+	data, err := db.Get(keyBytes, nil)
+	if err != nil {
+		t.Fatalf("retained mapping missing after rebuild: %v", err)
+	}
+	if got := types.BytesToOffset(data[:types.OffsetSize]); got != types.ToOffset(64) {
+		t.Fatalf("retained payload offset = %v, want %v", got, types.ToOffset(64))
+	}
+	if got := types.BytesToSize(data[types.OffsetSize:]); got != -100 {
+		t.Fatalf("retained payload size = %d, want -100", got)
+	}
+
+	types.NeedleIdToBytes(keyBytes, missingKey)
+	if _, err := db.Get(keyBytes, nil); err != leveldb.ErrNotFound {
+		t.Fatalf("tombstone without preceding payload mapping = %v, want not found", err)
+	}
+
+	types.NeedleIdToBytes(keyBytes, staleKey)
+	if _, err := db.Get(keyBytes, nil); err != leveldb.ErrNotFound {
+		t.Fatalf("stale needle row survived full rebuild: %v", err)
+	}
+}
+
 // The write on a watermarkBatchSize boundary is the one that must persist the
 // replay watermark; the ordinary writes in between must leave it alone. Passing
 // "watermark == 0" inverted that and pinned the stored watermark at 0, so every

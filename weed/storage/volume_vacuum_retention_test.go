@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -12,10 +13,23 @@ import (
 )
 
 func TestIndexCompactionRetainsDeletedNeedles(t *testing.T) {
+	for name, kind := range map[string]NeedleMapKind{
+		"in-memory":   NeedleMapInMemory,
+		"leveldb":     NeedleMapLevelDb,
+		"leveldb-med": NeedleMapLevelDbMedium,
+		"leveldb-lg":  NeedleMapLevelDbLarge,
+	} {
+		t.Run(name, func(t *testing.T) {
+			testIndexCompactionRetainsDeletedNeedles(t, kind)
+		})
+	}
+}
+
+func testIndexCompactionRetainsDeletedNeedles(t *testing.T, kind NeedleMapKind) {
 	dir := t.TempDir()
 	open := func(placement *super_block.ReplicaPlacement) *Volume {
 		t.Helper()
-		v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, placement, &needle.TTL{}, 0, needle.Version3, 0, 0)
+		v, err := NewVolume(dir, dir, "", 1, kind, placement, &needle.TTL{}, 0, needle.Version3, 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +117,13 @@ func TestIndexCompactionRetainsDeletedNeedles(t *testing.T) {
 		assertDeleted(n, true)
 	}
 
+	levelDbPath := v.FileName(".ldb")
 	v.Close()
+	if kind != NeedleMapInMemory {
+		if err := os.RemoveAll(levelDbPath); err != nil {
+			t.Fatalf("remove leveldb to force index rebuild: %v", err)
+		}
+	}
 	v = open(nil)
 	for _, n := range []*needle.Needle{recent, during, late} {
 		assertDeleted(n, true)

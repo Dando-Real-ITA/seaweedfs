@@ -141,14 +141,66 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) error {
 		}
 		glog.V(1).Infof("generateLevelDbFile %s, watermark %d, num of entries:%d", dbFileName, watermark, (uint64(stat.Size())-watermark*NeedleMapEntrySize)/NeedleMapEntrySize)
 	}
-	return idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {
-		if !offset.IsZero() && !size.IsDeleted() {
-			levelDbWrite(db, key, offset, size, false, 0)
-		} else {
-			levelDbDelete(db, key)
+	if watermark == 0 {
+		if err := clearLevelDbNeedleRows(db); err != nil {
+			return fmt.Errorf("clear stale needle rows in %s: %w", dbFileName, err)
 		}
-		return nil
+	}
+	return idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {
+		return applyLevelDbIndexEntry(db, key, offset, size)
 	})
+}
+
+func clearLevelDbNeedleRows(db *leveldb.DB) error {
+	iter := db.NewIterator(nil, nil)
+	batch := new(leveldb.Batch)
+	for iter.Next() {
+		key := iter.Key()
+		if len(key) == NeedleIdSize {
+			batch.Delete(key)
+		}
+	}
+	iterErr := iter.Error()
+	iter.Release()
+	if iterErr != nil {
+		return iterErr
+	}
+	if batch.Len() == 0 {
+		return nil
+	}
+	return db.Write(batch, nil)
+}
+
+func applyLevelDbIndexEntry(db *leveldb.DB, key NeedleId, offset Offset, size Size) error {
+	if !offset.IsZero() && !size.IsDeleted() {
+		return levelDbWrite(db, key, offset, size, false, 0)
+	}
+	old, found, err := getLevelDbValue(db, key)
+	if err != nil {
+		return err
+	}
+	if !found || old.Offset.IsZero() || old.Size <= 0 {
+		return levelDbDelete(db, key)
+	}
+	return levelDbWrite(db, key, old.Offset, -old.Size, false, 0)
+}
+
+func getLevelDbValue(db *leveldb.DB, key NeedleId) (*needle_map.NeedleValue, bool, error) {
+	encodedKey := make([]byte, NeedleIdSize)
+	NeedleIdToBytes(encodedKey, key)
+	data, err := db.Get(encodedKey, nil)
+	if err != nil {
+		if err == leveldb.ErrNotFound {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if len(data) != OffsetSize+SizeSize {
+		return nil, false, fmt.Errorf("invalid leveldb needle value length %d for key %s", len(data), key)
+	}
+	oldOffset := BytesToOffset(data[:OffsetSize])
+	oldSize := BytesToSize(data[OffsetSize : OffsetSize+SizeSize])
+	return &needle_map.NeedleValue{Key: key, Offset: oldOffset, Size: oldSize}, true, nil
 }
 
 func (m *LevelDbNeedleMap) Get(key NeedleId) (element *needle_map.NeedleValue, ok bool) {
@@ -454,6 +506,11 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 			return dbErr
 		}
 	}
+	if startFrom == 0 {
+		if err := clearLevelDbNeedleRows(db); err != nil {
+			return fmt.Errorf("clear stale compacted needle rows in %s: %w", dbFileName, err)
+		}
+	}
 
 	err = idx.WalkIndexFile(indexFile, startFrom, func(key NeedleId, offset Offset, size Size) (e error) {
 		m.mapMetric.MaybeSetMaxFileKey(key)
@@ -468,9 +525,12 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 		if startFrom == 0 {
 			if validRow {
 				m.mapMetric.FileByteCounter += uint64(size)
+			} else if old, found, getErr := getLevelDbValue(db, key); getErr != nil {
+				return getErr
+			} else if found && old.Size > 0 {
+				m.mapMetric.logDelete(old.Size)
 			}
-			e = levelDbWrite(db, key, offset, size, false, 0)
-			return e
+			return applyLevelDbIndexEntry(db, key, offset, size)
 		}
 		// increment loading
 		data, err := db.Get(bytes, nil)
@@ -501,8 +561,10 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 				if oldSize > 0 {
 					m.mapMetric.DeletionCounter++
 					m.mapMetric.DeletionByteCounter += uint64(oldSize)
+					e = levelDbWrite(db, key, oldOffset, -oldSize, false, 0)
+				} else {
+					e = levelDbDelete(db, key)
 				}
-				e = levelDbDelete(db, key)
 			}
 		}
 		return e

@@ -253,8 +253,13 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 		v.lastCompactIndexOffset = v.IndexFileSize()
 	} else {
 		v.lastCompactRetention = &vacuumRetention{cutoff: opts.retainDeletedSince}
-		if v.Version() != needle.Version3 || v.needleMapKind != NeedleMapInMemory || v.IsReadOnly() {
-			return fmt.Errorf("volume %d: deletion retention requires a writable version 3 volume with an in-memory index", v.Id)
+		if v.Version() != needle.Version3 ||
+			(v.needleMapKind != NeedleMapInMemory &&
+				v.needleMapKind != NeedleMapLevelDb &&
+				v.needleMapKind != NeedleMapLevelDbMedium &&
+				v.needleMapKind != NeedleMapLevelDbLarge) ||
+			v.IsReadOnly() {
+			return fmt.Errorf("volume %d: deletion retention requires a writable version 3 volume with a supported index", v.Id)
 		}
 		// A batch may roll back its index writes if its fsync fails.
 		v.dataFileSyncLock.Lock()
