@@ -76,6 +76,7 @@ type VolumeServer struct {
 	vacuumCommitsWaiting          atomic.Int32
 	metricsAddress                string
 	metricsIntervalSec            int
+	deletionRetention             time.Duration
 	fileSizeLimitBytes            int64
 	isHeartbeating                bool
 	stopChan                      chan bool
@@ -170,6 +171,9 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 	vs.checkWithMaster()
 
 	vs.store = storage.NewStore(vs.grpcDialOption, ip, port, grpcPort, publicUrl, id, folders, maxCounts, minFreeSpaces, idxFolder, vs.needleMapKind, diskTypes, diskTags, ldbTimeout, diskProbeConfig)
+	if err := vs.store.SetDeletionRetention(vs.deletionRetention); err != nil {
+		glog.Fatalf("Invalid master deletion retention: %v", err)
+	}
 	vs.store.SetVolumeLoadGuard(vs.volumeLoadGuard)
 	vs.store.MasterFn = vs.getCurrentMaster
 	vs.store.SetSyncBatchOption(syncBatch)

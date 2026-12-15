@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -14,10 +15,15 @@ import (
 
 type fakeMetricsConfigServer struct {
 	master_pb.UnimplementedSeaweedServer
+	deletionRetentionNs int64
 }
 
 func (s *fakeMetricsConfigServer) GetMasterConfiguration(_ context.Context, _ *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
-	return &master_pb.GetMasterConfigurationResponse{MetricsAddress: "gateway:9091", MetricsIntervalSeconds: 15}, nil
+	return &master_pb.GetMasterConfigurationResponse{
+		MetricsAddress:         "gateway:9091",
+		MetricsIntervalSeconds: 15,
+		DeletionRetentionNs:    s.deletionRetentionNs,
+	}, nil
 }
 
 func newCheckWithMasterFilerServer(masters ...pb.ServerAddress) *FilerServer {
@@ -59,4 +65,21 @@ func TestCheckWithMasterMovesPastUnresponsiveMaster(t *testing.T) {
 	live := startFakeMasterServerForLeaderLookup(t, &fakeMetricsConfigServer{})
 	fs := newCheckWithMasterFilerServer(startUnresponsiveMaster(t), live)
 	checkWithMasterWithin(t, fs, 10*time.Second)
+}
+
+func TestCheckWithMasterReadsDeletionRetention(t *testing.T) {
+	const retention = 72 * time.Hour
+	live := startFakeMasterServerForLeaderLookup(t, &fakeMetricsConfigServer{deletionRetentionNs: int64(retention)})
+	fs := newCheckWithMasterFilerServer(live)
+	checkWithMasterWithin(t, fs, 3*time.Second)
+	if fs.deletionRetention != retention {
+		t.Fatalf("deletion retention = %s, want %s", fs.deletionRetention, retention)
+	}
+	resp, err := fs.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(resp.GetDeletionRetentionNs()); got != retention {
+		t.Fatalf("filer configuration deletion retention = %s, want %s", got, retention)
+	}
 }

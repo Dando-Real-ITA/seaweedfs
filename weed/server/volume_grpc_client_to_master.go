@@ -254,6 +254,10 @@ func (vs *VolumeServer) checkWithMaster() (err error) {
 					return fmt.Errorf("get master %s configuration: %v", master, err)
 				}
 				vs.metricsAddress, vs.metricsIntervalSec = resp.MetricsAddress, int(resp.MetricsIntervalSeconds)
+				vs.deletionRetention = time.Duration(resp.GetDeletionRetentionNs())
+				if vs.deletionRetention < 0 {
+					return fmt.Errorf("master %s deletion retention is negative: %s", master, vs.deletionRetention)
+				}
 				backend.LoadFromPbStorageBackends(resp.StorageBackends)
 				return nil
 			})

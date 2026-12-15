@@ -21,6 +21,9 @@ var cmdCompact = &Command{
   The compacted .dat file is stored as .cpd file.
   The compacted .idx file is stored as .cpx file.
 
+  This offline command does not honor the master's deletion retention window.
+  Replacing the original files with its output may make deleted data unrecoverable.
+
   Supports two compaction methods:
     * data:  compacts based on the .dat file, works if .idx file is corrupted.
     * index: compacts based on the .idx file, works if deletion happened but not written to .dat files.

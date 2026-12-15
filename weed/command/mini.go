@@ -464,6 +464,7 @@ func initMiniMasterFlags() {
 	miniMasterOptions.maxParallelVacuumPerServer = cmdMini.Flag.Int("master.maxParallelVacuumPerServer", 1, "maximum number of volumes to vacuum in parallel on one volume server; 0 for no limit (deprecated, use master.vacuum.max_parallel_per_server in master.toml)")
 	miniMasterOptions.vacuumIntervalSeconds = cmdMini.Flag.Int("master.vacuumIntervalSeconds", 840, "seconds between automatic vacuum sweeps")
 	miniMasterOptions.vacuumDeleteEmptyAfterSeconds = cmdMini.Flag.Int("master.vacuumDeleteEmptyAfterSeconds", 0, "automatic sweep deletes volume copies that stay empty this many seconds; 0 disables")
+	miniMasterOptions.deletionRetention = cmdMini.Flag.Duration("master.deletionRetention", 0, deletionRetentionHelp)
 	miniMasterOptions.defaultReplication = cmdMini.Flag.String("master.defaultReplication", "", "Default replication type if not specified.")
 	miniMasterOptions.garbageThreshold = cmdMini.Flag.Float64("master.garbageThreshold", 0.3, "threshold to vacuum and reclaim spaces")
 	miniMasterOptions.metricsAddress = cmdMini.Flag.String("master.metrics.address", "", "Prometheus gateway address")
@@ -1539,6 +1540,9 @@ func runMini(cmd *Command, args []string) bool {
 	util.LoadConfiguration("master", false)
 	util.LoadConfiguration("volume", false)
 	util.LoadConfiguration("admin", false)
+	if err := miniMasterOptions.validateDeletionRetention("master.deletionRetention"); err != nil {
+		glog.Fatalf("Invalid master deletion retention: %v", err)
+	}
 	miniOptions.v.applyDiskIOProbeConfig()
 
 	ensureMiniVolumeGrowthDefaults()

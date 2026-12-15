@@ -3881,6 +3881,7 @@ type GetMasterConfigurationResponse struct {
 	// MIGRATION: fields 8-9 help migrate master.toml [master.maintenance] to admin script plugin. Remove after March 2027.
 	MaintenanceScripts      string `protobuf:"bytes,8,opt,name=maintenance_scripts,json=maintenanceScripts,proto3" json:"maintenance_scripts,omitempty"`
 	MaintenanceSleepMinutes uint32 `protobuf:"varint,9,opt,name=maintenance_sleep_minutes,json=maintenanceSleepMinutes,proto3" json:"maintenance_sleep_minutes,omitempty"`
+	DeletionRetentionNs     int64  `protobuf:"varint,10,opt,name=deletion_retention_ns,json=deletionRetentionNs,proto3" json:"deletion_retention_ns,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -3974,6 +3975,13 @@ func (x *GetMasterConfigurationResponse) GetMaintenanceScripts() string {
 func (x *GetMasterConfigurationResponse) GetMaintenanceSleepMinutes() uint32 {
 	if x != nil {
 		return x.MaintenanceSleepMinutes
+	}
+	return 0
+}
+
+func (x *GetMasterConfigurationResponse) GetDeletionRetentionNs() int64 {
+	if x != nil {
+		return x.DeletionRetentionNs
 	}
 	return 0
 }
@@ -5711,7 +5719,7 @@ const file_master_proto_rawDesc = "" +
 	"can_delete\x18\v \x01(\bH\x00R\tcanDelete\x88\x01\x01B\r\n" +
 	"\v_can_delete\"\x1c\n" +
 	"\x1aVolumeMarkReadonlyResponse\"\x1f\n" +
-	"\x1dGetMasterConfigurationRequest\"\xe0\x03\n" +
+	"\x1dGetMasterConfigurationRequest\"\x94\x04\n" +
 	"\x1eGetMasterConfigurationResponse\x12'\n" +
 	"\x0fmetrics_address\x18\x01 \x01(\tR\x0emetricsAddress\x128\n" +
 	"\x18metrics_interval_seconds\x18\x02 \x01(\rR\x16metricsIntervalSeconds\x12D\n" +
@@ -5721,7 +5729,9 @@ const file_master_proto_rawDesc = "" +
 	"\x15volume_size_limit_m_b\x18\x06 \x01(\rR\x11volumeSizeLimitMB\x12-\n" +
 	"\x12volume_preallocate\x18\a \x01(\bR\x11volumePreallocate\x12/\n" +
 	"\x13maintenance_scripts\x18\b \x01(\tR\x12maintenanceScripts\x12:\n" +
-	"\x19maintenance_sleep_minutes\x18\t \x01(\rR\x17maintenanceSleepMinutes\"q\n" +
+	"\x19maintenance_sleep_minutes\x18\t \x01(\rR\x17maintenanceSleepMinutes\x122\n" +
+	"\x15deletion_retention_ns\x18\n" +
+	" \x01(\x03R\x13deletionRetentionNs\"q\n" +
 	"\x17ListClusterNodesRequest\x12\x1f\n" +
 	"\vclient_type\x18\x01 \x01(\tR\n" +
 	"clientType\x12\x1f\n" +

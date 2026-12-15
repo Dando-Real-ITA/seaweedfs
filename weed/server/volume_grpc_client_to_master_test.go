@@ -31,6 +31,7 @@ func TestLookupRaftLeaderMasterDoesNotUpdateCurrentMaster(t *testing.T) {
 		grpcDialOption:  grpc.WithTransportCredentials(insecure.NewCredentials()),
 		store:           &storage.Store{Ip: "127.0.0.1", Port: 8080},
 	}
+
 	vs.setCurrentMaster(heartbeatPeer)
 
 	leader, err := vs.lookupRaftLeaderMaster(context.Background())
@@ -45,13 +46,32 @@ func TestLookupRaftLeaderMasterDoesNotUpdateCurrentMaster(t *testing.T) {
 	}
 }
 
+func TestVolumeServerLoadsDeletionRetentionFromMaster(t *testing.T) {
+	const retention = 72 * time.Hour
+	master := startFakeMasterServerForLeaderLookup(t, &fakeLeaderConfigServer{deletionRetentionNs: int64(retention)})
+	vs := &VolumeServer{
+		SeedMasterNodes: []pb.ServerAddress{master},
+		grpcDialOption:  grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	if err := vs.checkWithMaster(); err != nil {
+		t.Fatalf("checkWithMaster: %v", err)
+	}
+	if got := vs.deletionRetention; got != retention {
+		t.Fatalf("volume server deletion retention = %s, want %s", got, retention)
+	}
+}
+
 type fakeLeaderConfigServer struct {
 	master_pb.UnimplementedSeaweedServer
-	leader string
+	leader              string
+	deletionRetentionNs int64
 }
 
 func (s *fakeLeaderConfigServer) GetMasterConfiguration(_ context.Context, _ *master_pb.GetMasterConfigurationRequest) (*master_pb.GetMasterConfigurationResponse, error) {
-	return &master_pb.GetMasterConfigurationResponse{Leader: s.leader}, nil
+	return &master_pb.GetMasterConfigurationResponse{
+		Leader:              s.leader,
+		DeletionRetentionNs: s.deletionRetentionNs,
+	}, nil
 }
 
 func startFakeMasterServerForLeaderLookup(t *testing.T, srv master_pb.SeaweedServer) pb.ServerAddress {

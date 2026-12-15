@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 
@@ -36,13 +37,24 @@ func (s *Store) CompactVolume(vid needle.VolumeId, preallocate int64, compaction
 		if err := ensureCompactVolumeSpace(v, preallocate); err != nil {
 			return err
 		}
-		return v.CompactByIndex(&CompactOptions{
+		opts := &CompactOptions{
 			PreallocateBytes:  preallocate,
 			MaxBytesPerSecond: compactionBytePerSecond,
 			ProgressCallback:  progressFn,
-		})
+		}
+		if cutoff := s.deletionRetentionCutoff(time.Now()); !cutoff.IsZero() {
+			opts.retainDeletedSince = cutoff
+		}
+		return v.CompactByIndex(opts)
 	}
 	return fmt.Errorf("volume id %d is not found during compact: %w", vid, ErrVolumeNotFound)
+}
+
+func (s *Store) deletionRetentionCutoff(now time.Time) time.Time {
+	if retention := s.DeletionRetention(); retention > 0 {
+		return now.Add(-retention)
+	}
+	return time.Time{}
 }
 
 func (s *Store) CommitCompactVolume(vid needle.VolumeId) (bool, int64, error) {

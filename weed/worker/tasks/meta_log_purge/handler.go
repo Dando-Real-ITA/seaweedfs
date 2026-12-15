@@ -59,7 +59,7 @@ func (h *Handler) Capability() *plugin_pb.JobTypeCapability {
 		MaxDetectionConcurrency: 1,
 		MaxExecutionConcurrency: 1,
 		DisplayName:             "Metadata Log Purge",
-		Description:             "Delete filer metadata log days older than every TTL, lifecycle rule and replay cursor needs.",
+		Description:             "Delete filer metadata log days older than every TTL, lifecycle rule, replay cursor and master deletion-retention window needs.",
 		Weight:                  10,
 	}
 }
@@ -68,7 +68,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 	return &plugin_pb.JobTypeDescriptor{
 		JobType:           jobType,
 		DisplayName:       "Metadata Log Purge",
-		Description:       "Delete old filer metadata log days, once per filer store, keeping more than the longest TTL.",
+		Description:       "Delete old filer metadata log days, once per filer store, while preserving all registered retention requirements.",
 		Icon:              "bi bi-journal-x",
 		DescriptorVersion: 1,
 		AdminConfigForm: &plugin_pb.ConfigForm{
@@ -79,7 +79,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				{
 					SectionId:   "retention",
 					Title:       "Retention",
-					Description: "The log is kept longer when a filer.conf TTL, an S3 lifecycle rule, a replay job or a filer.sync that has fallen behind needs it. A replay or sync position not saved for 7 days no longer holds the log, even if its job is still running.",
+					Description: "The log is kept longer when a filer.conf TTL, an S3 lifecycle rule, a replay job, the master's deletion-retention window, or a filer.sync that has fallen behind needs it. A replay or sync position not saved for 7 days no longer holds the log, even if its job is still running.",
 					Fields: []*plugin_pb.ConfigField{
 						{
 							Name:        minRetentionDaysKey,

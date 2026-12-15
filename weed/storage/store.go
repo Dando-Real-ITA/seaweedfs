@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
@@ -84,6 +85,7 @@ type Store struct {
 	MasterFn            func() pb.ServerAddress
 	grpcDialOption      grpc.DialOption
 	volumeSizeLimit     atomic.Uint64 // read from the master
+	deletionRetention   atomic.Int64  // nanoseconds, read from the master
 	preallocate         atomic.Bool   // read from the master
 	Ip                  string
 	Port                int
@@ -1532,6 +1534,18 @@ func updateDatReplicaPlacement(datFileName string, vid needle.VolumeId, rp *supe
 
 func (s *Store) SetVolumeSizeLimit(x uint64) {
 	s.volumeSizeLimit.Store(x)
+}
+
+func (s *Store) SetDeletionRetention(x time.Duration) error {
+	if x < 0 {
+		return fmt.Errorf("deletion retention must not be negative: %s", x)
+	}
+	s.deletionRetention.Store(int64(x))
+	return nil
+}
+
+func (s *Store) DeletionRetention() time.Duration {
+	return time.Duration(s.deletionRetention.Load())
 }
 
 func (s *Store) GetVolumeSizeLimit() uint64 {

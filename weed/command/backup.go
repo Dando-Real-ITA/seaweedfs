@@ -67,6 +67,8 @@ var cmdBackup = &Command{
 
 	The complexity comes when there are multiple addition, deletion and compaction.
 	This tool will handle them correctly and efficiently, avoiding unnecessary data transportation.
+
+	Compaction of the local backup copy does not honor the master's deletion retention window.
   `,
 }
 

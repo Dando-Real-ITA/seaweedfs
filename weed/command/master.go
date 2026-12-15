@@ -45,7 +45,8 @@ var (
 )
 
 const (
-	raftJoinCheckDelay = 1500 * time.Millisecond // delay before checking if we should join a raft cluster
+	raftJoinCheckDelay    = 1500 * time.Millisecond // delay before checking if we should join a raft cluster
+	deletionRetentionHelp = "retention window for deleted data during master-managed vacuum on supported writable version 3 volumes, and minimum retention for filer metadata logs; 0 disables"
 )
 
 type MasterOptions struct {
@@ -63,6 +64,7 @@ type MasterOptions struct {
 	maxParallelVacuumPerServer    *int
 	vacuumIntervalSeconds         *int
 	vacuumDeleteEmptyAfterSeconds *int
+	deletionRetention             *time.Duration
 	// pulseSeconds       *int
 	defaultReplication *string
 	garbageThreshold   *float64
@@ -113,6 +115,7 @@ func init() {
 	m.maxParallelVacuumPerServer = cmdMaster.Flag.Int("maxParallelVacuumPerServer", 1, "maximum number of volumes to vacuum in parallel per volume server; 0 for no limit (deprecated, use master.vacuum.max_parallel_per_server in master.toml)")
 	m.vacuumIntervalSeconds = cmdMaster.Flag.Int("vacuumIntervalSeconds", 840, "seconds between automatic vacuum sweeps")
 	m.vacuumDeleteEmptyAfterSeconds = cmdMaster.Flag.Int("vacuumDeleteEmptyAfterSeconds", 0, "automatic sweep deletes volume copies that stay empty this many seconds; 0 disables")
+	m.deletionRetention = cmdMaster.Flag.Duration("deletionRetention", 0, deletionRetentionHelp)
 	// m.pulseSeconds = cmdMaster.Flag.Int("pulseSeconds", 5, "number of seconds between heartbeats")
 	m.defaultReplication = cmdMaster.Flag.String("defaultReplication", "", "Default replication type if not specified.")
 	m.garbageThreshold = cmdMaster.Flag.Float64("garbageThreshold", 0.3, "threshold to vacuum and reclaim spaces")
@@ -160,6 +163,9 @@ func runMaster(cmd *Command, args []string) bool {
 
 	util.LoadSecurityConfiguration()
 	util.LoadConfiguration("master", false)
+	if err := m.validateDeletionRetention("deletionRetention"); err != nil {
+		glog.Fatalf("Invalid master deletion retention: %v", err)
+	}
 
 	// bind viper configuration to command line flags
 	if v := util.GetViper().GetString("master.mdir"); v != "" {
@@ -582,6 +588,13 @@ func peerIndex(self pb.ServerAddress, peers []pb.ServerAddress) int {
 	return -1
 }
 
+func (m *MasterOptions) validateDeletionRetention(flagName string) error {
+	if *m.deletionRetention < 0 {
+		return fmt.Errorf("-%s must not be negative", flagName)
+	}
+	return nil
+}
+
 func (m *MasterOptions) toMasterOption(whiteList []string) *weed_server.MasterOption {
 	masterAddress := pb.NewServerAddress(*m.ip, *m.port, *m.portGrpc)
 	return &weed_server.MasterOption{
@@ -593,6 +606,7 @@ func (m *MasterOptions) toMasterOption(whiteList []string) *weed_server.MasterOp
 		MaxParallelVacuumPerServer:    *m.maxParallelVacuumPerServer,
 		VacuumIntervalSeconds:         *m.vacuumIntervalSeconds,
 		VacuumDeleteEmptyAfterSeconds: *m.vacuumDeleteEmptyAfterSeconds,
+		DeletionRetention:             *m.deletionRetention,
 		// PulseSeconds:            *m.pulseSeconds,
 		DefaultReplicaPlacement:   *m.defaultReplication,
 		GarbageThreshold:          *m.garbageThreshold,

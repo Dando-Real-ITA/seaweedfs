@@ -49,6 +49,7 @@ func init() {
 	mf.maxParallelVacuumPerServer = aws.Int(1)
 	mf.vacuumIntervalSeconds = aws.Int(840)
 	mf.vacuumDeleteEmptyAfterSeconds = aws.Int(0)
+	mf.deletionRetention = new(time.Duration)
 	mf.telemetryUrl = aws.String("https://telemetry.seaweedfs.com/api/collect")
 	mf.telemetryEnabled = aws.Bool(false)
 }
@@ -113,6 +114,8 @@ func startMasterFollower(masterOptions MasterOptions) {
 			masterOptions.defaultReplication = &resp.DefaultReplication
 			masterOptions.volumeSizeLimitMB = aws.Uint(uint(resp.VolumeSizeLimitMB))
 			masterOptions.volumePreallocate = &resp.VolumePreallocate
+			deletionRetention := time.Duration(resp.GetDeletionRetentionNs())
+			masterOptions.deletionRetention = &deletionRetention
 			return nil
 		})
 		if err != nil {

@@ -162,7 +162,6 @@ type CompactOptions struct {
 	MaxBytesPerSecond int64
 	ProgressCallback  ProgressFunc
 
-	// Storage prototype only. No cluster policy currently sets this cutoff.
 	retainDeletedSince time.Time
 
 	// internal state settings

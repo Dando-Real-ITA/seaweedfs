@@ -151,21 +151,22 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.GetFilerConfigurationRequest) (resp *filer_pb.GetFilerConfigurationResponse, err error) {
 
 	t := &filer_pb.GetFilerConfigurationResponse{
-		Masters:            fs.option.Masters.GetInstancesAsStrings(),
-		Collection:         fs.option.Collection,
-		Replication:        fs.option.DefaultReplication,
-		MaxMb:              uint32(fs.option.MaxMB),
-		DirBuckets:         fs.filer.DirBucketsPath,
-		Cipher:             fs.filer.Cipher,
-		Signature:          fs.filer.Signature,
-		MetricsAddress:     fs.metricsAddress,
-		MetricsIntervalSec: int32(fs.metricsIntervalSec),
-		Version:            version.Version(),
-		FilerGroup:         fs.option.FilerGroup,
-		MajorVersion:       version.MAJOR_VERSION,
-		MinorVersion:       version.MINOR_VERSION,
-		Digest:             util.Digest(),
-		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityRenameNoReplace},
+		Masters:             fs.option.Masters.GetInstancesAsStrings(),
+		Collection:          fs.option.Collection,
+		Replication:         fs.option.DefaultReplication,
+		MaxMb:               uint32(fs.option.MaxMB),
+		DirBuckets:          fs.filer.DirBucketsPath,
+		Cipher:              fs.filer.Cipher,
+		Signature:           fs.filer.Signature,
+		MetricsAddress:      fs.metricsAddress,
+		MetricsIntervalSec:  int32(fs.metricsIntervalSec),
+		DeletionRetentionNs: int64(fs.deletionRetention),
+		Version:             version.Version(),
+		FilerGroup:          fs.option.FilerGroup,
+		MajorVersion:        version.MAJOR_VERSION,
+		MinorVersion:        version.MINOR_VERSION,
+		Digest:              util.Digest(),
+		Capabilities:        []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityRenameNoReplace},
 	}
 
 	glog.V(4).InfofCtx(ctx, "GetFilerConfiguration: %v", t)

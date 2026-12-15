@@ -25,6 +25,66 @@ func TestIndexCompactionRetainsDeletedNeedles(t *testing.T) {
 	}
 }
 
+func TestStoreDeletionRetentionSetsVacuumCutoff(t *testing.T) {
+	now := time.Date(2026, 12, 15, 22, 0, 0, 0, time.UTC)
+	store := &Store{}
+	if got := store.deletionRetentionCutoff(now); !got.IsZero() {
+		t.Fatalf("disabled retention cutoff = %s, want zero", got)
+	}
+	if err := store.SetDeletionRetention(72 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := store.deletionRetentionCutoff(now), now.Add(-72*time.Hour); !got.Equal(want) {
+		t.Fatalf("retention cutoff = %s, want %s", got, want)
+	}
+	if err := store.SetDeletionRetention(-time.Second); err == nil {
+		t.Fatal("negative retention was accepted")
+	}
+	if got := store.DeletionRetention(); got != 72*time.Hour {
+		t.Fatalf("deletion retention after rejected update = %s, want 72h", got)
+	}
+}
+
+func TestStoreVacuumRetainsDeletedNeedlesForConfiguredWindow(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { v.Close() })
+	n := &needle.Needle{Id: 1, Cookie: 0x54f41, Data: []byte("recoverable payload")}
+	n.Checksum = needle.NewCRC(n.Data)
+	if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.deleteNeedle2(&needle.Needle{Id: n.Id, Cookie: n.Cookie}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	location := &DiskLocation{Directory: dir, IdxDirectory: dir}
+	location.volumes = map[needle.VolumeId]*Volume{}
+	location.volumes[1] = v
+	store := &Store{Locations: []*DiskLocation{location}}
+	if err := store.SetDeletionRetention(72 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	stubCompactionDiskFree(t, 1<<50)
+	if err := store.CompactVolume(1, 0, 0, nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if _, _, err := store.CommitCompactVolume(1); err != nil {
+		t.Fatalf("commit compact: %v", err)
+	}
+
+	got := &needle.Needle{Id: n.Id}
+	if _, err := v.readNeedle(got, &ReadOption{ReadDeleted: true}, nil); err != nil {
+		t.Fatalf("read retained deleted needle: %v", err)
+	}
+	if got.Cookie != n.Cookie || !bytes.Equal(got.Data, n.Data) {
+		t.Fatalf("retained needle = cookie %x, data %q; want cookie %x, data %q", got.Cookie, got.Data, n.Cookie, n.Data)
+	}
+}
+
 func testIndexCompactionRetainsDeletedNeedles(t *testing.T, kind NeedleMapKind) {
 	dir := t.TempDir()
 	open := func(placement *super_block.ReplicaPlacement) *Volume {

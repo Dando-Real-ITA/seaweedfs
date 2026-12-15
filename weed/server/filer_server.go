@@ -154,6 +154,7 @@ type FilerServer struct {
 	// metrics read from the master
 	metricsAddress     string
 	metricsIntervalSec int
+	deletionRetention  time.Duration
 
 	// track known metadata listeners
 	knownListenersLock sync.Mutex
@@ -535,6 +536,7 @@ func (fs *FilerServer) checkWithMaster() {
 					return fmt.Errorf("get master %s configuration: %w", master, err)
 				}
 				fs.metricsAddress, fs.metricsIntervalSec = resp.MetricsAddress, int(resp.MetricsIntervalSeconds)
+				fs.deletionRetention = time.Duration(resp.GetDeletionRetentionNs())
 				fs.filer.SetVolumeSizeLimit(uint64(resp.VolumeSizeLimitMB) << 20)
 				return nil
 			})

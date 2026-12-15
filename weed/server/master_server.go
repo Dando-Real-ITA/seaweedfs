@@ -58,6 +58,7 @@ type MasterOption struct {
 	MaxWritableVolumes            int
 	VacuumIntervalSeconds         int
 	VacuumDeleteEmptyAfterSeconds int
+	DeletionRetention             time.Duration
 	// PulseSeconds            int
 	DefaultReplicaPlacement string
 	GarbageThreshold        float64

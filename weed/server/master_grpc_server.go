@@ -1059,6 +1059,7 @@ func (ms *MasterServer) GetMasterConfiguration(ctx context.Context, req *master_
 		DefaultReplication:      ms.option.DefaultReplicaPlacement,
 		VolumeSizeLimitMB:       uint32(ms.option.VolumeSizeLimitMB),
 		VolumePreallocate:       ms.option.VolumePreallocate,
+		DeletionRetentionNs:     int64(ms.option.DeletionRetention),
 		Leader:                  string(leader),
 		MaintenanceScripts:      maintenanceScripts,
 		MaintenanceSleepMinutes: uint32(maintenanceSleepMinutes),
