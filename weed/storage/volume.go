@@ -76,6 +76,7 @@ type Volume struct {
 
 	lastCompactIndexOffset uint64
 	lastCompactRevision    uint16
+	lastCompactRetention   *vacuumRetention
 	ldbTimeout             int64
 
 	isCompactionInProgress atomic.Bool
