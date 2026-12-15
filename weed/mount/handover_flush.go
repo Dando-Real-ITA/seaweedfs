@@ -120,6 +120,13 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	// Directory times waiting for their save in the background have nothing
+	// that crosses to carry them.
+	if wfs.dirTimes != nil {
+		if err := wfs.dirTimes.saveNow(ctx); err != nil {
+			return err
+		}
+	}
 	if len(errs) > 0 {
 		glog.Warningf("flush before handover: %d handles failed to flush", len(errs))
 	}
@@ -132,7 +139,7 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 func (wfs *WFS) hasUnflushedState(fh *FileHandle) bool {
 	lock := wfs.fhLockTable.AcquireLock("FlushForHandover", fh.fh, util.SharedLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	return fh.dirtyMetadata || fh.dirtyContent || fh.dirtyPages.HasPendingUploads()
+	return fh.sseStage != nil || fh.sseWriteErr != 0 || fh.dirtyMetadata || fh.dirtyContent || fh.dirtyPages.HasPendingUploads()
 }
 
 // isOpen reports whether fh is still the handle of its inode with an open left.

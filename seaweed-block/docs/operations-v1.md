@@ -114,6 +114,38 @@ daemon set "sw-block-csi-node" successfully rolled out
 block.csi.seaweedfs.com
 ```
 
+### CSI Node Records
+
+The CSI node plugin keeps one record per staged volume in its state directory on the host (`--state-dir`, chart
+value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700; its parent directory must exist). The parent and every
+directory above it, including any a symlink in the path resolves to, must be writable only by root. It must be a
+`hostPath`, never an `emptyDir`, on a host filesystem that survives a reboot. An existing state directory must be a
+directory owned by the plugin's user and not writable by others, and its `staged` directory mode 0700; otherwise the
+plugin refuses to use it.
+If the plugin cannot open the directory, it logs `node state directory: ...` at start and every stage, publish and
+unstage on that node fails. The plugin checks the directory only at start: repair it, then restart the node plugin
+pod on that node (`kubectl -n kube-system delete pod <sw-block-csi-node pod on the node>`) before retrying.
+
+A record that cannot be read fails the operations that read it with `volume <id>: the node's record of it cannot be
+used (<file>: <cause>); nothing was changed`, and every new stage on that node fails with `node record <file> (volume
+"<id>") cannot be used: <cause>` until it is cleared. `<file>` is `<state-dir>/staged/<name>.json`, where `<name>` is the
+volume id in unpadded URL-safe base64 (`printf %s '<id>' | basenc --base64url | tr -d =`). To clear it on that node, as
+root:
+
+1. Stop the workloads using volume `<id>` on the node.
+2. Find the volume's device. iSCSI: while `iscsiadm -m session` lists `<IQN>`, `readlink -f
+   /dev/disk/by-path/*<IQN>-lun-*` (for example `/dev/sdc`). NVMe: `grep -l '^<NQN>$'
+   /sys/class/nvme-subsystem/*/subsysnqn` names the subsystem; its namespaces are the `nvme*n*` entries in that
+   subsystem's directory (for example `/dev/nvme1n1`). If a session or controller exists but no device is found, stop.
+   With host multipath (iSCSI, `stage2Multipath`) the volume has several sessions and the staging mount is on the
+   device-mapper map: `ls /sys/block/<sdX>/holders/` for each of its disks names the map (for example `dm-0`); run
+   step 3 on `/dev/<dm-N>` as well as on each disk.
+3. `findmnt -S <device>` lists the staging mount and every bind mount of the device; unmount each listed target
+   (`umount <target>`) and run it again: it must print nothing. The mount paths do not contain the volume id, so a
+   name search is no proof.
+4. Disconnect its target: `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`.
+5. Remove `<file>`, the record named in the error. kubelet then stages the volume again when a workload needs it.
+
 ### Same-Node Placement Control
 
 The alpha iSCSI frontend is loopback by default:
@@ -542,16 +574,34 @@ when reporting results or setting user expectations.
 
 Stage 1 recovery still uses CSI/node reattach through pod recreate. It does not
 claim transparent in-place I/O continuation. Transparent host-path switching
-requires the later multipath line: iSCSI ALUA plus dm-multipath, or NVMe ANA
-plus native multipath.
+for replicated volumes is withdrawn in v1.1.4 (see below).
 
 Reserved Stage 2 claim profile:
 
 | Profile | Claim label | Validation status |
 | --- | --- | --- |
-| RF=3 `sync-quorum` + iSCSI ALUA | `stage2-iscsi-alua-multipath` | Reserved for the dm-multipath path where the mounted workload stays in place and recovery is proven through ALUA path-state evidence plus a post-failure data check. It is not valid with `best-effort`; the close gate must prove it before it becomes an external recovery claim. |
+| RF=3 `sync-quorum` + iSCSI ALUA | `stage2-iscsi-alua-multipath` | Withdrawn in v1.1.4 (see below). Was reserved for the dm-multipath path where the mounted workload stays in place and recovery is proven through ALUA path-state evidence plus a post-failure data check. It is not valid with `best-effort`; the close gate must prove it before it becomes an external recovery claim. |
 
-#### Stage 2 iSCSI ALUA / dm-multipath Mounted Failover
+#### Stage 2 iSCSI ALUA / dm-multipath Mounted Failover (withdrawn in v1.1.4)
+
+**Withdrawn for replicated volumes in v1.1.4.** After an unplanned failover, a guest that continues on the promoted
+replica can silently lose writes it saw complete after its last flush: under `best_effort` always, under the sync
+modes a small in-flight window. Do not rely on mounted failover for unplanned loss: stop the workload and let the
+filesystem recover. The CSI driver refuses `--stage2-multipath` and skips `--nvme-reconnect-owner` for volumes whose
+`replicationFactor` is not 1; the chart refuses `stage2Multipath.enabled` and `csiNode.nvmeReconnect.enabled` with
+`storageClass.replicationFactor` above 1; `sw-block ops generate-helm-values` refuses `--stage2-multipath` with
+`--replication-factor` above 1. Do not build host multipath across a volume's replica targets by hand either: every
+replica presents the same device identity, so the host joins them as one disk. A host-built NVMe/RDMA session that
+stays connected reopens the promoted replica's backend within about 5 s and continues without an error to the guest;
+disconnect it after an unplanned failover. The CSI driver never logs out or disconnects a replicated volume's
+sessions or paths when it stages one, also not after a failed stage. A fresh stage reuses one to exactly the
+published address and fails with `FailedPrecondition` beside any other until you stop what uses it and disconnect it
+(`nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`); kubelet then retries the stage. A stage retry
+on a volume that is already mounted checks the target it was staged with, not the new published address: with one
+live path to the old replica it succeeds, so it does not tell you the volume moved. A volume whose
+context has no `replicationFactor` (created before the CSI driver wrote that key) is treated as replicated and refused
+multipath. Planned mounted moves for replicated volumes return in v1.2. The rest of
+this section describes the withdrawn lab contract.
 
 Stage 2 is the transparent mounted-host-path recovery line. It is different
 from Stage 1: the workload pod is not recreated, CSI does not re-stage the

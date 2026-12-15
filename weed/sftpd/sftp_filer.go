@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -343,9 +344,13 @@ func storedSize(entry *filer_pb.Entry) int64 {
 // writeContent writes the first size bytes of the file's logical content to
 // dst: inline bytes, then chunks, with zeros for the gaps no chunk stores.
 func (fs *SftpServer) writeContent(ctx context.Context, absPath string, entry *filer_pb.Entry, size int64, dst io.Writer) error {
-	remote := entry.GetRemoteEntry()
+	// Copying ciphertext into a write would store it as plain data and lose
+	// the keys' metadata, making the object unreadable through S3 as well.
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
 	if len(entry.Content) == 0 && len(entry.GetChunks()) == 0 {
-		if remote != nil && remote.RemoteSize > 0 {
+		if isDroppedLocalCopy(entry) {
 			return fmt.Errorf("existing content of %s is not readable", absPath)
 		}
 		return writeZeros(dst, size)
@@ -476,7 +481,7 @@ func (fs *SftpServer) checkRenameTargetDelete(absTarget, targetDir string) (requ
 	if matchingAclPrefix(fs.user, absTarget) != matchingAclPrefix(fs.user, targetDir) {
 		if !HasExplicitPermission(fs.user, absTarget, PermDelete, false) {
 			glog.V(0).Infof("permission denied for user %s: rename target %s carries a delete-protected ACL", fs.user.Username, absTarget)
-			return false, os.ErrPermission
+			return false, errPermissionDenied
 		}
 		return false, nil
 	}
@@ -562,7 +567,7 @@ func (fs *SftpServer) checkRenameKeepsAcl(absPath, absTarget string) error {
 			for _, perm := range []string{PermRead, PermList, PermWrite, PermDelete} {
 				if !HasExplicitPermission(fs.user, pair.src, perm, isDir) && HasExplicitPermission(fs.user, pair.dst, perm, isDir) {
 					glog.V(0).Infof("permission denied for user %s: rename of %s to %s would drop the ACL on %s", fs.user.Username, absPath, absTarget, pair.src)
-					return os.ErrPermission
+					return errPermissionDenied
 				}
 			}
 		}
@@ -577,16 +582,110 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 	if flags.Size && attrs.Size > math.MaxInt64 {
 		return fmt.Errorf("size %d is out of range", attrs.Size)
 	}
-	entry, err := fs.getEntry(absPath)
-	if err != nil {
-		return err
+	dir, _ := util.FullPath(absPath).DirAndName()
+	// The entry is written back whole, chunks included: written over a
+	// write that landed since the read, it would drop that write's chunks.
+	for attempt := 1; ; attempt++ {
+		entry, err := fs.getEntry(absPath)
+		if err != nil {
+			return err
+		}
+		if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
+			return err
+		}
+		// Resized without its content, a remote-only file reads as zeros to
+		// every reader, remote.sync included, so the content is cached first.
+		if flags.Size && attrs.Size > 0 && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && isDroppedLocalCopy(entry) {
+			// The filer keeps caching after a timeout, so a retry joins it.
+			if err = fs.withTimeoutContext(func(ctx context.Context) error {
+				entry, err = fs.downloadRemoteEntry(ctx, absPath)
+				return err
+			}); err != nil {
+				return err
+			}
+			// the filer returns the path's current entry, which may have
+			// been replaced or locked since the checks above
+			if err := fs.checkSetStat(absPath, entry, flags, attrs); err != nil {
+				return err
+			}
+		}
+		read := proto.Clone(entry).(*filer_pb.Entry)
+		// a size change of a file, as every reader but SFTP sees it, or a cut of
+		// content those readers serve even when the recorded size stays
+		var resized bool
+		if flags.Size && !entry.IsDirectory {
+			resized = uint64(attrs.Size) != filer.FileSize(entry)
+			cut, err := fs.truncateContent(absPath, entry, int64(attrs.Size))
+			if err != nil {
+				return err
+			}
+			resized = resized || cut
+		}
+		applyFileStat(entry, flags, attrs)
+		if resized {
+			// as truncate(2) and the mount's setattr do, so caches keyed on the
+			// mtime drop the old content; times the client sends win
+			entry.ClearContentDigest()
+			now := time.Now()
+			entry.Attributes.Ctime, entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
+			if !flags.Acmodtime {
+				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
+			}
+		}
+		err = fs.updateEntry(dir, entry, read)
+		if !errors.Is(err, errEntryChanged) || attempt == setFileStatAttempts {
+			return err
+		}
 	}
+}
+
+const setFileStatAttempts = 3
+
+func (fs *SftpServer) checkSetStat(absPath string, entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
 	if err := fs.checkEntryProtected(absPath, entry); err != nil {
 		return err
 	}
-	dir, _ := util.FullPath(absPath).DirAndName()
-	applyFileStat(entry, flags, attrs)
-	return fs.updateEntry(dir, entry, nil)
+	// A new size would cut the ciphertext or pad it with plain zeros.
+	if flags.Size && uint64(attrs.Size) != entry.GetAttributes().GetFileSize() && entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
+	return nil
+}
+
+// truncateContent cuts entry's inline content and chunks to size, as the
+// mount's setattr does. Lowering only the recorded size would leave the cut
+// bytes in place: the filer, S3 and mount still serve them, a non-truncating
+// open copies them back, and they return as data when the file grows again.
+// Like chunks, inline content past the recorded size is data to the filer,
+// so only what lies past size is cut. cut reports whether any content was.
+func (fs *SftpServer) truncateContent(absPath string, entry *filer_pb.Entry, size int64) (cut bool, err error) {
+	held := len(entry.Content) > 0 || filer.FileSize(entry) > 0
+	if int64(len(entry.Content)) > size {
+		if entry.Content = entry.Content[:size]; size == 0 {
+			entry.Content = nil
+		}
+		cut = true
+	}
+	if size == 0 && held {
+		entry.ClearSSE()
+	}
+	if uint64(size) >= filer.FileSize(entry) || len(entry.GetChunks()) == 0 {
+		return cut, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	chunks, err := filer.TruncateChunks(entry.GetChunks(), size, func(manifest *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+		if fs.downloads == nil {
+			return nil, errors.New("chunk lookups are not set up")
+		}
+		fc := fs.downloads.filerClient
+		return filer.ResolveOneChunkManifest(ctx, fc.GetLookupFileIdFunction(), manifest, fc)
+	})
+	if err != nil {
+		return false, fmt.Errorf("truncate %s: %w", absPath, err)
+	}
+	entry.Chunks = chunks
+	return true, nil
 }
 
 func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.FileStat) {
@@ -609,7 +708,10 @@ func applyFileStat(entry *filer_pb.Entry, flags sftp.FileAttrFlags, attrs *sftp.
 		if size := uint64(attrs.Size); size != entry.Attributes.FileSize {
 			entry.Attributes.FileSize = size
 			// the stored MD5 described the old content
-			entry.Attributes.Md5 = nil
+			entry.ClearContentDigest()
+			if size == 0 {
+				entry.MarkRemoteCut()
+			}
 		}
 	}
 }
@@ -631,6 +733,11 @@ func (fs *SftpServer) listDir(r *sftp.Request) (sftp.ListerAt, error) {
 		entry, err := fs.getEntry(absPath)
 		if err != nil {
 			return nil, err
+		}
+		if w := fs.openUpload(absPath); w != nil && !entry.IsDirectory {
+			if err := w.stat(entry); err != nil {
+				return nil, err
+			}
 		}
 		fi := &EnhancedFileInfo{FileInfo: FileInfoFromEntry(entry), uid: entry.Attributes.Uid, gid: entry.Attributes.Gid}
 		return listerat([]os.FileInfo{fi}), nil
@@ -937,7 +1044,7 @@ func (fs *SftpServer) deleteEntry(p string, recursive bool) error {
 func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error {
 	if string(entry.Extended[s3_constants.ExtDeleteMarkerKey]) != "true" && s3_objectlock.EntryHasActiveLock(entry, time.Now()) {
 		glog.V(0).Infof("permission denied for user %s: %s is under Object Lock", fs.user.Username, p)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	if entry.WormEnforcedAtTsNs == 0 {
 		return nil
@@ -948,7 +1055,7 @@ func (fs *SftpServer) checkEntryProtected(p string, entry *filer_pb.Entry) error
 	}
 	if fc.WormEnforced(p, entry.WormEnforcedAtTsNs) {
 		glog.V(0).Infof("permission denied for user %s: %s is write-once", fs.user.Username, p)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	return nil
 }
@@ -962,7 +1069,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 	}
 	if fc.IntersectsWorm(dir) {
 		glog.V(0).Infof("permission denied for user %s: %s intersects a WORM rule", fs.user.Username, dir)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	var locked bool
 	if err := fs.callWithClient(true, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -973,7 +1080,7 @@ func (fs *SftpServer) checkSubtreeProtected(dir string) error {
 	}
 	if locked {
 		glog.V(0).Infof("permission denied for user %s: %s holds objects under Object Lock", fs.user.Username, dir)
-		return os.ErrPermission
+		return errPermissionDenied
 	}
 	return nil
 }

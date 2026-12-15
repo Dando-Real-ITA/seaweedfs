@@ -1,3 +1,4 @@
+pub mod dat_read_mode;
 pub mod disk_location;
 pub mod erasure_coding;
 pub mod idx;
@@ -5,6 +6,7 @@ pub(crate) mod io;
 pub(crate) mod io_error;
 pub mod needle;
 pub mod needle_map;
+pub mod page_cache;
 pub mod store;
 pub mod store_ec_journal;
 pub mod store_ec_mirror;

@@ -1,6 +1,7 @@
 package azuresink
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -128,6 +129,9 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 	if entry.IsDirectory {
 		return nil
 	}
+	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
+		return err
+	}
 
 	totalSize := filer.FileSize(entry)
 	chunkViews, err := filer.ViewFromChunks(context.Background(), g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
@@ -202,11 +206,33 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 		return nil
 	}
 
-	if err := repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc, entry); err != nil {
+	blocks := newAppendBlockWriter(writeFunc)
+	if err := repl_util.CopyFromChunkViews(chunkViews, g.filerSource, func(data []byte) error {
+		_, err := blocks.Write(data)
+		return err
+	}, entry); err != nil {
+		return cleanupOnError(err)
+	}
+	if err := blocks.Flush(); err != nil {
 		return cleanupOnError(err)
 	}
 
 	return nil
+}
+
+type appendFunc func([]byte) error
+
+func (f appendFunc) Write(p []byte) (int, error) {
+	if err := f(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// newAppendBlockWriter coalesces writes into 4 MiB blocks: an append blob
+// holds at most 50,000 blocks, and chunk reads arrive in pieces of 256 KiB or less.
+func newAppendBlockWriter(appendBlock func([]byte) error) *bufio.Writer {
+	return bufio.NewWriterSize(appendFunc(appendBlock), 4*1024*1024)
 }
 
 // handleExistingBlob determines whether an existing blob needs to be overwritten and performs the overwrite if necessary.

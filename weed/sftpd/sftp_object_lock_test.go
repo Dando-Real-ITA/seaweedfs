@@ -44,12 +44,18 @@ type lockTestFiler struct {
 	// beforeUpdate runs under mu as an update arrives, before its
 	// condition is checked: another client's write landing in between.
 	beforeUpdate func()
+	// afterLookup runs under mu once a lookup of key has been answered.
+	afterLookup func(key string)
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if entry, ok := f.entries[req.Directory+"/"+req.Name]; ok {
+	key := req.Directory + "/" + req.Name
+	if f.afterLookup != nil {
+		defer f.afterLookup(key)
+	}
+	if entry, ok := f.entries[key]; ok {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return nil, status.Error(codes.NotFound, "no entry is found")
@@ -281,6 +287,39 @@ func TestWriteAndSetstatRefuseProtectedEntries(t *testing.T) {
 	}
 	if _, ok := fake.lastUpdate.ExpectedExtended[s3_constants.ExtLegalHoldKey]; !ok {
 		t.Fatalf("setstat is not pinned to the Object Lock state it checked")
+	}
+}
+
+// Caching a remote-only file before a resize returns the path's current
+// entry, which another client may have locked or replaced with an encrypted
+// object since setstat checked the one it read.
+func TestResizeRechecksDownloadedEntry(t *testing.T) {
+	encrypted := sseEntries()["sse-s3.bin"]
+	for name, c := range map[string]struct {
+		cached *filer_pb.Entry
+		want   error
+	}{
+		"locked":    {lockedEntry("remote", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}), os.ErrPermission},
+		"encrypted": {encrypted, sftp.ErrSSHFxOpUnsupported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote := &filer_pb.RemoteEntry{RemoteSize: 6}
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":        {Name: "b", IsDirectory: true},
+				"/buckets/b/remote": {Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 6, FileMode: 0o644}, RemoteEntry: remote},
+			})
+			cached := c.cached
+			cached.Name, cached.Content, cached.RemoteEntry = "remote", nil, remote
+			cached.Attributes = &filer_pb.FuseAttributes{FileSize: 6, FileMode: 0o644}
+			cached.Chunks = []*filer_pb.FileChunk{fileChunk("3,01", 0, 6)}
+			fake.remote = map[string]*filer_pb.Entry{"/buckets/b/remote": cached}
+			if err := fs.setFileStat("/buckets/b/remote", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 9}); !errors.Is(err, c.want) {
+				t.Fatalf("grow after the download: got %v, want %v", err, c.want)
+			}
+			if fake.updates != 0 {
+				t.Fatalf("resized the downloaded entry: %v", fake.lastUpdate.Entry)
+			}
+		})
 	}
 }
 

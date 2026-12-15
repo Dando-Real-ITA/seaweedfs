@@ -155,7 +155,8 @@ type flags struct {
 	degradedProbeCooldownCap  time.Duration
 
 	// Recovery mode selector. "legacy" (default) keeps the single-lane
-	// core/transport rebuild path. "dual-lane" routes StartRebuild
+	// core/transport catch-up and refuses a rebuild (the replica stays
+	// degraded, legacy_rebuild_refused). "dual-lane" routes StartRebuild
 	// through core/recovery's PrimaryBridge, binding a separate
 	// listener at port=data-addr-port+1.
 	//
@@ -261,7 +262,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.durableRoot, "durable-root", "", "directory for persistent storage files; empty = memback (non-durable)")
 	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
 	registerHostLimitFlags(fs, &f.chunk.hostLimit)
-	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication)
+	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication, &f.chunk.tls)
 	fs.Bool("chunk-detach-plain-supported", false, "capability: supports idle plain=true on /chunk/detach (no-op flag)")
 	fs.BoolVar(&f.chunk.detachPrecopy, "chunk-detach-precopy", false, "walstore-chunk: not supported in this release; blockvolume refuses to start when it is set")
 	fs.DurationVar(&f.chunk.captureInterval, "chunk-capture-interval", defaultChunkCaptureInterval, "walstore-chunk: periodic HEAD capture interval (default 0: off; when set, at least "+durable.MinCaptureInterval.String()+")")
@@ -299,7 +300,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 			"Ignored when --degraded-probe-interval=0.")
 	fs.StringVar(&f.recoveryMode, "recovery-mode", "legacy",
 		"recovery path. \"legacy\" (default) = single-lane "+
-			"core/transport rebuild. \"dual-lane\" = core/recovery PrimaryBridge "+
+			"core/transport catch-up; a replica that needs a rebuild is refused and stays degraded. \"dual-lane\" = core/recovery PrimaryBridge "+
 			"with separate listener at data-addr port+1. Default flip is a "+
 			"separate change after dual-lane is GREEN in CI/hardware.")
 	fs.StringVar(&f.replicationAck, "replication-ack", "best-effort",
@@ -712,6 +713,11 @@ func runVolume(f flags, exits *processExit) int {
 	}
 	if f.durableRoot != "" {
 		h.BlockLocalReadiness("awaiting durable recovery")
+		// Admission also waits for the replication volume, published after
+		// recovery (SetReplicationVolume below): a fact accepted between the
+		// recovery clearing readiness and the publication is deferred, not
+		// applied with no replication volume.
+		h.AwaitReplicationPublication()
 	}
 	h.Start()
 
@@ -1064,7 +1070,6 @@ func runVolume(f flags, exits *processExit) int {
 			return exits.failure("replication_profile_failed", err)
 		}
 		replVolume.SetDurabilityMode(repMode)
-		h.SetReplicationVolume(replVolume)
 
 		// When --recovery-mode=dual-lane, inject the dual-lane executor
 		// factory so per-peer BlockExecutors route StartRebuild through
@@ -1101,6 +1106,8 @@ func runVolume(f flags, exits *processExit) int {
 				fmt.Fprintln(os.Stderr, "blockvolume: dual-lane substrate does not implement RecycleFloorGate; pin_floor advances unenforced at recycle")
 			}
 			fmt.Fprintln(os.Stderr, "blockvolume: recovery-mode=dual-lane (PrimaryBridge per-peer; coord per-volume)")
+		} else {
+			replVolume.UseLegacyExecutors()
 		}
 
 		// Configure + start the degraded-peer probe loop if the
@@ -1205,6 +1212,22 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			_ = h.Close()
 			return exits.failure("replica_listener_failed", err)
+		}
+		// Published only now, complete (executor factory, epoch table, self
+		// fence; the host refuses it otherwise) and before any frontend: the
+		// publication replays the facts parked until then.
+		if err := h.SetReplicationVolume(replVolume); err != nil {
+			exits.failure("replication_publish_failed", err)
+			replListen.Stop()
+			_ = replVolume.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
+			if status != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = status.Close(shutCtx)
+				shutCancel()
+			}
+			_ = h.Close()
+			return exits.failure("replication_publish_failed", err)
 		}
 	}
 

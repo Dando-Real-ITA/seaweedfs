@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -423,8 +424,9 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		readVersionFiles:      req.userMetadata != nil,
 	}
 
-	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false
-	if maxKeys == 0 {
+	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false.
+	// No key has a "." or ".." directory, and the filer would resolve one out of the bucket.
+	if maxKeys == 0 || util.FullPath(originalPrefix[:strings.LastIndex(originalPrefix, "/")+1]).HasDotSegment() {
 		response = ListBucketResult{
 			Name:           bucket,
 			Prefix:         originalPrefix,
@@ -1269,11 +1271,13 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		}
 		// A prefix object's plain key is emitted at the name position or not at
 		// all; the block emits only its "<name>/" fold, so the callback sees a
-		// plain directory.
+		// plain directory: without the mark, and without the chunks an unmarked
+		// prefix object is recognized by.
 		emitEntry := e
 		if e.IsPrefixObject() {
 			emitEntry = proto.Clone(e).(*filer_pb.Entry)
 			delete(emitEntry.Extended, s3_constants.SeaweedFSPrefixObject)
+			emitEntry.Chunks = nil
 		}
 		isKeyObject := e.IsDirectoryKeyObject() && !e.IsPrefixObject()
 		if delimiter != "/" || cursor.prefixEndsOnDelimiter {
@@ -1370,7 +1374,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 			if i == len(markerName) || markerName[i] <= '/' {
 				candidate := markerName[:i]
 				blockKey := candidate + "/"
-				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) {
+				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) && !util.FullPath(candidate).HasDotSegment() {
 					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate})
 					if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 						continue

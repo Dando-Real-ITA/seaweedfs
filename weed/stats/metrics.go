@@ -388,6 +388,22 @@ var (
 			Help:      "1 from a delete the full table could not record until the table has room and that delete is past the TTL; lazy remote fetches are off meanwhile. 0 otherwise.",
 		})
 
+	FilerEmptyFolderCleanupQueueLength = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "empty_folder_cleanup_queue_length",
+			Help:      "Folders waiting in the empty folder cleanup queue.",
+		})
+
+	FilerEmptyFolderCleanupQueueOldestTimestampSeconds = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "empty_folder_cleanup_queue_oldest_timestamp_seconds",
+			Help:      "Unix time of the oldest event in the empty folder cleanup queue; time() minus this is the age of the oldest queued folder. 0 means the queue is empty.",
+		})
+
 	FilerStoreHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: Namespace,
@@ -524,6 +540,63 @@ var (
 			Name:      "vacuuming_dropped_needles",
 			Help:      "Counter of live needles dropped by vacuum because their data could not be read back intact.",
 		}, []string{"collection"})
+
+	VolumeServerBackgroundReadBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "background_read_bytes_total",
+			Help:      "Bytes read by background passes over volume and shard files (copy, vacuum, ec encode/rebuild, scrub).",
+		}, []string{"op"})
+
+	VolumeServerBackgroundCacheDroppedBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "background_cache_dropped_bytes_total",
+			Help:      "Bytes a background pass advised the kernel to drop from the page cache after reading or writing them.",
+		}, []string{"op"})
+
+	VolumeServerDatLayoutFailuresCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_layout_failures_total",
+			Help:      "Counter of .dat preallocations and extent size hints the filesystem refused.",
+		}, []string{"op"})
+
+	VolumeServerDatReadBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_bytes_total",
+			Help:      "Bytes read from local volume .dat files, by the read mode that served them.",
+		}, []string{"mode"})
+
+	VolumeServerDatReadHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_seconds",
+			Help:      "Latency of local volume .dat reads, by read mode and whether the volume is writable or readonly.",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
+		}, []string{"mode", "volume_state"})
+
+	VolumeServerDatReadFallbackCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_fallback_total",
+			Help:      "Volume .dat files that fell back to buffered reads because their read mode was unavailable.",
+		}, []string{"mode", "reason"})
+
+	VolumeServerDatReadModeGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_mode",
+			Help:      "1 for the configured -dat.readMode in effect, 0 for the others.",
+		}, []string{"mode"})
 
 	VolumeServerVacuumingHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -1254,6 +1327,8 @@ func init() {
 	Gather.MustRegister(FilerStoreHistogram)
 	Gather.MustRegister(FilerRemoteDeletionTombstones)
 	Gather.MustRegister(FilerRemoteDeletionTombstonesFull)
+	Gather.MustRegister(FilerEmptyFolderCleanupQueueLength)
+	Gather.MustRegister(FilerEmptyFolderCleanupQueueOldestTimestampSeconds)
 	Gather.MustRegister(FilerSyncOffsetGauge)
 	Gather.MustRegister(FilerSyncEventsReceivedCounter)
 	Gather.MustRegister(FilerSyncEventsProcessedCounter)
@@ -1287,6 +1362,13 @@ func init() {
 	Gather.MustRegister(VolumeServerVacuumingCommitCounter)
 	Gather.MustRegister(VolumeServerVacuumingHistogram)
 	Gather.MustRegister(VolumeServerVacuumingDroppedNeedlesCounter)
+	Gather.MustRegister(VolumeServerBackgroundReadBytesCounter)
+	Gather.MustRegister(VolumeServerBackgroundCacheDroppedBytesCounter)
+	Gather.MustRegister(VolumeServerDatLayoutFailuresCounter)
+	Gather.MustRegister(VolumeServerDatReadBytesCounter)
+	Gather.MustRegister(VolumeServerDatReadHistogram)
+	Gather.MustRegister(VolumeServerDatReadFallbackCounter)
+	Gather.MustRegister(VolumeServerDatReadModeGauge)
 	Gather.MustRegister(VolumeServerVolumeGauge)
 	Gather.MustRegister(VolumeServerMaxVolumeCounter)
 	Gather.MustRegister(VolumeServerReadOnlyVolumeGauge)

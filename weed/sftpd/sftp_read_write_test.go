@@ -332,3 +332,200 @@ func TestReadWriteOpenFileRemovedDuringCopyNeedsRead(t *testing.T) {
 		t.Fatalf("read of a write-only file removed during the copy = %q (err=%v), want refused", b[:n], err)
 	}
 }
+
+// Bytes a truncate cut off stay gone when the file grows again: the grown
+// range reads as zeros, not as the old content.
+func TestTruncateThenGrowReadsZeros(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	for _, size := range []int64{2, 6} {
+		if err := rw.client.Truncate("/b/rw.txt", size); err != nil {
+			t.Fatalf("truncate to %d: %v", size, err)
+		}
+		// the fake filer records an update without storing it
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/rw.txt"] = rw.fake.lastUpdate.Entry
+		rw.fake.mu.Unlock()
+	}
+	f, err := rw.client.Open("/b/rw.txt")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer f.Close()
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if want := "ab\x00\x00\x00\x00"; string(got) != want {
+		t.Fatalf("read %q, want %q", got, want)
+	}
+}
+
+// A cached remote-backed file cut by a truncate reads as zeros, also once it
+// grows again: with its local copy gone it looks remote-only, and opening it
+// must not fetch the object the truncate replaced.
+func TestTruncatedRemoteFileReadsZeros(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	rw.fake.mu.Lock()
+	rw.fake.entries["/buckets/b/rw.txt"].RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 6}
+	rw.fake.mu.Unlock()
+	for _, size := range []int64{0, 3} {
+		if err := rw.client.Truncate("/b/rw.txt", size); err != nil {
+			t.Fatalf("truncate to %d: %v", size, err)
+		}
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/rw.txt"] = rw.fake.lastUpdate.Entry
+		rw.fake.mu.Unlock()
+		f, err := rw.client.Open("/b/rw.txt")
+		if err != nil {
+			t.Fatalf("open at %d bytes: %v", size, err)
+		}
+		got, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil || string(got) != strings.Repeat("\x00", int(size)) {
+			t.Fatalf("read %q (err=%v), want %d zeros", got, err, size)
+		}
+	}
+}
+
+// A write open without truncate of a cached remote-backed file cut by a
+// truncate starts from what the truncate left, not from the remote object.
+func TestTruncatedRemoteFileTakesWrites(t *testing.T) {
+	for _, size := range []int64{0, 3} {
+		rw := newRWTest(t, PermAll)
+		rw.fake.mu.Lock()
+		rw.fake.entries["/buckets/b/rw.txt"].RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 6}
+		rw.fake.mu.Unlock()
+		for _, cut := range []int64{0, size} {
+			if err := rw.client.Truncate("/b/rw.txt", cut); err != nil {
+				t.Fatalf("truncate to %d: %v", cut, err)
+			}
+			rw.fake.mu.Lock()
+			rw.fake.entries["/buckets/b/rw.txt"] = rw.fake.lastUpdate.Entry
+			rw.fake.mu.Unlock()
+		}
+		f, err := rw.client.OpenFile("/b/rw.txt", os.O_RDWR)
+		if err != nil {
+			t.Fatalf("open at %d bytes: %v", size, err)
+		}
+		if _, err := f.WriteAt([]byte("z"), size); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		r, err := rw.client.Open("/b/rw.txt")
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		got, err := io.ReadAll(r)
+		_ = r.Close()
+		if want := strings.Repeat("\x00", int(size)) + "z"; err != nil || string(got) != want {
+			t.Fatalf("read %q (err=%v), want %q", got, err, want)
+		}
+	}
+}
+
+// A stat of a file with an upload buffering on it, by handle or by path,
+// reports what the handle holds, not the stored entry.
+func TestStatReportsBufferingUpload(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	f, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	check := func(step string, size int64, mode os.FileMode) {
+		t.Helper()
+		byHandle, err := f.Stat()
+		if err != nil {
+			t.Fatalf("%s: fstat: %v", step, err)
+		}
+		byPath, err := rw.client.Stat("/b/rw.txt")
+		if err != nil {
+			t.Fatalf("%s: stat: %v", step, err)
+		}
+		for _, fi := range []os.FileInfo{byHandle, byPath} {
+			if fi.Size() != size || fi.Mode().Perm() != mode {
+				t.Fatalf("%s: size %d mode %v, want %d %v", step, fi.Size(), fi.Mode().Perm(), size, mode)
+			}
+		}
+	}
+	check("open", 6, 0o644)
+	if _, err := f.WriteAt([]byte("XYZ"), 8); err != nil {
+		t.Fatalf("write past the end: %v", err)
+	}
+	check("write past the end", 11, 0o644)
+	if err := f.Truncate(4); err != nil {
+		t.Fatalf("ftruncate: %v", err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		t.Fatalf("fchmod: %v", err)
+	}
+	check("ftruncate and fchmod", 4, 0o600)
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 1 || got[0] != "abcd" {
+		t.Fatalf("uploaded on close = %q, want one upload of %q", got, "abcd")
+	}
+}
+
+// A handle that changed nothing is not uploaded on close, so it must not hide
+// what another handle stored on the path meanwhile.
+func TestStatIgnoresUnchangedUpload(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	idle, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open idle handle: %v", err)
+	}
+	other, err := rw.client.OpenFile("/b/rw.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open writing handle: %v", err)
+	}
+	if _, err := other.WriteAt([]byte("ghijk"), 6); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatalf("close writing handle: %v", err)
+	}
+	for _, stat := range []func() (os.FileInfo, error){idle.Stat, func() (os.FileInfo, error) { return rw.client.Stat("/b/rw.txt") }} {
+		fi, err := stat()
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if fi.Size() != 11 {
+			t.Fatalf("size %d, want the stored 11", fi.Size())
+		}
+	}
+	if err := idle.Close(); err != nil {
+		t.Fatalf("close idle handle: %v", err)
+	}
+	if got := rw.uploads(); len(got) != 1 || got[0] != "abcdefghijk" {
+		t.Fatalf("uploaded = %q, want one upload of %q", got, "abcdefghijk")
+	}
+}
+
+// An entry stored without a mode is uploaded with the default one, so a stat
+// of its buffering upload reports that.
+func TestStatReportsUploadDefaultMode(t *testing.T) {
+	rw := newRWTest(t, PermAll)
+	rw.fake.mu.Lock()
+	rw.fake.entries["/buckets/b/empty.txt"].Attributes.FileMode = 0
+	rw.fake.mu.Unlock()
+	f, err := rw.client.OpenFile("/b/empty.txt", os.O_WRONLY)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := f.Write([]byte("hi")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatalf("fstat: %v", err)
+	}
+	if fi.Size() != 2 || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("size %d mode %v, want 2 %v", fi.Size(), fi.Mode().Perm(), os.FileMode(0o644))
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}

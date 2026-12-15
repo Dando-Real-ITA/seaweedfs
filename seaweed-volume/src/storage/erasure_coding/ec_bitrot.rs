@@ -351,16 +351,16 @@ pub fn save_bitrot_sidecar(path: &str, prot: &EcBitrotProtection) -> io::Result<
     buf.extend_from_slice(&payload);
 
     let tmp = format!("{}.tmp", path);
-    {
+    let write = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(&buf)?;
-        f.sync_all()?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+        f.sync_all()
+    })();
+    if let Err(e) = write.and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    Ok(())
+    crate::storage::volume::fsync_dir(path)
 }
 
 /// Reads and self-integrity-checks a sidecar file. Returns the parsed message,
@@ -566,6 +566,12 @@ pub fn verify_shard_blocks(
     let mut mismatched = Vec::new();
     let mut buf = vec![0u8; block_size.max(1) as usize];
     let mut offset: i64 = 0;
+    // The handle may be a duplicate of a mounted shard's, so no readahead advice.
+    let mut cache = crate::storage::page_cache::ReadCacheDropper::new(
+        Some(f),
+        crate::storage::page_cache::OP_EC_SCRUB,
+        false,
+    );
     for (i, want_crc) in want.iter().enumerate() {
         let to_read = (entry.covered_size - offset).min(block_size);
         if to_read <= 0 {
@@ -573,6 +579,7 @@ pub fn verify_shard_blocks(
         }
         let to_read = to_read as usize;
         read_exact_at(f, &mut buf[..to_read], offset as u64)?;
+        cache.done(offset as u64, to_read as u64);
         if CRC::new(&buf[..to_read]).0 != *want_crc {
             mismatched.push(i);
         }

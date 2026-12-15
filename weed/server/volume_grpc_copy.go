@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -248,12 +249,16 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		}
 
 		var copyDatAllocated uint64
-		if preallocateSize > 0 && !hasRemoteDatFile {
+		if !hasRemoteDatFile {
+			// The final size is known, so reserve it up front and the copy
+			// lands in as few extents as the filesystem can give it.
+			datPreallocate := max(preallocateSize, int64(volFileInfoResp.DatFileSize))
 			volumeFile := stagedDataBaseFileName + ".dat"
-			_, err := backend.CreateVolumeFile(volumeFile, preallocateSize, 0)
+			created, err := backend.CreateVolumeFile(volumeFile, datPreallocate, 0)
 			if err != nil {
 				return fmt.Errorf("create volume file %s: %v", volumeFile, err)
 			}
+			created.Close()
 			// fallocate already holds those bytes on disk; when the
 			// filesystem did not reserve them the write progress below
 			// settles the charge as the bytes land instead.
@@ -281,7 +286,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			datProgress := newCopyProgress(copyDatAllocated)
 			// Write into the .dat CreateVolumeFile just made so the
 			// fallocated blocks carry over to the final name at rename.
-			if modifiedTsNs, err = vs.doCopyFileWithThrottler(client, false, req.Collection, req.VolumeId, volFileInfoResp.CompactionRevision, volFileInfoResp.DatFileSize, stagedDataBaseFileName, ".dat", preallocateSize > 0, true, func(processed int64) bool {
+			if modifiedTsNs, err = vs.doCopyFileWithThrottler(client, false, req.Collection, req.VolumeId, volFileInfoResp.CompactionRevision, volFileInfoResp.DatFileSize, stagedDataBaseFileName, ".dat", true, true, func(processed int64) bool {
 				datProgress(processed)
 				if processed > nextReportTarget {
 					copyResponse.ProcessedBytes = processed
@@ -848,17 +853,20 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 	if err != nil {
 		return modifiedTsNs, fmt.Errorf("open file %s: %w", writePath, err)
 	}
+	cacheDropper := backend.NewWriteCacheDropper(dst, backend.BackgroundOpCopy, 0)
 	// Track the destination handle through a closer that runs at most once.
 	// On Windows os.Remove fails while the file is still open, so any path
 	// that wants to delete the file we just created must close the handle
 	// first. The deferred call here is the safety net for normal returns.
 	dstClosed := false
-	closeDst := func() {
+	closeDst := func() error {
 		if dstClosed {
-			return
+			return nil
 		}
 		dstClosed = true
+		dropErr := cacheDropper.Close()
 		_ = dst.Close()
+		return dropErr
 	}
 	defer closeDst()
 
@@ -897,6 +905,7 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 			removeIncomplete("write error")
 			return modifiedTsNs, fmt.Errorf("write file %s: %w", fileName, writeErr)
 		}
+		cacheDropper.Wrote(int64(len(resp.FileContent)))
 		progressedBytes += int64(len(resp.FileContent))
 		if progressFn != nil {
 			if !progressFn(progressedBytes) {
@@ -920,9 +929,14 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 		return modifiedTsNs, nil
 	}
 
+	// Nothing fsyncs the copy, so the dropper's writeback wait is the only
+	// place a failed write can surface.
+	if dropErr := closeDst(); dropErr != nil {
+		removeIncomplete("writeback error")
+		return modifiedTsNs, fmt.Errorf("write file %s: %w", fileName, dropErr)
+	}
 	// Commit the staged temp into place.
 	if stageThenCommit {
-		closeDst()
 		if renameErr := os.Rename(writePath, fileName); renameErr != nil {
 			os.Remove(writePath)
 			return modifiedTsNs, fmt.Errorf("commit copied file %s: %w", fileName, renameErr)
@@ -1063,10 +1077,15 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 	}
 	fileModTsNs := fileInfo.ModTime().UnixNano()
 
+	cacheDropper := backend.NewReadCacheDropper(file, backend.BackgroundOpCopy, true)
+	defer cacheDropper.Close()
+	var readOffset int64
 	buffer := make([]byte, BufferSizeLimit)
 
 	for bytesToRead > 0 {
 		bytesread, err := file.Read(buffer)
+		cacheDropper.Done(readOffset, int64(bytesread))
+		readOffset += int64(bytesread)
 
 		// println(fileName, "read", bytesread, "bytes, with target", bytesToRead)
 
@@ -1124,6 +1143,50 @@ func diskHoldsEcShardFile(dir, collection string, vid needle.VolumeId) bool {
 	return false
 }
 
+// receiveFileSeq names each received EC file's staging copy, so concurrent
+// writers of one shard never share it.
+var receiveFileSeq atomic.Uint64
+
+// receivingEcFiles holds the staging copies of EC files being received.
+var receivingEcFiles = struct {
+	sync.Mutex
+	staged map[string]struct{}
+}{staged: make(map[string]struct{})}
+
+// stageReceivedEcFile returns a staging path for finalPath that no other writer
+// shares, and a func that releases it once the copy is renamed or removed.
+// Copies of finalPath that interrupted receives left behind are removed.
+func stageReceivedEcFile(finalPath string) (string, func()) {
+	staged := fmt.Sprintf("%s.%d.copying", finalPath, receiveFileSeq.Add(1))
+	receivingEcFiles.Lock()
+	receivingEcFiles.staged[staged] = struct{}{}
+	receivingEcFiles.Unlock()
+
+	dir, name := filepath.Split(finalPath)
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		seq, ok := strings.CutPrefix(entry.Name(), name+".")
+		if !ok {
+			continue
+		}
+		if seq, ok = strings.CutSuffix(seq, ".copying"); !ok || seq == "" || strings.Trim(seq, "0123456789") != "" {
+			continue
+		}
+		leftover := finalPath + "." + seq + ".copying"
+		receivingEcFiles.Lock()
+		if _, live := receivingEcFiles.staged[leftover]; !live {
+			os.Remove(leftover)
+		}
+		receivingEcFiles.Unlock()
+	}
+
+	return staged, func() {
+		receivingEcFiles.Lock()
+		delete(receivingEcFiles.staged, staged)
+		receivingEcFiles.Unlock()
+	}
+}
+
 // ReceiveFile receives a file stream from client and writes it to storage
 func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_ReceiveFileServer) error {
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -1133,17 +1196,28 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 	var fileInfo *volume_server_pb.ReceiveFileInfo
 	var targetFile *os.File
 	var filePath string
+	// A received EC file other than .ecj is written to filePath,
+	// <finalPath>.<seq>.copying, and renamed to finalPath only once it is
+	// complete and synced.
+	var finalPath string
 	var bytesWritten uint64
 	// Set while an EC .ecj is being received; released only after the file is
 	// closed and any partial copy removed.
 	var ecjWriteDone func()
+	var stagedDone func()
 
 	defer func() {
 		if targetFile != nil {
 			targetFile.Close()
+			if finalPath != "" {
+				os.Remove(filePath)
+			}
 		}
 		if ecjWriteDone != nil {
 			ecjWriteDone()
+		}
+		if stagedDone != nil {
+			stagedDone()
 		}
 	}()
 
@@ -1152,7 +1226,26 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 		if err == io.EOF {
 			// Stream completed successfully
 			if targetFile != nil {
-				targetFile.Sync()
+				if err := targetFile.Sync(); err != nil {
+					targetFile.Close()
+					targetFile = nil
+					os.Remove(filePath)
+					glog.Errorf("ReceiveFile: failed to sync file %s: %v", filePath, err)
+					return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+						Error: fmt.Sprintf("failed to sync file: %v", err),
+					})
+				}
+				if finalPath != "" {
+					if err := commitReceivedFile(targetFile, filePath, finalPath); err != nil {
+						targetFile = nil
+						glog.Errorf("ReceiveFile: %v", err)
+						return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+							Error: err.Error(),
+						})
+					}
+					targetFile = nil
+					filePath = finalPath
+				}
 				glog.V(1).Infof("Successfully received file %s (%d bytes)", filePath, bytesWritten)
 			}
 			return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
@@ -1163,6 +1256,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			// Clean up on error
 			if targetFile != nil {
 				targetFile.Close()
+				targetFile = nil
 				os.Remove(filePath)
 			}
 			glog.Errorf("Failed to receive stream: %v", err)
@@ -1171,7 +1265,17 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 
 		switch data := req.Data.(type) {
 		case *volume_server_pb.ReceiveFileRequest_Info:
-			// First message contains file info
+			if fileInfo != nil {
+				if targetFile != nil {
+					targetFile.Close()
+					targetFile = nil
+					os.Remove(filePath)
+				}
+				glog.Errorf("ReceiveFile: file info sent more than once")
+				return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+					Error: "file info must be sent only once",
+				})
+			}
 			fileInfo = data.Info
 			glog.V(1).Infof("ReceiveFile: volume %d, ext %s, collection %s, shard %d, size %d",
 				fileInfo.VolumeId, fileInfo.Ext, fileInfo.Collection, fileInfo.ShardId, fileInfo.FileSize)
@@ -1240,6 +1344,10 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 				if fileInfo.Ext == ".ecj" && ecjWriteDone == nil {
 					ecjWriteDone = erasure_coding.BeginEcjWrite(filePath)
 				}
+				if fileInfo.Ext != ".ecj" {
+					finalPath = filePath
+					filePath, stagedDone = stageReceivedEcFile(finalPath)
+				}
 			} else {
 				// Regular volume file
 				v := vs.store.GetVolume(needle.VolumeId(fileInfo.VolumeId))
@@ -1304,6 +1412,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			n, err := targetFile.Write(data.FileContent)
 			if err != nil {
 				targetFile.Close()
+				targetFile = nil
 				os.Remove(filePath)
 				glog.Errorf("ReceiveFile: failed to write to file %s: %v", filePath, err)
 				return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
@@ -1320,4 +1429,20 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			})
 		}
 	}
+}
+
+// commitReceivedFile closes a synced staged file and renames it into place.
+func commitReceivedFile(f *os.File, stagedPath, finalPath string) error {
+	if err := f.Close(); err != nil {
+		os.Remove(stagedPath)
+		return fmt.Errorf("close %s: %v", stagedPath, err)
+	}
+	if err := os.Rename(stagedPath, finalPath); err != nil {
+		os.Remove(stagedPath)
+		return fmt.Errorf("rename %s to %s: %v", stagedPath, finalPath, err)
+	}
+	if err := util.FsyncDir(filepath.Dir(finalPath)); err != nil {
+		return fmt.Errorf("fsync dir of %s: %v", finalPath, err)
+	}
+	return nil
 }

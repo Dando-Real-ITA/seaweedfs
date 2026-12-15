@@ -25,6 +25,7 @@ type ChunkCacheVolume struct {
 	fileName    string
 	smallBuffer []byte
 	sizeLimit   int64
+	// lastModTime is when the file last took a chunk, or was created.
 	lastModTime time.Time
 	fileSize    int64
 	// refs counts the owning layer plus unlocked readers and writers.
@@ -32,13 +33,16 @@ type ChunkCacheVolume struct {
 	retired bool
 	closed  chan struct{}
 	// reserved is how far into the .dat file the disk already holds blocks
-	// for it, preallocated or written; a write past it takes new disk space.
+	// for it, written or preallocated by an earlier version; a write past it
+	// takes new disk space.
 	reserved int64
 }
 
 // LoadOrCreateChunkCacheVolume opens the cache file fileName, which takes up
-// to sizeLimit bytes of chunks. Creating it reserves preallocate bytes of disk.
-func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit, preallocate int64) (*ChunkCacheVolume, error) {
+// to sizeLimit bytes of chunks. A new file reserves no disk space: it takes
+// what it writes, so the space a cache is allowed but does not use stays
+// free for everything else on the disk.
+func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit int64) (*ChunkCacheVolume, error) {
 
 	v := &ChunkCacheVolume{
 		smallBuffer: make([]byte, types.NeedlePaddingSize),
@@ -69,20 +73,19 @@ func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit, preallocate int64)
 		if !canWrite {
 			return nil, fmt.Errorf("cannot write cache file %s.dat", v.fileName)
 		}
-		var dataFile *os.File
-		if dataFile, err = os.OpenFile(v.fileName+".dat", os.O_RDWR|os.O_CREATE, 0644); err != nil {
-			return nil, fmt.Errorf("cannot create cache file %s.dat: %v", v.fileName, err)
-		}
-		v.DataBackend = backend.NewDiskFile(dataFile)
 		v.lastModTime = modTime
 		// Entry offsets must stay aligned even if a crash left a partial tail.
 		v.fileSize = (fileSize + types.NeedlePaddingSize - 1) / types.NeedlePaddingSize * types.NeedlePaddingSize
 	} else {
-		if v.DataBackend, err = backend.CreateVolumeFile(v.fileName+".dat", preallocate, 0); err != nil {
-			return nil, fmt.Errorf("cannot create cache file %s.dat: %v", v.fileName, err)
-		}
 		v.lastModTime = time.Now()
 	}
+	// Not CreateVolumeFile: a volume's extent size hint would make each cache
+	// file hold far more disk than the chunks it writes.
+	var dataFile *os.File
+	if dataFile, err = os.OpenFile(v.fileName+".dat", os.O_RDWR|os.O_CREATE, 0644); err != nil {
+		return nil, fmt.Errorf("cannot create cache file %s.dat: %v", v.fileName, err)
+	}
+	v.DataBackend = backend.NewDiskFile(dataFile)
 	v.measureReserved()
 
 	if indexFile, err = os.OpenFile(v.fileName+".idx", os.O_RDWR|os.O_CREATE, 0644); err != nil {
@@ -117,38 +120,57 @@ func (v *ChunkCacheVolume) Shutdown() {
 	v.release()
 }
 
-func (v *ChunkCacheVolume) doReset() {
+// isOpen reports whether the file can be read and written. A Reset that
+// failed leaves it closed.
+func (v *ChunkCacheVolume) isOpen() bool {
+	return v.nm != nil && v.DataBackend != nil
+}
+
+// hasPins requires the cache lock, which guards retirement and new pins.
+func (v *ChunkCacheVolume) hasPins() bool {
+	if v.retired {
+		return v.refs.Load() > 0
+	}
+	return v.refs.Load() > 1
+}
+
+func (v *ChunkCacheVolume) doReset() error {
 	v.Shutdown()
-	// In-flight copies keep reading the unlinked file; only platforms that
-	// cannot unlink open files wait for them.
 	fn := v.fileName + ".dat"
-	err := os.Remove(fn)
-	if err != nil && !os.IsNotExist(err) {
-		<-v.closed
+	var err error
+	select {
+	case <-v.closed:
+		err = os.Truncate(fn, 0)
+	default:
+		// In-flight copies keep using this inode. If the platform cannot
+		// unlink it, let the layer retry instead of blocking the cache.
 		err = os.Remove(fn)
 	}
 	if err != nil && !os.IsNotExist(err) {
-		glog.Errorf("ChunkCacheVolume.doReset: remove %q failed: %s", fn, err)
+		return fmt.Errorf("reclaim %s: %w", fn, err)
 	}
+	// From here on the file holds no chunks and no disk space, even if it
+	// cannot be opened again.
+	v.fileSize, v.reserved = 0, 0
 	fn = v.fileName + ".idx"
-	err = os.Remove(fn)
-	if err != nil && !os.IsNotExist(err) {
-		glog.Errorf("ChunkCacheVolume.doReset: remove %q failed: %s", fn, err)
+	if err := os.Truncate(fn, 0); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("truncate %s: %w", fn, err)
 	}
 	fn = v.fileName + ".ldb"
-	err = os.RemoveAll(fn)
-	if err != nil {
-		glog.Errorf("ChunkCacheVolume.doReset: remove %q failed: %s", fn, err)
-	} else {
-		glog.V(4).Infof("cache removed %s", fn)
+	if err := os.RemoveAll(fn); err != nil {
+		return fmt.Errorf("remove %s: %w", fn, err)
 	}
+	return nil
 }
 
+// Reset drops the file's chunks and gives its disk space back. It closes v
+// first; on an error v stays closed (see isOpen), and a later Reset of it
+// may succeed.
 func (v *ChunkCacheVolume) Reset() (*ChunkCacheVolume, error) {
-	v.doReset()
-	// A reset reuses the truncated file and reserves nothing, so a rotation
-	// never preallocates past the disk's minimum free space.
-	return LoadOrCreateChunkCacheVolume(v.fileName, v.sizeLimit, 0)
+	if err := v.doReset(); err != nil {
+		return nil, err
+	}
+	return LoadOrCreateChunkCacheVolume(v.fileName, v.sizeLimit)
 }
 
 // minFadviseSize is the minimum read size (in bytes) before we call fadvise
@@ -180,6 +202,9 @@ func (v *ChunkCacheVolume) dropReadCache(offset int64, length int64) {
 
 func (v *ChunkCacheVolume) GetNeedle(key types.NeedleId) ([]byte, error) {
 
+	if !v.isOpen() {
+		return nil, storage.ErrorNotFound
+	}
 	nv, ok := v.nm.Get(key)
 	if !ok {
 		return nil, storage.ErrorNotFound
@@ -210,12 +235,11 @@ func (v *ChunkCacheVolume) measureReserved() {
 	v.reserved = max(v.reserved, v.fileSize)
 }
 
-// newSpaceFor is how much new disk space an entry of n bytes appended at the
-// end takes: what it writes past the blocks the file already holds.
-func (v *ChunkCacheVolume) newSpaceFor(n int64) int64 {
-	end := v.fileSize + n
-	if extra := end % types.NeedlePaddingSize; extra != 0 {
-		end += types.NeedlePaddingSize - extra
-	}
-	return max(0, end-v.reserved)
+// firstNeedleOffset keeps chunks off offset 0, which a needle map rebuilt
+// from the .idx, as after an unclean exit, reads as a deleted entry.
+const firstNeedleOffset = types.NeedlePaddingSize
+
+// nextNeedleOffset is a padding boundary; loading already aligns a torn tail.
+func (v *ChunkCacheVolume) nextNeedleOffset() int64 {
+	return max(v.fileSize, firstNeedleOffset)
 }

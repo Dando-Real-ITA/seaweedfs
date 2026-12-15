@@ -115,7 +115,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	_, openB, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.file, nil, 0, 0, true)
 	fx.openA, fx.openB = openA, openB
 	fhA.contentType = "text/x-test"
-	fhA.isRenamed = true
+	fhA.isRenamed.Store(true)
 	fhA.nameTaken = true
 	fhA.linkRefresh = []byte("link-id")
 	fhA.deleteEpoch = 3
@@ -244,10 +244,11 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 			t.Fatalf("inode %d: entry version differs", inode)
 		}
 		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
-			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed != want.isRenamed ||
+			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
 			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) ||
 			got.dirtyMetadata != want.dirtyMetadata || got.dirtyContent != want.dirtyContent ||
-			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset {
+			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||
+			got.nonAppendWrite != want.nonAppendWrite {
 			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
 		}
 		gm, wm := got.sinceBase.Load(), want.sinceBase.Load()
@@ -453,7 +454,7 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { wfs.fhLockTable.ReleaseLock(fh.fh, lock) }
 		}, "an operation on it is in flight"},
 		{"failed flush left state", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/failed").noteFailedFlush(&chunkFold{}, []*filer_pb.FileChunk{{FileId: "9,1"}})
+			open(wfs, "/failed").noteFailedFlush(&chunkFold{}, []*filer_pb.FileChunk{{FileId: "9,1"}}, nil)
 			return func() {}
 		}, "failed flush left state"},
 		{"blocked lock waiter", func(t *testing.T, wfs *WFS) func() {
@@ -493,6 +494,11 @@ func TestHandoverExportRefusals(t *testing.T) {
 			wfs.asyncCreates.Add(1)
 			return func() { wfs.asyncCreates.Add(-1) }
 		}, "still being sent"},
+		{"directory times", func(t *testing.T, wfs *WFS) func() {
+			wfs.dirTimes = newDirTimes(func(uint64, util.FullPath, time.Time) {}, time.Hour)
+			wfs.dirTimes.touch(5, "/dir", time.Now())
+			return func() { wfs.dirTimes.saveNow(context.Background()) }
+		}, "directory times"},
 		{"filer token", func(t *testing.T, wfs *WFS) func() {
 			wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 			return func() { wfs.chunkProofs = nil }
@@ -804,12 +810,13 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "entry": "crosses", "entryLock": "rebuilt",
 			"entryChunkGroup": "rebuilt", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
+			"sseStage": "empty", "sseWriteErr": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "linkRefresh": "crosses", "pageWrites": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
 		},
 		"InodeToPath": {
 			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",
@@ -1174,4 +1181,78 @@ func TestHandoverCarriesUnwrittenNfsExportRecords(t *testing.T) {
 	})
 	kv.waitFor(t, renamed, "/newest")
 	kv.waitFor(t, stays, "/stays")
+}
+
+// An O_APPEND handle whose writes were all appends keeps the append path
+// across a handover; one with another write keeps the ordinary flush.
+func TestHandoverCarriesWhetherEveryWriteWasAnAppend(t *testing.T) {
+	for _, nonAppend := range []bool{false, true} {
+		src := newHandoverWFS(t)
+		inode := src.inodeToPath.Lookup("/log", time.Now().Unix(), false, false, 0, true)
+		fh, id, _, _ := src.fhMap.AcquireFileHandle(src, inode, testEntry("log", inode), 111, 5, true)
+		fh.RememberPath("/log")
+		fh.nonAppendWrite = nonAppend
+
+		dst := newHandoverWFS(t)
+		if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+			t.Fatalf("import: %v", err)
+		}
+		got := dst.GetHandle(id)
+		if got == nil {
+			t.Fatal("the handle did not cross")
+		}
+		if got.nonAppendWrite != nonAppend {
+			t.Fatalf("nonAppendWrite %v crossed as %v", nonAppend, got.nonAppendWrite)
+		}
+	}
+}
+
+// A record from an older sender does not say whether every write was an
+// append: the handle flushes the ordinary way.
+func TestHandoverRecordWithoutAppendWordTakesOrdinaryFlush(t *testing.T) {
+	wfs := newHandoverWFS(t)
+	fh := wfs.restoreFileHandle(&hpb.FileHandle{Fh: 7, Inode: 9, Counter: 1, Opens: []*hpb.OpenFh{{Fh: 7, Append: true}},
+		Entry: testEntry("log", 9), Base: testEntry("log", 9)})
+	if !fh.nonAppendWrite {
+		t.Fatal("a record without appends_only restored on the append path")
+	}
+}
+
+// The acceptance of the append mark: an O_APPEND handle exported with only
+// appends and restored by the new process flushes its next record through
+// AppendToEntry, placed after another mount's, with no ordinary flush. It
+// rests on every input of appendFlushBase crossing together: the mark, the
+// open's append flag, the base, no lock.
+func TestHandedOverAppendHandleFlushesThroughAppendToEntry(t *testing.T) {
+	src := newHandoverWFS(t)
+	src.option.WritebackCache = false
+	inode := src.inodeToPath.Lookup("/dir/file", time.Now().Unix(), false, false, 0, true)
+	fh, id, _, _ := src.fhMap.AcquireFileHandle(src, inode, appendBaseEntry(), 4000, 0, true)
+	fh.RememberPath("/dir/file")
+	fh.setAuthoritativeBase(appendBaseEntry())
+
+	dst := newHandoverWFS(t)
+	dst.option.WritebackCache = false
+	fake := attachAppendFiler(t, dst)
+	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	got := dst.GetHandle(id)
+	if got == nil {
+		t.Fatal("the handle did not cross")
+	}
+	t.Cleanup(func() { dst.ReleaseHandle(id) })
+
+	peerAppends(fake)
+	writeOwnRecord(t, got)
+	if status := flushAppendHandle(dst, got); status != fuse.OK {
+		t.Fatalf("flush after the handover = %v, want OK", status)
+	}
+	if n := fake.appends.Load(); n != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", n)
+	}
+	if n := fake.creates.Load(); n != 0 {
+		t.Fatalf("CreateEntry calls = %d, want 0: the handed-over handle took the ordinary flush", n)
+	}
+	wantFileOfThreeRecords(t, got, fake)
 }

@@ -175,6 +175,7 @@ impl Store {
         )?;
         loc.load_guard = self.load_guard.clone();
         loc.store_dirs = self.store_dirs.clone();
+        loc.remove_stale_staging_files();
         loc.load_existing_volumes(self.needle_map_kind)?;
 
         // Check for duplicate volume IDs across existing locations
@@ -1083,8 +1084,15 @@ impl Store {
 
     /// Delete all volumes in a collection.
     pub fn delete_collection(&mut self, collection: &str) -> Result<(), VolumeError> {
+        // A disk that cannot remove its volumes must not stop the others.
+        let mut first_error = None;
         for loc in &mut self.locations {
-            loc.delete_collection(collection)?;
+            if let Err(e) = loc.delete_collection(collection) {
+                first_error.get_or_insert(e);
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
         }
         crate::metrics::delete_collection_metrics(collection);
         Ok(())
@@ -1913,7 +1921,7 @@ impl Store {
         let (_, v) = self
             .find_volume(vid)
             .ok_or(VolumeError::VolumeNotFound(vid))?;
-        v.begin_compact_by_index()
+        v.begin_compact_by_index(preallocate)
     }
 
     /// Rewrite the volume in `dir`/`dir_idx`, which is not mounted, with its
@@ -2108,6 +2116,11 @@ pub(crate) fn save_vif_volume_info(path: &str, info: &VifVolumeInfo) -> Result<(
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    // The rename already committed the new content; a failed dir fsync only
+    // risks the rename across a crash, so callers keep the new state.
+    if let Err(e) = crate::storage::volume::fsync_dir(path) {
+        tracing::warn!(path, error = %e, "volume info saved but not crash-durable");
+    }
     Ok(())
 }
 
@@ -2285,6 +2298,45 @@ mod tests {
             .unwrap();
         assert_eq!(store.locations.len(), 1);
         assert_eq!(store.max_volume_count(), 10);
+    }
+
+    #[test]
+    fn test_staging_sweep_runs_only_at_add_location() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let staged = tmp.path().join("7.dat.tmp");
+        let write_stale = || {
+            std::fs::write(&staged, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&staged)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600),
+                )
+                .unwrap();
+        };
+
+        write_stale();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                10,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(0.0),
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(!staged.exists(), "startup must remove the stale staging file");
+
+        write_stale();
+        store.load_new_volumes();
+        assert!(
+            staged.exists(),
+            "a reload must not sweep while operations may be in flight"
+        );
     }
 
     #[test]
@@ -3336,9 +3388,13 @@ mod tests {
 
         let plain = store.find_volume(VolumeId(72)).unwrap().1;
         let plain_dat = plain.dat_file_size().unwrap();
-        // The filesystem may round a small file up to a larger allocation unit.
+        // The filesystem may round a small file up to a larger allocation
+        // unit, or past LIMIT under an XFS extent size hint.
         let plain_used = plain_dat.max(plain.dat_allocated_size()) + plain.idx_file_size();
-        assert_eq!(store.locations[0].unused_space(LIMIT), LIMIT - plain_used);
+        assert_eq!(
+            store.locations[0].unused_space(LIMIT),
+            LIMIT.saturating_sub(plain_used)
+        );
     }
 
     #[test]
@@ -3981,6 +4037,95 @@ mod tests {
         let (_, v) = store.find_volume(vid).unwrap();
         assert_eq!(v.super_block().compaction_revision, revision + 1);
         assert!(store.unmount_volume(vid).unwrap());
+    }
+
+    /// A .dat that cannot be unlinked loads again on restart, so the delete
+    /// must fail and leave the volume registered rather than report it gone.
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_volume_fails_when_dat_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        let vid = VolumeId(5);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        write_test_needle(&mut store, vid, 1, b"keep");
+        let dat_path = store.find_volume(vid).unwrap().1.file_name(".dat");
+
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = tmp.path().join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("directory permissions are not enforced here");
+            return;
+        }
+        let failed = store.delete_volume(vid, false, false, false);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            failed.is_err(),
+            "delete reported success with the .dat on disk"
+        );
+        assert!(std::path::Path::new(&dat_path).exists());
+        let (_, v) = store
+            .find_volume(vid)
+            .expect("failed delete unregistered the volume");
+        assert!(v.is_read_only());
+        assert!(v.unavailable_error().is_some());
+        let mut n = Needle {
+            id: NeedleId(2),
+            cookie: Cookie(2),
+            data_size: 1,
+            data: b"x".to_vec(),
+            ..Needle::default()
+        };
+        assert!(store.write_volume_needle(vid, &mut n, true).is_err());
+        assert!(read_test_needle(&store, vid, 1).is_err());
+
+        store.delete_volume(vid, false, false, false).unwrap();
+        assert!(store.find_volume(vid).is_none());
+        for ext in [".dat", ".idx", ".vif"] {
+            let base = volume_file_name(dir, "", vid);
+            assert!(
+                !std::path::Path::new(&format!("{base}{ext}")).exists(),
+                "{ext} survived"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_collection_goes_on_past_a_disk_it_cannot_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp1 = TempDir::new().unwrap();
+        let tmp2 = TempDir::new().unwrap();
+        let dir1 = tmp1.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir1, tmp2.path().to_str().unwrap()]);
+        add_spread_test_volume(&mut store, 1, "books");
+        add_spread_test_volume(&mut store, 2, "books");
+        let (stuck, other) = if location_of(&store, 1) == Some(0) {
+            (1, 2)
+        } else {
+            (2, 1)
+        };
+        assert_eq!(location_of(&store, other), Some(1));
+
+        std::fs::set_permissions(dir1, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(tmp1.path().join("probe"), b"").is_ok() {
+            std::fs::set_permissions(dir1, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("directory permissions are not enforced here");
+            return;
+        }
+        let failed = store.delete_collection("books");
+        std::fs::set_permissions(dir1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err());
+        assert!(store.has_volume(VolumeId(stuck)));
+        assert!(
+            !store.has_volume(VolumeId(other)),
+            "a failing disk stopped the delete on the next one"
+        );
     }
 
     /// Writes, overwrites and deletes that land while the copy is parked

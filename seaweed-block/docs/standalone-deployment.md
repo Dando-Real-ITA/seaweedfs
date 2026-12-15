@@ -28,16 +28,22 @@ From v1.0.0 to v1.0.1, follow [Upgrade from v1.0.0 to v1.0.1](upgrade-v1.0.1.md)
 The unit and settings files must come from the same commit as your
 binaries. Always pin a full commit id (or a release tag once one exists),
 never a branch name such as `main`. Run every command on this page from the
-root of that checkout:
+`seaweed-block` directory of that checkout:
 
 ```bash
-git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+git clone https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 git checkout <commit>   # the commit your binaries come from
 ```
 
+That is the SeaweedFS repository, which holds Seaweed Block from v1.1.2. For
+binaries from v1.1.1 or earlier (a commit of the standalone repository), use
+`git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block`
+instead, and `https://raw.githubusercontent.com/seaweedfs/seaweed-block/<full-commit-id>/`
+for the downloads below.
+
 `<commit>` is the commit in your image tag (`sha-<commit>`) or the one you
 built. Without git, download the same paths from
-`https://raw.githubusercontent.com/seaweedfs/seaweed-block/<full-commit-id>/`
+`https://raw.githubusercontent.com/seaweedfs/seaweedfs/<full-commit-id>/seaweed-block/`
 into a directory with the same layout (`deploy/config/`, `deploy/systemd/`)
 and run from there, with the binaries in that directory too. If your image's
 commit has no `deploy/` directory (images published before these files were
@@ -187,8 +193,8 @@ Do these steps before you start blockvolume:
 
    **Replicated volumes in this release** are a preview: under a writing guest
    a replica that misses writes is not caught up by itself, a durability
-   shortfall is an immediate I/O error, and `sync-all` refuses writes while any
-   replica is down (see
+   shortfall becomes an I/O error once the host's retries run out, and
+   `sync-all` refuses writes while any replica is down (see
    [replicated volumes (preview)](operator-guide.md#replicated-volumes-preview)).
    - **One replicated factor per cluster.** `--expected-slots-per-volume` is one
      number for the whole cluster, and blockmaster decides only replicated
@@ -221,11 +227,9 @@ Do these steps before you start blockvolume:
      - With `best-effort` (the default of `--replication-ack`) a write is
        acknowledged after the primary's own sync, with no replica, so
        blockmaster does not replace a lost primary by itself: the volume
-       waits and is shown as `best_effort_no_automatic_failover`. Only the
-       operator's failover changes its primary, and it can lose the writes
-       acknowledged last; an old primary that is only partitioned keeps
-       accepting writes that the new primary never sees. For a replicated
-       volume whose acknowledged writes must survive a failover, set
+       waits and is shown as `best_effort_no_automatic_failover`, and
+       `sw-block ops failover` refuses it. For a replicated volume whose
+       acknowledged writes must survive the loss of its primary, set
        `--replication-ack` to `sync-quorum` (or `sync-all`).
      - A volume whose replicas answer with no profile, or with another one
        than blockmaster's `--launcher-replication-ack`, is not replaced by
@@ -236,9 +240,11 @@ Do these steps before you start blockvolume:
        is unknown, not failed: it is not replaced by itself. Nor is a
        restarted primary inside its start grace.
      - When the round cannot decide (too few replicas answer), the volume
-       waits and is shown as `fence_round_incomplete`. The operator then
-       powers the old node off or cuts it from its clients, and runs
-       `sw-block ops failover` with `--confirm-old-node-off`.
+       waits and is shown as `fence_round_incomplete` until enough replicas
+       answer. The operator's failover runs the same round, so it is refused
+       too while they stay silent. Enough answers do not end the wait by
+       themselves: a ready replica must hold the highest fenced end;
+       otherwise the volume waits and is shown as `highest_end_not_ready`.
      - On a static `--topology` nothing is replaced by itself: the operator's
        failover is the only way.
      - The operator's failover needs blockmaster started with
@@ -250,9 +256,10 @@ Do these steps before you start blockvolume:
      but still reachable by its clients can serve reads of its old data until
      the partition ends. With `sync-quorum` or `sync-all` its writes are
      refused, because the replicas it replicates to are fenced at the new
-     epoch; with `best-effort` it keeps accepting them (above). The same holds
-     after the operator's failover. Power the old node off or cut it from its clients to
-     end this window.
+     epoch; with `best-effort` nothing fences it, so it keeps accepting them,
+     and blockmaster does not replace it. With `sync-quorum` or `sync-all` the
+     same holds after the operator's failover. Power the old node off or cut it
+     from its clients to end this window.
 
 3. **Start blockvolume with the identity of one slot.** `--volume-id`,
    `--replica-id` and `--server-id` (`SWB_VOLUME_ID`, `SWB_REPLICA_ID`,
@@ -393,7 +400,7 @@ volume or prove frontend readiness.
 | `SWB_MASTER_EXPECTED_SLOTS` | `--expected-slots-per-volume` | `3` | Replica slots per volume; `1` for a single replica |
 | `SWB_MASTER_FRESHNESS_WINDOW` | `--freshness-window` | `30s` | How long a heartbeat stays fresh |
 | `SWB_MASTER_PENDING_GRACE` | `--pending-grace` | `1s` | Startup grace before a missing observation is unsupported |
-| `SWB_MASTER_WORKSPACE_RPC` | `--workspace-rpc` | `false` | Workspace lease, revocation and move RPCs; HEAD is read through the layout catalog (`--chunk-filer`, `--chunk-path` in `SWB_MASTER_EXTRA_ARGS`) |
+| `SWB_MASTER_WORKSPACE_RPC` | `--workspace-rpc` | `false` | Workspace lease, revocation and move RPCs; HEAD is read through the layout catalog (`--chunk-filer`, `--chunk-path`, and for SeaweedFS gRPC TLS `--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`, in `SWB_MASTER_EXTRA_ARGS`) |
 | `SWB_MASTER_WORKSPACE_MAX_CLOCK_SKEW` | `--workspace-max-clock-skew` | `20s` | Clock-skew bound for workspace leases and forced moves; must be >10.1s and <60s so half-skew exceeds the configured fence-exit budget, assuming normal scheduling |
 | `SWB_MASTER_EXTRA_ARGS` | any | empty | Other flags; the Kubernetes `--launcher-*` and `--lifecycle-*` flags are set by the Helm chart |
 
@@ -426,7 +433,7 @@ volume or prove frontend readiness.
 | `SW_BLOCK_ISCSI_CHAP_USERNAME`, `SW_BLOCK_ISCSI_CHAP_SECRET` | `--iscsi-chap-username`, `--iscsi-chap-secret` | empty | Target-side CHAP; requires `--iscsi-listen` |
 | `SWB_REPLICATION_ACK` | `--replication-ack` | `best-effort` | `best-effort`, `sync-quorum` or `sync-all` |
 | `SWB_WAL_RETENTION_LSNS` | `--wal-retention-lsns` | `0` | walstore: WAL kept past the checkpoint for catch-up |
-| `SWB_RECOVERY_MODE` | `--recovery-mode` | `legacy` | `legacy` or `dual-lane` rebuild |
+| `SWB_RECOVERY_MODE` | `--recovery-mode` | `legacy` | `dual-lane` rebuilds a replica that fell behind the primary's WAL; `legacy` refuses that rebuild and the replica stays degraded (`legacy_rebuild_refused`). Set `dual-lane` on the primary and on its replicas: a dual-lane replica also listens on its data port + 1, which the primary must reach. Only the sending primary refuses: a replica still accepts a legacy rebuild from a primary not yet upgraded, so upgrade primaries first. Until both ends run `dual-lane`, a lagging replica stays degraded: a `legacy` primary refuses the rebuild, and a `dual-lane` primary cannot reach a replica that does not listen on port + 1 |
 | `SWB_DEGRADED_PROBE_INTERVAL` | `--degraded-probe-interval` | `0` (off) | Degraded-peer probe interval |
 | `SWB_DEGRADED_PROBE_COOLDOWN_BASE` / `_CAP` | `--degraded-probe-cooldown-base` / `-cap` | `5s` / `60s` | Per-peer probe backoff |
 | `SWB_CHUNK_FILER` | `--chunk-filer` | empty | SeaweedFS filer gRPC address; required with `walstore-chunk` |
@@ -437,7 +444,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
 | `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
-| `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags) |
+| `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags; SeaweedFS gRPC TLS: `--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`) |
 
 The `--chunk-*` and `--workspace-lease` flags are refused unless
 `--durable-impl=walstore-chunk`; leave them at their defaults otherwise.
@@ -512,7 +519,7 @@ mini uses the commands of the sections below; the steps there remain the way to 
 
 `sw-block volume start` and `sw-block volume stop` run one volume as an instance of the template unit `sw-blockvolume@<volume>.service` (`deploy/systemd/sw-blockvolume@.service`). Each is one command for the whole job; each prints every step before it runs it and stops at the first step that answers otherwise than expected, saying how to go on. Both need root (`sudo`): they write under `/etc/sw-block` and run `systemctl`.
 
-**`sudo sw-block volume start <volume> --server-id S --replica-id R --data-addr A --ctrl-addr A --status-addr 127.0.0.1:P --size 1GiB --nvme-listen A [--chunk-filer F]`**
+**`sudo sw-block volume start <volume> --server-id S --replica-id R --data-addr A --ctrl-addr A --status-addr 127.0.0.1:P --size 1GiB --nvme-listen A [--chunk-filer F [--chunk-tls-cert C --chunk-tls-key K --chunk-ca CA]]`**
 - It starts an **existing volume**: one already in blockmaster's cluster spec. Creating a volume from this command comes later; until then, for a new volume add it to the cluster spec and restart blockmaster (see "Required setup" above), then run `volume start`.
 - It writes `/etc/sw-block/volumes/<volume>.env` (the keys of `deploy/config/blockvolume.env`), resolves the volume's layout id at `--master` (with `--chunk-filer`: walstore-chunk), runs `systemctl enable --now`, waits until `/status` reports the volume Healthy (`--wait`, default 2m), and prints the connect command.
 - The unit's volume id is its instance name; the local data goes to `/var/lib/sw-block-volume/<volume>` unless `--durable-root` says otherwise.
@@ -577,7 +584,7 @@ device; it only creates local backing files, a topology file and logs under
 [write test (scratch host only)](#write-test-scratch-host-only).
 
 Needs Linux, bash, `nvme-cli`, `ss` (iproute2), `lsblk`, `curl`, `sudo`, and
-the binaries from [Install](../README.md#install) in the current directory.
+the binaries from the [quick start's download](../README.md#quick-start-explained) in the current directory.
 Paste the blocks into one bash shell. A failed check returns an error instead
 of exiting your shell.
 
@@ -671,8 +678,8 @@ and `lsblk`, and stop it with `sudo kill $VPID`, since it runs as root.
 > VM that has no data you need and no other Seaweed Block NVMe target
 > connected.
 
-Use the self-checking script from a checkout, at the repository root, instead
-of typing destructive commands by hand:
+Use the self-checking script from a checkout, in its `seaweed-block` directory,
+instead of typing destructive commands by hand:
 
 ```bash
 SW_BLOCK_DURABLE_IMPL=walstore bash scripts/run-nvme-os-smoke.sh "$PWD"

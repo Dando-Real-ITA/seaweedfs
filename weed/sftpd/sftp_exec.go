@@ -163,6 +163,10 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if entry.IsDirectory {
 		return "", errors.New("is a directory")
 	}
+	// before the stored MD5, so an encrypted object reports no hash at all
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return "", errEncryptedContent
+	}
 	// the filer keeps the MD5 of files uploaded in one piece, and writers
 	// clear it when they change the content; it is the same MD5 the S3 and
 	// WebDAV ETags report
@@ -173,6 +177,14 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
+	if fs.downloads == nil {
+		return "", errors.New("downloads are not set up")
+	}
+	release, err := fs.downloads.hashTurn(ctx, fs.user.Username)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	h := newHash(kind)
 	if err := fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h}); err != nil {
 		return "", err

@@ -105,32 +105,65 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 		h.workspaceMu.Unlock()
 		return LifecycleProductTickResult{}, nil
 	}
-	nodes := stores.Nodes.ListNodes()
-	// New placements never choose a co-located node under strict journal
-	// isolation; existing placements still verify against every node.
-	reconciled := h.reconcilePlacements(stores, nodes)
-	placements := h.readyPlacements(stores.Placements.ListPlacements())
-	verified := h.verifyPlacements(placements, nodes)
-	result := LifecycleProductTickResult{
-		ReconciledVolumes:  len(reconciled),
-		VerifiedPlacements: len(verified),
+	// A tick whose counted inputs equal the last full no-op tick's, inside the
+	// safety bound and before any input's deadline, reuses that tick's
+	// placement pass: it would reconcile nothing, verify the same and ask
+	// nothing. The gate below runs on every tick either way.
+	now := h.productLoopNow()
+	start, countable := h.productLoopInputsNow(stores)
+	skip := h.productLoopSkipNow(start, countable, now)
+	shadow := skip && productLoopShadowCheck.Load()
+	if shadow {
+		skip = false
 	}
-	h.recordPlacementVerifiedEvents(verified)
+	var result LifecycleProductTickResult
+	var placements []lifecycle.PlacementIntent
+	var verified []lifecycle.VerifiedPlacement
+	reconcileFailed := false
+	if skip {
+		placements, verified = h.loopSkip.placements, h.loopSkip.verified
+	} else {
+		nodes := stores.Nodes.ListNodes()
+		// New placements never choose a co-located node under strict journal
+		// isolation; existing placements still verify against every node.
+		reconciled := h.reconcilePlacements(stores, nodes)
+		reconcileFailed = reconcileWriteFailed(reconciled)
+		placements = h.readyPlacements(stores.Placements.ListPlacements())
+		verified = h.verifyPlacements(placements, nodes)
+		result = LifecycleProductTickResult{
+			ReconciledVolumes:  len(reconciled),
+			VerifiedPlacements: len(verified),
+		}
+		if !shadow {
+			h.recordPlacementVerifiedEvents(verified)
+		}
+	}
 	h.workspaceMu.Unlock()
 	submitted, probeCount, blockedCount, directAsks, err := h.submitPlacementSnapshots(placements)
 	h.workspaceMu.Lock()
 	defer h.workspaceMu.Unlock()
+	acted := submitted || len(directAsks) > 0
+	// Only a full tick that ends here without acting becomes the reuse point.
+	h.loopSkip.valid = h.loopSkip.valid && skip && !acted
 	if err != nil {
 		return result, err
 	}
 	// A remote probe may have overlapped a placement/move/delete. Never use
 	// its captured intent after that local intent has changed.
 	if !reflect.DeepEqual(placements, h.readyPlacements(stores.Placements.ListPlacements())) {
+		h.loopSkip.valid = false
 		return result, nil
 	}
-	verified = h.verifyPlacements(placements, stores.Nodes.ListNodes())
 	result.PromotionProbes += probeCount
 	result.PromotionBlocked += blockedCount
+	if skip && !acted {
+		if again, _ := h.productLoopInputsNow(stores); again == start {
+			return result, nil
+		}
+	}
+	// A skipped tick whose gate acted, or whose inputs moved while the gate
+	// ran unlocked, runs the rest in full; so does the next.
+	verified = h.verifyPlacements(placements, stores.Nodes.ListNodes())
 	if submitted {
 		result.PublishedAsks++
 	}
@@ -181,6 +214,19 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 			}
 			result.PublishedAsks++
 		}
+	}
+	if skip {
+		return result, nil
+	}
+	end, _ := h.productLoopInputsNow(stores)
+	if shadow {
+		h.shadowCompare(start, end, result, verified)
+	}
+	// An unverified placement is no reason to run again: it becomes verified
+	// only through a counted input, and a verified one stops being so through
+	// a counted input or a deadline; the cached verified set keeps it as is.
+	if countable && start == end && !acted && result.PublishedAsks == 0 && !reconcileFailed {
+		h.loopSkip = productLoopSkip{valid: true, key: end, placements: placements, verified: verified, pruneAt: h.productLoopPruneAt(end, stores.Nodes.ListNodes()), lastFull: now}
 	}
 	return result, nil
 }
@@ -546,9 +592,10 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 // floor was fenced by a newer decision), from the reference store, on a
 // valid epoch table: a lagging replica counts, since it may be the only
 // holder of an acknowledged write. At least unknownFrontierSurvivorsNeeded
-// must count. The target holds the highest counted end and is ready; when
-// only a replica that is not ready holds it, nothing is promoted (a lower
-// ready one would drop what only that replica has) and the volume waits.
+// must count. The target holds the best counted log position (the data
+// epoch at its end, then the end; logPosition) and is ready; when only a
+// replica that is not ready holds it, nothing is promoted (a lower ready one
+// would drop what only that replica has) and the volume waits.
 func (h *Host) fencedDecision(volumeID string, current authority.AuthorityBasis, plain PromotionProbeResult, peerCount int) (PromotionProbeResult, map[string]bool) {
 	h.promotionMu.RLock()
 	prober := h.promotionProber
@@ -575,13 +622,15 @@ func (h *Host) fencedDecision(volumeID string, current authority.AuthorityBasis,
 	fenced.AckProfile, fenced.SyncAckLSN, fenced.SyncAckKnown = plain.AckProfile, plain.SyncAckLSN, plain.SyncAckKnown
 	fenced.CurrentKnown, fenced.Current = plain.CurrentKnown, plain.Current
 	counted := map[string]bool{}
-	var highest uint64
+	// The target is the best (data epoch, end) pair among the counted
+	// answers: a later epoch outranks a longer log of an earlier one.
+	var best logPosition
 	for i := range fenced.Candidates {
 		c := &fenced.Candidates[i]
 		if c.ReplicaID != "" && countsInFence(*c, fenced.FencedEpoch) {
 			counted[c.ReplicaID] = true
-			if c.DurableLSN > highest {
-				highest = c.DurableLSN
+			if p := positionOf(*c); best.before(p) {
+				best = p
 			}
 		} else {
 			c.Ready = false
@@ -594,22 +643,37 @@ func (h *Host) fencedDecision(volumeID string, current authority.AuthorityBasis,
 	allowed := map[string]bool{}
 	var holders []string
 	for _, c := range fenced.Candidates {
-		if !counted[c.ReplicaID] || c.DurableLSN != highest {
+		if !counted[c.ReplicaID] || positionOf(c) != best {
 			continue
 		}
 		holders = append(holders, c.ReplicaID)
-		// highest == 0: N-K+1 fenced answers intersect every acknowledgement
+		// best.lsn == 0: N-K+1 fenced answers intersect every acknowledgement
 		// set and none holds an entry, so nothing was ever acknowledged (an
 		// empty volume whose primary was lost): a ready survivor may take it.
-		if c.Ready && (fenced.SyncAckLSN == 0 || c.DurableLSN >= fenced.SyncAckLSN) && (c.DurableLSN > 0 || highest == 0) {
+		if c.Ready && (fenced.SyncAckLSN == 0 || c.DurableLSN >= fenced.SyncAckLSN) && (c.DurableLSN > 0 || best.lsn == 0) {
 			allowed[c.ReplicaID] = true
 		}
 	}
 	if len(allowed) == 0 {
-		h.log.Printf("blockmaster: promotion gate volume=%s fencing round at %d: the highest fenced end %d is held by %v, none ready; waiting for it", volumeID, fenced.FencedEpoch, highest, holders)
-		h.recordVolumeWaitingEvent(volumeID, ops.ReasonHighestEndNotReady, fmt.Sprintf("the highest fenced end %d is held by %v, not ready for primary", highest, holders))
+		h.log.Printf("blockmaster: promotion gate volume=%s fencing round at %d: the highest fenced end %d (data epoch %d) is held by %v, none ready; waiting for it", volumeID, fenced.FencedEpoch, best.lsn, best.epoch, holders)
+		h.recordVolumeWaitingEvent(volumeID, ops.ReasonHighestEndNotReady, fmt.Sprintf("the highest fenced end %d (data epoch %d) is held by %v, not ready for primary", best.lsn, best.epoch, holders))
 	}
 	return fenced, allowed
+}
+
+// logPosition orders survivors' logs as Raft does: by the data epoch of the
+// last entry (the epoch-table row at the end), then by the end. One primary
+// writes each epoch, so equal positions hold the same log; an earlier
+// epoch's longer tail never outranks a later epoch's entry.
+type logPosition struct{ epoch, lsn uint64 }
+
+func positionOf(c PromotionCandidateEvidence) logPosition {
+	return logPosition{epoch: c.LastDataEpoch, lsn: c.DurableLSN}
+}
+
+// before reports whether p sorts before q.
+func (p logPosition) before(q logPosition) bool {
+	return p.epoch < q.epoch || (p.epoch == q.epoch && p.lsn < q.lsn)
 }
 
 // countsInFence: a fencing round's answer counts when it made the round's
@@ -1140,8 +1204,8 @@ func (h *Host) freshPromotionPeers(volumeID string, peers []authority.ReplicaCan
 // primary's local sync and K peer acks, K = peerCount for sync_all and
 // K = (peerCount+1)/2 for sync_quorum. An acknowledged write therefore lives
 // on at least K of the peerCount peers, so any peerCount-K+1 peers include at
-// least one of them, and the highest durable frontier among those peers
-// covers every acknowledged write. With fewer, an acknowledged write may
+// least one of them, and the best log position among those peers
+// (logPosition) covers every acknowledged write. With fewer, an acknowledged write may
 // live only on the peers that were not seen. RF3 sync_quorum: 2 of 2;
 // RF3 sync_all: 1 of 2.
 func unknownFrontierSurvivorsNeeded(ackProfile string, peerCount int) int {
@@ -1164,7 +1228,7 @@ func unknownFrontierSurvivorsNeeded(ackProfile string, peerCount int) int {
 // (ready implies a known durable frontier) and be fresh; otherwise nothing
 // is allowed. An unknown frontier is never read as zero. best_effort keeps
 // its rule: no required frontier can be covered, so a nonzero one refuses,
-// and otherwise the highest durable ready candidate is allowed.
+// and otherwise the ready candidate with the best log position is allowed.
 func promotionAllowedReplicas(result PromotionProbeResult, ok bool, peerCount int, freshPeers map[string]bool) map[string]bool {
 	allowed := map[string]bool{}
 	if !ok || !isKnownAckProfile(result.AckProfile) {
@@ -1189,7 +1253,7 @@ func promotionAllowedReplicas(result PromotionProbeResult, ok bool, peerCount in
 			return allowed
 		}
 	}
-	var bestLSN uint64
+	var best logPosition
 	for _, candidate := range result.Candidates {
 		if candidate.ReplicaID == "" || !candidate.Ready {
 			continue
@@ -1200,12 +1264,11 @@ func promotionAllowedReplicas(result PromotionProbeResult, ok bool, peerCount in
 		if result.SyncAckLSN == 0 && candidate.DurableLSN == 0 {
 			continue
 		}
-		if candidate.DurableLSN > bestLSN {
-			bestLSN = candidate.DurableLSN
+		if p := positionOf(candidate); len(allowed) == 0 || best.before(p) {
+			best = p
 			allowed = map[string]bool{candidate.ReplicaID: true}
 			continue
-		}
-		if candidate.DurableLSN == bestLSN {
+		} else if p == best {
 			allowed[candidate.ReplicaID] = true
 		}
 	}
@@ -1228,21 +1291,21 @@ func promotionEvidenceFor(result PromotionProbeResult, replicaID string) adapter
 }
 
 func chooseAllowedPromotionTarget(vol authority.VolumeTopologySnapshot, result PromotionProbeResult, allowed map[string]bool) (authority.ReplicaCandidate, bool) {
-	durable := map[string]uint64{}
+	pos := map[string]logPosition{}
 	for _, candidate := range result.Candidates {
-		durable[candidate.ReplicaID] = candidate.DurableLSN
+		pos[candidate.ReplicaID] = positionOf(candidate)
 	}
 	var best authority.ReplicaCandidate
-	var bestLSN uint64
+	var bestPos logPosition
 	ok := false
 	for _, slot := range vol.Slots {
 		if !allowed[slot.ReplicaID] {
 			continue
 		}
-		lsn := durable[slot.ReplicaID]
-		if !ok || lsn > bestLSN || (lsn == bestLSN && slot.ReplicaID < best.ReplicaID) {
+		p := pos[slot.ReplicaID]
+		if !ok || bestPos.before(p) || (p == bestPos && slot.ReplicaID < best.ReplicaID) {
 			best = slot
-			bestLSN = lsn
+			bestPos = p
 			ok = true
 		}
 	}

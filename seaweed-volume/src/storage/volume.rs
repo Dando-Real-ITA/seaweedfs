@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error, info, warn};
 
+use crate::storage::dat_read_mode::{DatReader, dat_read_mode};
 use crate::storage::disk_location::is_read_only_mount;
 use crate::storage::idx;
 use crate::storage::io::read_exact_at;
@@ -28,6 +29,7 @@ use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
 use crate::storage::needle_map::{CompactNeedleMap, NeedleMap, NeedleMapKind, RedbNeedleMap};
+use crate::storage::page_cache::{self, ReadCacheDropper, WriteCacheDropper};
 use crate::storage::super_block::{ReplicaPlacement, SUPER_BLOCK_SIZE, SuperBlock};
 use crate::storage::types::*;
 use crate::storage::volume_open::open_volume_file;
@@ -688,6 +690,13 @@ pub(crate) mod needle_write_hook {
 /// without loading the entire payload into memory.
 pub(crate) enum NeedleStreamSource {
     Local(File),
+    /// A volume's `.dat` read in its `-dat.readMode`; `read_only` is the
+    /// volume state when the stream began.
+    Dat {
+        file: File,
+        reader: Arc<DatReader>,
+        read_only: bool,
+    },
     Remote(RemoteDatFile),
 }
 
@@ -695,6 +704,11 @@ impl NeedleStreamSource {
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         match self {
             NeedleStreamSource::Local(file) => read_exact_at(file, buf, offset),
+            NeedleStreamSource::Dat {
+                file,
+                reader,
+                read_only,
+            } => reader.read_exact_at(file, buf, offset, *read_only),
             NeedleStreamSource::Remote(remote) => remote.read_exact_at(buf, offset),
         }
     }
@@ -1103,6 +1117,7 @@ pub(crate) struct CompactionJob {
     cpx_path: String,
     version: Version,
     super_block: SuperBlock,
+    preallocate: u64,
     io_errors: Arc<IoErrorTracker>,
     _claim: CompactionClaim,
 }
@@ -1121,14 +1136,33 @@ impl CompactionJob {
         new_sb.compaction_revision += 1;
         let sb_bytes = new_sb.to_bytes();
 
+        let (entries, snapshot) = self.live_entries()?;
+        let live: u64 = entries
+            .iter()
+            .map(|&(_, _, size)| get_actual_size(size, version) as u64)
+            .sum();
+
         let mut dst = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(cpd_path)?;
+        let reserved = self.preallocate.max(sb_bytes.len() as u64 + live);
+        preallocate_file(&dst, reserved);
         dst.write_all(&sb_bytes)?;
         let mut new_offset = sb_bytes.len() as i64;
+        let mut dst_cache =
+            WriteCacheDropper::new(Some(&dst), page_cache::OP_VACUUM, new_offset as u64);
+        // A fresh open, read in .dat order.
+        let mut src_cache = ReadCacheDropper::new(
+            match &self.src_dat {
+                NeedleStreamSource::Local(f) => Some(f),
+                _ => None,
+            },
+            page_cache::OP_VACUUM,
+            true,
+        );
 
         // Build new index in memory
         let mut new_nm = CompactNeedleMap::new();
@@ -1136,8 +1170,6 @@ impl CompactionJob {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-
-        let (entries, snapshot) = self.live_entries()?;
 
         let mut copied = LiveTally::default();
         let mut expired = LiveTally::default();
@@ -1164,6 +1196,10 @@ impl CompactionJob {
                 offset.to_actual_offset(),
                 size,
                 version,
+            );
+            src_cache.done(
+                offset.to_actual_offset() as u64,
+                get_actual_size(size, version) as u64,
             );
             if let Err(e) = read {
                 // Record EIO for health monitoring (parity with Go's checkReadWriteError).
@@ -1210,6 +1246,7 @@ impl CompactionJob {
             // Write needle to destination
             let bytes = n.write_bytes(version);
             dst.write_all(&bytes)?;
+            dst_cache.wrote(bytes.len() as u64);
 
             // Update new index
             new_nm.put(id, Offset::from_actual_offset(new_offset), n.size)?;
@@ -1233,7 +1270,11 @@ impl CompactionJob {
             );
         }
 
+        // The reservation counted needles the copy then skipped as expired or unreadable.
+        trim_preallocation(&dst, self.preallocate, reserved);
         dst.sync_all()?;
+        drop(dst_cache);
+        drop(src_cache);
 
         let dst_dat_size = dst.metadata()?.len();
         if let Err(msg) = check_compacted_against_snapshot(
@@ -1713,6 +1754,8 @@ fn read_remote_super_block(
 /// `*_io` or `*_locked` and must never re-lock `self.io`.
 pub(crate) struct VolumeIo {
     dat_file: Option<File>,
+    /// How `dat_file` is read, per `-dat.readMode`; replaced with it.
+    dat_reader: Option<Arc<DatReader>>,
     remote_dat_file: Option<RemoteDatFile>,
     nm: Option<NeedleMap>,
     /// Make the next .dat or .idx flush fail, so tests can exercise the durable
@@ -1904,6 +1947,7 @@ impl Volume {
             collection: collection.to_string(),
             io: RwLock::new(VolumeIo {
                 dat_file: None,
+                dat_reader: None,
                 remote_dat_file: None,
                 nm: None,
                 #[cfg(test)]
@@ -1966,6 +2010,7 @@ impl Volume {
             collection: collection.to_string(),
             io: RwLock::new(VolumeIo {
                 dat_file: None,
+                dat_reader: None,
                 remote_dat_file: None,
                 nm: None,
                 #[cfg(test)]
@@ -2229,9 +2274,7 @@ impl Volume {
                 OpenOptions::new().read(true).write(true).create(true),
                 &dat_path,
             )?;
-            if preallocate > 0 {
-                preallocate_file(&file, preallocate);
-            }
+            preallocate_file(&file, preallocate);
             io.dat_file = Some(file);
         } else {
             return Err(VolumeError::Io(io::Error::new(
@@ -2240,6 +2283,10 @@ impl Volume {
             )));
         }
 
+        io.dat_reader = io
+            .dat_file
+            .as_ref()
+            .map(|f| Arc::new(DatReader::open(f, &dat_path, dat_read_mode())));
         let mut remote_super_block_failed = false;
         if already_has_super_block {
             match self.read_super_block(io) {
@@ -2258,11 +2305,7 @@ impl Volume {
                         "failed to read remote super block during load"
                     );
                     remote_super_block_failed = true;
-                    let replication = self.volume_info.read().unwrap().replication.clone();
-                    if !replication.is_empty() {
-                        self.super_block.write().unwrap().replica_placement =
-                            ReplicaPlacement::from_string(&replication)?;
-                    }
+                    self.apply_vif_replication(false)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -2709,6 +2752,7 @@ impl Volume {
         };
 
         io.dat_file = None;
+        io.dat_reader = None;
         io.remote_dat_file = Some(RemoteDatFile {
             backend,
             key: storage_key,
@@ -2728,7 +2772,10 @@ impl Volume {
         offset: u64,
     ) -> Result<(), VolumeError> {
         if let Some(dat_file) = io.dat_file.as_ref() {
-            read_exact_at(dat_file, buf, offset)?;
+            match io.dat_reader.as_ref() {
+                Some(r) => r.read_exact_at(dat_file, buf, offset, self.is_read_only())?,
+                None => read_exact_at(dat_file, buf, offset)?,
+            }
             Ok(())
         } else if let Some(remote_dat_file) = io.remote_dat_file.as_ref() {
             remote_dat_file.read_exact_at(buf, offset)?;
@@ -2808,13 +2855,46 @@ impl Volume {
 
         *self.super_block.write().unwrap() = SuperBlock::from_bytes(&full_buf)?;
 
-        // Match Go: if volumeInfo.Replication is set, override super block's ReplicaPlacement
-        let replication = self.volume_info.read().unwrap().replication.clone();
-        if !replication.is_empty() {
-            let rp = ReplicaPlacement::from_string(&replication)?;
-            self.super_block.write().unwrap().replica_placement = rp;
-        }
+        self.apply_vif_replication(true)
+    }
 
+    /// A .vif replication string overrides the superblock's placement. Older
+    /// releases saved strings the parser now refuses: past three characters only
+    /// the first three counted, and anything else leaves the superblock's
+    /// placement in place, or fails the load when no superblock was read.
+    fn apply_vif_replication(&self, super_block_read: bool) -> Result<(), VolumeError> {
+        let stored = self.volume_info.read().unwrap().replication.clone();
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let mut parsed = ReplicaPlacement::from_string(&stored);
+        if parsed.is_err()
+            && stored.len() > 3
+            && let Some(legacy) = stored
+                .get(..3)
+                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| ReplicaPlacement::from_string(p).ok())
+        {
+            warn!(
+                volume_id = self.id.0,
+                "replication {:?} in .vif is too long, using {} as older releases did",
+                stored,
+                legacy
+            );
+            parsed = Ok(legacy);
+        }
+        let mut sb = self.super_block.write().unwrap();
+        match parsed {
+            Ok(rp) => sb.replica_placement = rp,
+            Err(e) if !super_block_read => return Err(e.into()),
+            Err(e) => warn!(
+                volume_id = self.id.0,
+                "ignoring replication {:?} in .vif: {}; keeping {} from the superblock",
+                stored,
+                e,
+                sb.replica_placement
+            ),
+        }
         Ok(())
     }
 
@@ -3187,10 +3267,18 @@ impl Volume {
             // `seek_read`, which moves it under a concurrent append. Opened
             // while the caller's io guard excludes a vacuum swap, the path
             // names the inode `dat_file` holds.
-            Ok(NeedleStreamSource::Local(open_volume_file(
-                OpenOptions::new().read(true),
-                self.file_name(".dat"),
-            )?))
+            let file = open_volume_file(OpenOptions::new().read(true), self.file_name(".dat"))?;
+            Ok(match io.dat_reader.clone() {
+                Some(reader) => {
+                    reader.prepare(&file);
+                    NeedleStreamSource::Dat {
+                        file,
+                        reader,
+                        read_only: self.is_read_only(),
+                    }
+                }
+                None => NeedleStreamSource::Local(file),
+            })
         } else if let Some(remote) = io.remote_dat_file.clone() {
             Ok(NeedleStreamSource::Remote(remote))
         } else {
@@ -3895,6 +3983,8 @@ impl Volume {
         n: &mut Needle,
     ) -> Result<(u64, Size, i64), VolumeError> {
         let version = self.version();
+        needle::check_needle_record_size(n, version)
+            .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
         let bytes = n.write_bytes(version);
         let actual_size = bytes.len() as i64;
 
@@ -4840,6 +4930,7 @@ impl Volume {
 
         let mut count: u64 = 0;
         let mut total_read: i64 = 0;
+        let mut cache = ReadCacheDropper::new(io.dat_file.as_ref(), page_cache::OP_SCRUB, false);
         let walk =
             crate::storage::idx::walk_index_file(&mut idx_file, 0, |needle_id, offset, size| {
                 count += 1;
@@ -4865,13 +4956,18 @@ impl Volume {
                     ..Needle::default()
                 };
                 let mut read_option = ReadOption::default();
-                if let Err(e) = self.read_needle_data_at_unlocked(
+                let read = self.read_needle_data_at_unlocked(
                     &io,
                     &mut n,
                     actual_offset,
                     on_disk_size,
                     &mut read_option,
-                ) {
+                );
+                cache.done(
+                    actual_offset as u64,
+                    get_actual_size(on_disk_size, version) as u64,
+                );
+                if let Err(e) = read {
                     broken.push(format!(
                         "failed to read needle {} on volume {}: {}",
                         needle_id.0, self.id.0, e
@@ -4888,6 +4984,7 @@ impl Volume {
                 }
                 Ok(())
             });
+        drop(cache);
         if let Err(e) = walk {
             broken.push(format!("walk index file: {}", e));
         }
@@ -5021,6 +5118,11 @@ impl Volume {
             // A detached handle must not write .vif for its replacement.
             return Err(VolumeError::NotFound);
         }
+        if can_delete && !persist && self.no_write_flags().0 {
+            // a transient canDelete mark (the master's quarantine) must not
+            // relax a strict freeze, such as an encode's, that it raced
+            return Ok(());
+        }
         if can_delete && !self.has_remote_file() {
             // deletes append tombstones to .idx; a read-only boot attached no writer
             // Go's reopenIdxForWrite holds dataFileAccessLock: the idx swap must
@@ -5086,13 +5188,19 @@ impl Volume {
     /// silently skip the on-disk append and only mutate in-memory state —
     /// surviving until the next restart, then vanishing. Re-attach a writer
     /// here so writes persist again.
-    pub fn set_writable(&self) -> Result<(), VolumeError> {
+    ///
+    /// With `only_can_delete` a mark that refuses deletes too stays, and the
+    /// result is false.
+    pub fn set_writable(&self, only_can_delete: bool) -> Result<bool, VolumeError> {
         if let Some(e) = self.unavailable_error() {
             return Err(e);
         }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
         let (was_no_write_or_delete, was_no_write_can_delete) = self.no_write_flags();
+        if only_can_delete && was_no_write_or_delete {
+            return Ok(false);
+        }
         // A remote-tiered volume keeps the delete-only mode a load derives: its
         // .dat cannot take appends, so "writable" resolves to can-delete rather
         // than advertising writable with no local data file.
@@ -5126,7 +5234,7 @@ impl Volume {
             return Err(e);
         }
         self.reset_io_error_state();
-        Ok(())
+        Ok(true)
     }
 
     /// The steps that must all succeed before a volume can be left marked
@@ -5293,6 +5401,11 @@ impl Volume {
         let file = open_volume_file(OpenOptions::new().read(true).write(true), self.dat_path())?;
         let mut io = self.io.write().unwrap();
         io.remote_dat_file = None;
+        io.dat_reader = Some(Arc::new(DatReader::open(
+            &file,
+            &self.dat_path(),
+            dat_read_mode(),
+        )));
         io.dat_file = Some(file);
         Ok(())
     }
@@ -5425,10 +5538,7 @@ impl Volume {
             VifVolumeInfo::from_pb(&vi)
         };
 
-        let content = serde_json::to_string_pretty(&vif)
-            .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?;
-        fs::write(&vif_path, content)?;
-        Ok(())
+        crate::storage::store::save_vif_volume_info(&vif_path, &vif)
     }
 
     /// Save full VolumeInfo to .vif file (for tiered storage).
@@ -5449,18 +5559,7 @@ impl Volume {
             }
             VifVolumeInfo::from_pb(&vi)
         };
-        let content = serde_json::to_string_pretty(&vif)
-            .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?;
-        // fsync the .vif so a tiered volume's remote reference is durable before the
-        // caller acts on it, e.g. deletes the remote object (matches Go util.WriteFile).
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.vif_path())?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
+        crate::storage::store::save_vif_volume_info(&self.vif_path(), &vif)
     }
 
     /// Get the remote storage backend name and key from this volume .vif.
@@ -6187,14 +6286,14 @@ impl Volume {
     /// Call `commit_compact()` after to swap the files.
     pub fn compact_by_index<F>(
         &self,
-        _preallocate: u64,
+        preallocate: u64,
         _max_bytes_per_second: i64,
         progress_fn: F,
     ) -> Result<(), VolumeError>
     where
         F: Fn(i64) -> bool,
     {
-        match self.begin_compact_by_index()? {
+        match self.begin_compact_by_index(preallocate)? {
             Some(job) => job.run(progress_fn),
             None => Err(self.compacting_error()),
         }
@@ -6203,7 +6302,10 @@ impl Volume {
     /// Claim the compaction, record the `makeup_diff` watermark, and open the
     /// sources the copy reads, so the caller can run the copy after dropping
     /// its store guard. `None` means a compaction is already running.
-    pub(crate) fn begin_compact_by_index(&self) -> Result<Option<CompactionJob>, VolumeError> {
+    pub(crate) fn begin_compact_by_index(
+        &self,
+        preallocate: u64,
+    ) -> Result<Option<CompactionJob>, VolumeError> {
         let Some(claim) = CompactionClaim::try_claim(&self.is_compacting) else {
             return Ok(None);
         };
@@ -6259,6 +6361,7 @@ impl Volume {
             cpx_path: self.file_name(".cpx"),
             version: self.version(),
             super_block: old_super_block,
+            preallocate,
             io_errors: self.io_errors.clone(),
             _claim: claim,
         }))
@@ -6346,6 +6449,7 @@ impl Volume {
                 let _ = dat_file.sync_all();
             }
             io.dat_file = None;
+            io.dat_reader = None;
             io.remote_dat_file = None;
             vacuum_record
         };
@@ -6430,7 +6534,7 @@ impl Volume {
             .open(&marker_path)?;
         f.sync_all()?;
         drop(f);
-        fsync_dir(&marker_path)?;
+        fsync_dir_if_openable(&marker_path)?;
         Ok(())
     }
 
@@ -6489,9 +6593,9 @@ impl Volume {
             fs::rename(self.file_name(".cpx"), &idx_path)?;
         }
         if cpd_exists || cpx_exists {
-            fsync_dir(&dat_path)?;
+            fsync_dir_if_openable(&dat_path)?;
             if self.dir != *self.dir_idx.read().unwrap() {
-                fsync_dir(&idx_path)?;
+                fsync_dir_if_openable(&idx_path)?;
             }
             let _ = fs::remove_dir_all(self.file_name(".ldb"));
             let _ = fs::remove_file(self.file_name(".rdb"));
@@ -6505,7 +6609,7 @@ impl Volume {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        fsync_dir(&marker_path)?;
+        fsync_dir_if_openable(&marker_path)?;
         Ok(())
     }
 
@@ -6755,6 +6859,7 @@ impl Volume {
             true
         };
         io.dat_file = None;
+        io.dat_reader = None;
         io.remote_dat_file = None;
         // When the .dat flushed, checkpoint the index so the next load starts
         // from the recorded .idx size. When it did not, skip the checkpoint:
@@ -6901,8 +7006,15 @@ impl Volume {
         // regular volume does not strip the EC volume's info file.
         let keep_vif = self.shares_vif_with_ec_volume();
         self.close_locked();
-        remove_volume_files(&self.data_file_name(), keep_vif);
-        remove_volume_files(&self.index_file_name(), keep_vif);
+        let removed = remove_volume_files(&self.data_file_name(), keep_vif)
+            .and_then(|()| remove_volume_files(&self.index_file_name(), keep_vif));
+        if let Err(e) = removed {
+            // What is left can load again on restart, so the volume stays
+            // registered: closed, refusing I/O, and open to a retried delete.
+            self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+            self.io_unavailable.set(e.to_string());
+            return Err(VolumeError::Io(e));
+        }
         Ok(())
     }
 
@@ -7111,19 +7223,23 @@ fn rename_or_copy(src: &str, dst: &str) -> io::Result<()> {
         Err(e) if e.raw_os_error() != Some(libc::EXDEV) => return Err(e),
         Err(_) => {}
     }
-    fs::copy(src, dst)?;
-    // fsync the destination before dropping the source, matching Go's out.Sync().
-    if let Err(e) = OpenOptions::new()
-        .write(true)
-        .open(dst)
+    // Copy under a temp name so a crash never leaves a partial dst. Any
+    // failure also drops an older dst, so only src remains.
+    let tmp = format!("{}.tmp", dst);
+    let moved = fs::copy(src, &tmp)
+        .and_then(|_| OpenOptions::new().write(true).open(&tmp))
         .and_then(|f| f.sync_all())
-    {
-        let _ = fs::remove_file(dst);
-        return Err(e);
-    }
-    if let Err(e) = fs::remove_file(src) {
-        let _ = fs::remove_file(dst);
-        return Err(e);
+        .and_then(|()| fs::rename(&tmp, dst))
+        .and_then(|()| fsync_dir(dst))
+        .and_then(|()| fs::remove_file(src));
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&tmp);
+        return match fs::remove_file(dst) {
+            Err(rm) if rm.kind() != io::ErrorKind::NotFound => {
+                Err(io::Error::new(e.kind(), format!("{e}; remove {dst}: {rm}")))
+            }
+            _ => Err(e),
+        };
     }
     Ok(())
 }
@@ -7137,14 +7253,30 @@ fn get_append_at_ns(last: u64) -> u64 {
     if now <= last { last + 1 } else { now }
 }
 
-/// Remove all files associated with a volume.
-/// .dat/.idx removals log at info level so destructive calls are traceable.
-/// fsync the parent directory of `path` so a rename/create/unlink inside it is
-/// durable, propagating a sync failure so the commit path can abort rather than
-/// proceed with an undurable rename or marker. A path with no openable parent is
-/// tolerated; directory fsync is unsupported on Windows, so it is a no-op there
-/// (matching the Go fsyncDir helper, which skips it too).
+/// fsync the directory holding `path` so a rename, create or unlink in it is
+/// durable. A directory that cannot be opened is an error: a rename needs only
+/// write and search permission, so it can succeed where the open fails. A
+/// no-op on Windows, like Go's `util.FsyncDir`.
 pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = match Path::new(path).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        File::open(dir)?.sync_all()
+    }
+}
+
+/// `fsync_dir` that skips a directory it cannot open, like Go's storage
+/// `fsyncDir`: the compaction commit calls it after closing the needle map,
+/// and failing there would leave the volume without its files.
+pub(crate) fn fsync_dir_if_openable(path: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
         let _ = path;
@@ -7161,7 +7293,13 @@ pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
     }
 }
 
-pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) {
+/// Remove all files associated with a volume, stopping at the first .dat,
+/// .idx or .vif that cannot be removed: a reload finds a volume by those, and
+/// stopping in order leaves either the whole volume or no .dat, never a .dat
+/// stripped of its index. The other files are derived or temporary, so a
+/// failed removal there is ignored.
+/// .dat/.idx removals log at info level so destructive calls are traceable.
+pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) -> io::Result<()> {
     for ext in &[
         ".dat",
         ".idx",
@@ -7179,13 +7317,27 @@ pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) {
         }
         let path = format!("{}{}", base, ext);
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let existed = fs::remove_file(&path).is_ok();
-        if existed && (*ext == ".dat" || *ext == ".idx") {
-            tracing::info!("removed volume file {} (size={})", path, size);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if *ext == ".dat" || *ext == ".idx" {
+                    tracing::info!("removed volume file {} (size={})", path, size);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::info!("failed to remove volume file {}: {}", path, e);
+                if matches!(*ext, ".dat" | ".idx" | ".vif") {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("remove volume file {path}: {e}"),
+                    ));
+                }
+            }
         }
     }
     // leveldb uses a directory
     let _ = fs::remove_dir_all(format!("{}.ldb", base));
+    Ok(())
 }
 
 // ============================================================================
@@ -7269,13 +7421,37 @@ pub fn scan_volume_file(
 /// is a no-op, so a create must not be charged for space it will not reserve.
 pub(crate) const PREALLOCATE_SUPPORTED: bool = cfg!(target_os = "linux");
 
-/// Reserve disk blocks for a file without changing its visible size.
-/// On Linux, uses `fallocate(FALLOC_FL_KEEP_SIZE)` to actually reserve blocks.
-/// On other platforms, this is a no-op.
+#[cfg(target_os = "linux")]
+pub(crate) const DAT_LAYOUT_OP_PREALLOC: &str = "prealloc";
+#[cfg(target_os = "linux")]
+pub(crate) const DAT_LAYOUT_OP_EXTENT_HINT: &str = "extent_hint";
+
+#[cfg(target_os = "linux")]
+/// The XFS extent size hint set on each new .dat, so volumes growing side by
+/// side on one disk do not interleave their extents.
+pub(crate) const EXTENT_SIZE_HINT: u32 = 64 << 20;
+
+/// Lay out a new, empty .dat: set the XFS extent size hint, then reserve
+/// `size` bytes without changing its visible size. Failures only log and
+/// count. Off Linux this is a no-op.
 pub(crate) fn preallocate_file(file: &File, size: u64) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
+        static HINT_WARNED: AtomicBool = AtomicBool::new(false);
+        if let Err(e) = set_extent_size_hint(file) {
+            crate::metrics::DAT_LAYOUT_FAILURES
+                .with_label_values(&[DAT_LAYOUT_OP_EXTENT_HINT])
+                .inc();
+            if !HINT_WARNED.swap(true, Ordering::Relaxed) {
+                warn!(error = %e, "set extent size hint");
+            } else {
+                debug!(error = %e, "set extent size hint");
+            }
+        }
+        if size == 0 {
+            return;
+        }
         let fd = file.as_raw_fd();
         // FALLOC_FL_KEEP_SIZE = 1: allocate blocks without changing file size.
         //
@@ -7287,6 +7463,9 @@ pub(crate) fn preallocate_file(file: &File, size: u64) {
         if ret == 0 {
             tracing::info!(bytes = size, "preallocated disk space");
         } else {
+            crate::metrics::DAT_LAYOUT_FAILURES
+                .with_label_values(&[DAT_LAYOUT_OP_PREALLOC])
+                .inc();
             tracing::warn!(
                 bytes = size,
                 error = %io::Error::last_os_error(),
@@ -7299,6 +7478,121 @@ pub(crate) fn preallocate_file(file: &File, size: u64) {
         let _ = (file, size);
         tracing::debug!(bytes = size, "preallocation not supported on this platform");
     }
+}
+
+/// Frees what `preallocate_file` reserved past the end of a file that came out
+/// shorter than `reserved`, keeping at least `keep` bytes.
+pub(crate) fn trim_preallocation(file: &File, keep: u64, reserved: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let size = meta.len();
+        if size.max(keep) >= reserved {
+            return;
+        }
+        // Truncating to the current size frees blocks past EOF; ext4 ignores
+        // a hole punched there.
+        let mut res = file.set_len(size);
+        if res.is_ok() && keep > size {
+            // SAFETY: `fd` is borrowed from the live `&File`; the rest are scalars.
+            let ret = unsafe {
+                libc::fallocate(
+                    file.as_raw_fd(),
+                    libc::FALLOC_FL_KEEP_SIZE,
+                    0,
+                    keep as libc::off_t,
+                )
+            };
+            if ret != 0 {
+                res = Err(io::Error::last_os_error());
+            }
+        }
+        if let Err(e) = res {
+            crate::metrics::DAT_LAYOUT_FAILURES
+                .with_label_values(&[DAT_LAYOUT_OP_PREALLOC])
+                .inc();
+            debug!(error = %e, "trim preallocation");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, keep, reserved);
+}
+
+/// struct fsxattr from linux/fs.h.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Default)]
+struct FsXattr {
+    xflags: u32,
+    extsize: u32,
+    nextents: u32,
+    projid: u32,
+    cowextsize: u32,
+    pad: [u8; 8],
+}
+
+#[cfg(target_os = "linux")]
+const FS_XFLAG_EXTSIZE: u32 = 0x0000_0800;
+
+// _IOR('X', 31, struct fsxattr) and _IOW('X', 32, struct fsxattr).
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc64"
+    ))
+))]
+const FS_IOC_FSXATTR: (u32, u32) = (0x801c_581f, 0x401c_5820);
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc64"
+    )
+))]
+const FS_IOC_FSXATTR: (u32, u32) = (0x401c_581f, 0x801c_5820);
+
+#[cfg(target_os = "linux")]
+fn fsxattr_ioctl(fd: libc::c_int, req: u32, attr: &mut FsXattr) -> io::Result<()> {
+    // SAFETY: `attr` is a live, exclusively borrowed struct fsxattr of the
+    // size the request encodes.
+    if unsafe { libc::ioctl(fd, req as _, attr as *mut FsXattr) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Set EXTENT_SIZE_HINT on an empty file on XFS. Other filesystems are
+/// skipped and report Ok(false).
+#[cfg(target_os = "linux")]
+pub(crate) fn set_extent_size_hint(file: &File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+    let fd = file.as_raw_fd();
+    // SAFETY: an all-zero statfs is a valid value of the plain C struct.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is borrowed from the live File and st is a valid out-parameter.
+    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.f_type as i64 != XFS_SUPER_MAGIC {
+        return Ok(false);
+    }
+    let mut attr = FsXattr::default();
+    fsxattr_ioctl(fd, FS_IOC_FSXATTR.0, &mut attr)?;
+    attr.xflags |= FS_XFLAG_EXTSIZE;
+    attr.extsize = EXTENT_SIZE_HINT;
+    fsxattr_ioctl(fd, FS_IOC_FSXATTR.1, &mut attr)?;
+    Ok(true)
 }
 
 /// Bytes the filesystem holds for the file, which exceeds its size after a
@@ -7671,6 +7965,94 @@ mod tests {
                 .filter(|&append_at_ns| append_at_ns > newest_ns)
                 .collect();
         assert_eq!(shipped.len(), 1, "the tail must ship the tombstone");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compact_preallocates_cpd() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        const PREALLOCATE: u64 = 1 << 20;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let probe = File::create(tmp.path().join("probe")).unwrap();
+        // SAFETY: fd is borrowed from the live probe File.
+        if unsafe { libc::fallocate(probe.as_raw_fd(), 1, 0, PREALLOCATE as libc::off_t) } != 0 {
+            eprintln!("fallocate unsupported here, skipping");
+            return;
+        }
+        let v = make_test_volume(dir);
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x12345678),
+            data: vec![7; 64],
+            data_size: 64,
+            ..Needle::default()
+        };
+        v.write_needle(&mut n, true, false).unwrap();
+        v.compact_by_index(PREALLOCATE, 0, |_| true).unwrap();
+        let md = fs::metadata(v.file_name(".cpd")).unwrap();
+        assert!(md.len() < PREALLOCATE, ".cpd size {}", md.len());
+        assert!(
+            md.blocks() * 512 >= PREALLOCATE,
+            "allocated {}",
+            md.blocks() * 512
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trim_preallocation_keeps_written_and_keep() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        use std::os::unix::io::AsRawFd;
+        const MIB: u64 = 1 << 20;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("1.cpd");
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        // SAFETY: an all-zero statfs is a valid value of the plain C struct.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fd is borrowed from f and st is a valid out-parameter.
+        assert_eq!(unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) }, 0);
+        // SAFETY: fd is borrowed from the live f.
+        if st.f_type as i64 == 0x5846_5342
+            || unsafe { libc::fallocate(f.as_raw_fd(), 1, 0, (8 * MIB) as libc::off_t) } != 0
+        {
+            eprintln!("XFS rounds allocation or fallocate is unsupported, skipping");
+            return;
+        }
+        f.write_all_at(&vec![0u8; MIB as usize], 0).unwrap();
+        let allocated = || fs::metadata(&path).unwrap().blocks() * 512;
+
+        trim_preallocation(&f, 3 * MIB, 8 * MIB);
+        assert!(
+            (3 * MIB..=4 * MIB).contains(&allocated()),
+            "{}",
+            allocated()
+        );
+        trim_preallocation(&f, 0, 8 * MIB);
+        assert!((MIB..=2 * MIB).contains(&allocated()), "{}", allocated());
+        assert_eq!(fs::metadata(&path).unwrap().len(), MIB);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extent_size_hint_skips_other_filesystems() {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(std::mem::size_of::<FsXattr>(), 28);
+        let tmp = TempDir::new().unwrap();
+        let f = File::create(tmp.path().join("1.dat")).unwrap();
+        // SAFETY: an all-zero statfs is a valid value of the plain C struct.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fd is borrowed from f and st is a valid out-parameter.
+        assert_eq!(unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) }, 0);
+        let applied = set_extent_size_hint(&f).unwrap();
+        assert_eq!(applied, st.f_type as i64 == 0x5846_5342);
     }
 
     #[test]
@@ -8599,7 +8981,7 @@ mod tests {
             Err(VolumeError::Unavailable(_))
         ));
         assert!(
-            v.set_writable().is_err(),
+            v.set_writable(false).is_err(),
             "a manual writable transition must not bypass quarantine"
         );
         assert!(v.unavailable_error().is_some());
@@ -10732,6 +11114,94 @@ mod tests {
         );
     }
 
+    /// A temp dir and a /dev/shm dir on another filesystem, if the host has one.
+    #[cfg(unix)]
+    fn cross_device_dirs() -> Option<(TempDir, TempDir)> {
+        let shm = tempfile::Builder::new()
+            .prefix("rename-or-copy-")
+            .tempdir_in("/dev/shm")
+            .ok()?;
+        let dir = TempDir::new().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, b"").unwrap();
+        if fs::rename(&probe, shm.path().join("probe")).is_ok() {
+            return None;
+        }
+        Some((dir, shm))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_failure_drops_dst() {
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::create_dir(shm.path().join("a.idx.tmp")).unwrap();
+
+        assert!(rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).is_err());
+
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
+        assert!(!dst.exists(), "stale dst survived a failed move");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_reports_unremovable_dst() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory permissions
+        }
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst_dir = shm.path().join("ro");
+        let dst = dst_dir.join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap_err();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            err.to_string()
+                .contains(&format!("remove {}", dst.display())),
+            "{err}"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_replaces_dst() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        let before = fs::metadata(&dst).unwrap().ino();
+
+        rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"index-bytes");
+        assert_ne!(
+            fs::metadata(&dst).unwrap().ino(),
+            before,
+            "dst rewritten in place"
+        );
+        assert!(!shm.path().join("a.idx.tmp").exists());
+    }
+
     #[test]
     fn test_relocate_index_to_moves_index_and_serves_reads() {
         let root = TempDir::new().unwrap();
@@ -11004,6 +11474,37 @@ mod tests {
         };
         assert_eq!(now.offset, stale_nv.offset);
         assert_eq!(now.size, stale_nv.size);
+    }
+
+    // Past the largest record the i32 record size wraps negative, so the needle
+    // would be acked and then read as deleted.
+    #[test]
+    fn test_write_needle_refuses_a_record_its_size_cannot_hold() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        let dat_size_before = v.dat_file_size().unwrap();
+
+        let mut fixed = NEEDLE_HEADER_SIZE + NEEDLE_CHECKSUM_SIZE;
+        if v.version() == VERSION_3 {
+            fixed += TIMESTAMP_SIZE;
+        }
+        let largest_record =
+            i32::MAX as usize - fixed - (4 + 1 + needle::LAST_MODIFIED_BYTES_LENGTH);
+        for data_size in [largest_record + 1, i32::MAX as usize] {
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x12345678),
+                data: vec![0u8; data_size],
+                data_size: data_size as u32,
+                ..Needle::default()
+            };
+            n.set_has_last_modified_date();
+            let err = v.write_needle(&mut n, true, false).unwrap_err();
+            assert!(matches!(err, VolumeError::Io(_)), "got {err:?}");
+            assert_eq!(v.dat_file_size().unwrap(), dat_size_before);
+        }
+        assert_eq!(v.file_count(), 0);
     }
 
     // A size disagreeing with the blob's own header indexes the needle at the wrong
@@ -11346,6 +11847,48 @@ mod tests {
         vacuum(&v);
         assert_eq!(v.super_block().compaction_revision, 2);
         assert_vacuum_record(&v, (9, 0), "after a vacuum past an unrecorded one");
+    }
+
+    #[test]
+    fn test_vif_saves_replace_the_file_instead_of_rewriting_it() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        v.save_vif().unwrap();
+        let vif = v.vif_path();
+        let before = format!("{}.before", vif);
+
+        let check = |key: u64, save: &dyn Fn(&Volume) -> Result<(), VolumeError>| {
+            let _ = std::fs::remove_file(&before);
+            std::fs::hard_link(&vif, &before).unwrap();
+            let old = std::fs::read(&before).unwrap();
+            v.volume_info.write().unwrap().vacuumed_max_file_key = key;
+            save(&v).unwrap();
+
+            assert_eq!(std::fs::read(&before).unwrap(), old, "key {}", key);
+            let saved = std::fs::read_to_string(&vif).unwrap();
+            let want = format!("\"vacuumedMaxFileKey\": \"{}\"", key);
+            assert!(saved.contains(&want), "{}", saved);
+        };
+        check(7, &|v| v.save_vif());
+        check(8, &|v| v.save_volume_info());
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".vif.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{:?}", leftovers);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_fsync_dir_fails_when_directory_cannot_be_opened() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("1.vif");
+        assert!(fsync_dir(file.to_str().unwrap()).is_ok());
+        let missing = tmp.path().join("gone").join("1.vif");
+        assert!(fsync_dir(missing.to_str().unwrap()).is_err());
     }
 
     #[test]
@@ -12208,7 +12751,7 @@ mod tests {
             .unwrap();
         assert!(v.is_no_write_or_delete());
 
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
 
         assert!(v.is_read_only());
         assert!(!v.no_write_flags().0);
@@ -12563,7 +13106,7 @@ mod tests {
             &VolumeSpec::default(),
         );
         let marked = loaded.map(|v| {
-            let r = v.set_writable();
+            let r = v.set_writable(false);
             (
                 v.no_write_flags().0,
                 v.is_read_only(),
@@ -12917,7 +13460,7 @@ mod tests {
             })
         })
         .unwrap();
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
 
         assert!(v.is_read_only());
         assert!(!v.no_write_flags().0);
@@ -12965,7 +13508,7 @@ mod tests {
             "read-only load should search the on-disk .sdx"
         );
 
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
         assert!(!v.is_read_only());
         assert!(
             !matches!(v.io.read().unwrap().nm, Some(NeedleMap::SortedFile(_))),
@@ -13109,7 +13652,7 @@ mod tests {
         assert!(!v.no_write_flags().1);
 
         // -writable clears the state again.
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
         assert!(!v.is_read_only());
         let mut n = Needle {
             id: NeedleId(5),
@@ -13191,6 +13734,40 @@ mod tests {
 
         let v = reopen();
         assert_eq!(counters(&v), after_deletes);
+    }
+
+    // The master's transient canDelete mark arriving after a strict freeze
+    // keeps the freeze; a persisted canDelete mark still relaxes it.
+    #[test]
+    fn test_transient_can_delete_keeps_strict_freeze() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+
+        v.set_read_only_persist(false, false).unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(v.no_write_flags(), (true, false));
+
+        v.set_read_only_persist(true, true).unwrap();
+        assert_eq!(v.no_write_flags(), (false, true));
+
+        v.set_writable(false).unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(
+            v.no_write_flags(),
+            (false, true),
+            "a transient canDelete mark still applies to a writable volume"
+        );
+
+        v.set_read_only_persist(false, false).unwrap();
+        assert!(
+            !v.set_writable(true).unwrap(),
+            "the master's quarantine lift keeps a strict freeze"
+        );
+        assert_eq!(v.no_write_flags(), (true, false));
+        v.set_read_only_persist(true, false).unwrap();
+        v.set_read_only_persist(true, true).unwrap();
+        assert!(v.set_writable(true).unwrap());
+        assert_eq!(v.no_write_flags(), (false, false));
     }
 
     // Upgrading a volume that booted plain persisted-readonly to canDelete
@@ -13321,6 +13898,57 @@ mod tests {
         // Superblock version (3) overrides the .vif version (2)
         assert_eq!(v.volume_info().version, VERSION_3.0 as u32);
         assert_eq!(v.version(), VERSION_3);
+    }
+
+    #[test]
+    fn test_vif_replication_from_older_releases_still_loads() {
+        for (stored, want) in [
+            ("0011", "001"),
+            ("00a", "010"),
+            ("0a01", "010"),
+            ("00 a", "010"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            {
+                let _v = Volume::new(
+                    dir,
+                    dir,
+                    VolumeId(1),
+                    NeedleMapKind::InMemory,
+                    &VolumeSpec {
+                        replica_placement: Some(ReplicaPlacement::from_string("010").unwrap()),
+                        ..VolumeSpec::default()
+                    },
+                )
+                .unwrap();
+            }
+            let vif = VifVolumeInfo {
+                version: Version::current().0 as u32,
+                bytes_offset: OFFSET_SIZE as u32,
+                replication: stored.to_string(),
+                ..VifVolumeInfo::default()
+            };
+            std::fs::write(
+                format!("{}/1.vif", dir),
+                serde_json::to_string_pretty(&vif).unwrap(),
+            )
+            .unwrap();
+
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec::default(),
+            )
+            .unwrap_or_else(|e| panic!("replication {stored:?} in .vif failed to load: {e}"));
+            assert_eq!(
+                v.super_block().replica_placement.to_string(),
+                want,
+                "replication {stored:?} in .vif"
+            );
+        }
     }
 
     #[test]
@@ -14042,6 +14670,51 @@ mod tests {
         assert!(v.commit_compact().is_err());
         assert!(!Path::new(&v.file_name(".cpc")).exists());
         v.write_needle(&mut needle(4), true, false).unwrap();
+        let mut n1 = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        v.read_needle(&mut n1).unwrap();
+        assert_eq!(n1.data, b"data-1");
+    }
+
+    /// A directory it may write and search but not read: the commit closes the
+    /// needle map before the marker's directory sync, so that sync must not
+    /// fail the commit and strand the volume without its files.
+    #[cfg(unix)]
+    #[test]
+    fn test_commit_compact_in_unreadable_directory_keeps_volume_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let set_mode =
+            |mode| fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o300);
+        let readable = File::open(tmp.path()).is_ok();
+        set_mode(0o755);
+        if readable {
+            // Root opens it regardless; nothing to test.
+            return;
+        }
+        let v = make_test_volume(dir);
+        let needle = |i: u64| Needle {
+            id: NeedleId(i),
+            cookie: Cookie(i as u32),
+            data: format!("data-{}", i).into_bytes(),
+            data_size: format!("data-{}", i).len() as u32,
+            ..Needle::default()
+        };
+        for i in 1..=3u64 {
+            v.write_needle(&mut needle(i), true, false).unwrap();
+        }
+        v.compact_by_index(0, 0, |_| true).unwrap();
+
+        set_mode(0o300);
+        let committed = v.commit_compact();
+        set_mode(0o755);
+
+        committed.unwrap();
+        assert!(!Path::new(&v.file_name(".cpc")).exists());
         let mut n1 = Needle {
             id: NeedleId(1),
             ..Needle::default()

@@ -43,7 +43,7 @@ func (b *MessageQueueBroker) newLeaderPartition(t topic.Topic, partition topic.P
 	if err != nil {
 		return nil, fmt.Errorf("take fence of %s %s at epoch %d: %w", t, partition, epoch, err)
 	}
-	localPartition := topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition, fence), logstore.GenMergedReadFunc(b, t, partition, b.partitionTable(t, partition)))
+	localPartition := topic.NewLocalPartition(partition, b.option.LogFlushInterval, b.genLogFlushFunc(t, partition, fence), logstore.GenMergedReadFunc(b, b.chunkLocator(), t, partition, b.partitionTable(t, partition)))
 	localPartition.Fence = fence
 	readCtx, cancelRead := context.WithTimeout(context.Background(), fenceTakeTimeout)
 	err = b.initializePartitionOffsetFromExistingData(readCtx, localPartition, t, partition)
@@ -104,6 +104,11 @@ func (b *MessageQueueBroker) takePartitionFence(ctx context.Context, t topic.Top
 			return nil, fmt.Errorf("fence %s is at epoch %d held by %s: %w", fencePath, storedEpoch, writer, errFenceLost)
 		case storedEpoch == epoch && (sealed || writer != self):
 			// this generation ended, or its follower took it over
+			if sealed || time.Since(time.Unix(current.GetAttributes().GetMtime(), 0)) >= fenceSealWait {
+				// its end may never have reached a balancer, as when the broker that
+				// ended it, or a follower that stopped renewing, went before reporting
+				b.reportGenerationEndedOnce(t, partition, epoch)
+			}
 			return nil, fmt.Errorf("fence %s epoch %d held by %s sealed %v: %w", fencePath, epoch, writer, sealed, errFenceLost)
 		case storedEpoch < epoch && !sealed && time.Since(time.Unix(current.GetAttributes().GetMtime(), 0)) < fenceSealWait:
 			return nil, fmt.Errorf("fence %s: epoch %d held by %s is still being sealed: %w", fencePath, storedEpoch, writer, errFenceLost)

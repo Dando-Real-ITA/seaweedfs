@@ -2,6 +2,7 @@ package mount
 
 import (
 	"fmt"
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"slices"
 	"sync/atomic"
 
@@ -31,12 +32,19 @@ import (
 //	linkRefresh
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
-//	                            current base; empty of failed-flush folds and sent chunks.
+//	                            current base; empty of failed-flush folds, sent chunks and sent
+//	                            entries. grew does not cross: a truncate makes the handle dirty,
+//	                            and a dirty handle does not cross (an unlinked file's never flushes).
+//	sseStage, sseWriteErr       empty: local encrypted pages and failed sequences cannot cross.
 //	dirtyMetadata, dirtyContent, pendingAppend, pendingAppendOffset
 //	                            cross, but only an unlinked file's handle may carry them set: its
 //	                            flushes are skipped, so it stays dirty for good and its entry, with
 //	                            the chunk list its uploads built, exists only in the handle.
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
+//	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
+//	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
+//	                            sender) reads as set: not known, the ordinary flush.
+//	pendingAttrs                empty: only an unlinked file's handle crosses dirty, and it never flushes.
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
@@ -57,6 +65,10 @@ func (fh *FileHandle) handoverBlocker() string {
 		return fmt.Sprintf("%s: holds a distributed lock", name)
 	case fh.dirtyPages.HasPendingUploads():
 		return fmt.Sprintf("%s: dirty pages or uploads in flight", name)
+	case fh.appendUnsettled:
+		return fmt.Sprintf("%s: an append of unknown outcome is not settled", name)
+	case fh.sseStage != nil || fh.sseWriteErr != fuse.OK:
+		return fmt.Sprintf("%s: unflushed SSE-S3 state", name)
 	case fh.isDeleted:
 		// Never published again; its dirty flags cross as they are.
 	case fh.unpublishedCreate():
@@ -65,7 +77,7 @@ func (fh *FileHandle) handoverBlocker() string {
 		return fmt.Sprintf("%s: unflushed changes", name)
 	}
 	if m := fh.sinceBase.Load(); m != nil && m.base == fh.baseEntry.Load() {
-		if len(m.folds) > 0 || m.sent.size() > 0 {
+		if len(m.folds) > 0 || m.sent.size() > 0 || len(m.sends) > 0 {
 			return fmt.Sprintf("%s: a failed flush left state over its base", name)
 		}
 	}
@@ -152,7 +164,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			SavedName:           fh.savedName,
 			IsDeleted:           fh.isDeleted,
 			DeleteEpoch:         fh.deleteEpoch,
-			IsRenamed:           fh.isRenamed,
+			IsRenamed:           fh.isRenamed.Load(),
 			NameTaken:           fh.nameTaken,
 			LinkRefresh:         fh.linkRefresh,
 			ContentType:         fh.contentType,
@@ -160,6 +172,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			DirtyContent:        fh.dirtyContent,
 			PendingAppend:       fh.pendingAppend,
 			PendingAppendOffset: fh.pendingAppendOffset,
+			AppendsOnly:         !fh.nonAppendWrite,
 		}
 		for id, appendMode := range fh.fhs {
 			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
@@ -313,11 +326,15 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	}
 	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
 	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch
-	fh.isRenamed, fh.nameTaken = rec.IsRenamed, rec.NameTaken
+	fh.isRenamed.Store(rec.IsRenamed)
+	fh.nameTaken = rec.NameTaken
 	fh.linkRefresh = rec.LinkRefresh
 	fh.contentType = rec.ContentType
 	fh.dirtyMetadata, fh.dirtyContent = rec.DirtyMetadata, rec.DirtyContent
 	fh.pendingAppend, fh.pendingAppendOffset = rec.PendingAppend, rec.PendingAppendOffset
+	// Only a positive word keeps the append path: a record without it does
+	// not say which writes were appends.
+	fh.nonAppendWrite = !rec.AppendsOnly
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
 	if wfs.option.WritebackCache {
@@ -330,6 +347,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 		fh.writebackContentError = state.(*atomic.Bool)
 	}
 	if rec.Base != nil {
+		filer_pb.AfterEntryDeserialization(rec.Base.Chunks)
 		fh.baseEntry.Store(rec.Base)
 	}
 	if rec.Mark != nil {
@@ -350,6 +368,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 // read or lseek resolves the rest (refreshChunkView), as after a failed
 // resolution.
 func (fh *FileHandle) restoreEntry(entry *filer_pb.Entry) {
+	filer_pb.AfterEntryDeserialization(entry.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
 	plain := make([]*filer_pb.FileChunk, 0, len(entry.Chunks))
 	for _, c := range entry.Chunks {

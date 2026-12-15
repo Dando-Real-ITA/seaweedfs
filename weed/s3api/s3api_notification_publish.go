@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -9,10 +10,12 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/offset"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -200,6 +203,21 @@ func (c *objectCommit) noted() (logTsNs, size int64) {
 // publisher's bound. It never fails the request: what is not acked stays
 // queued or is counted as dropped.
 func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notification.Event) {
+	s3a.publishEvents(r.Context(), eventOrigin{principal: notificationPrincipal(r), sourceIP: s3err.RemoteIP(r), requestID: request_id.GetFromRequest(r)}, events...)
+}
+
+// eventOrigin is who caused an event: a request's identity and address, or
+// S3 itself for what lifecycle does.
+type eventOrigin struct {
+	principal, sourceIP, requestID string
+}
+
+// lifecycleOrigin is how AWS records a lifecycle action's identity and address.
+func lifecycleOrigin() eventOrigin {
+	return eventOrigin{principal: "s3.amazonaws.com", sourceIP: "s3.amazonaws.com", requestID: request_id.New()}
+}
+
+func (s3a *S3ApiServer) publishEvents(ctx context.Context, origin eventOrigin, events ...s3notification.Event) {
 	if s3a.notificationPublisher == nil {
 		return
 	}
@@ -213,11 +231,11 @@ func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notifica
 		if len(matches) == 0 {
 			continue
 		}
-		event.Region = s3tables.DefaultRegion
+		event.Region = cmp.Or(s3a.option.Region, s3tables.DefaultRegion)
 		event.BucketOwner = config.Owner
-		event.Principal = notificationPrincipal(r)
-		event.SourceIP = s3err.RemoteIP(r)
-		event.RequestID = request_id.GetFromRequest(r)
+		event.Principal = origin.principal
+		event.SourceIP = origin.sourceIP
+		event.RequestID = origin.requestID
 		if event.LogTsNs == 0 {
 			// Write paths that do not return the filer's stamp take the gateway's
 			// clock, which orders one key's events only on this gateway.
@@ -236,7 +254,16 @@ func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notifica
 			})
 		}
 	}
-	s3a.notificationPublisher.Publish(r.Context(), messages)
+	s3a.notificationPublisher.Publish(ctx, messages)
+}
+
+// publishObjectUpdate publishes name for an object whose tags, ACL or retention
+// changed in place; entry is the object as stored after the change.
+func (s3a *S3ApiServer) publishObjectUpdate(r *http.Request, name, bucket, object, versionId string, entry *filer_pb.Entry, logTsNs int64) {
+	s3a.publishObjectEvent(r, s3notification.Event{
+		Name: name, Bucket: bucket, Key: object, Size: int64(filer.FileSize(entry)), ETag: s3a.getObjectETag(entry),
+		VersionID: resolvedSourceVersionId(versionId, entry), LogTsNs: logTsNs,
+	})
 }
 
 // notificationPrincipal is the authenticated identity, never a request

@@ -62,11 +62,13 @@ func newCopyTestServer(t *testing.T, volumeUrl string, entries map[string]*filer
 	t.Cleanup(grpcServer.Stop)
 
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
-	return &SftpServer{
+	fs := &SftpServer{
 		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
 		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
 		user:           &user.User{Username: "alice", Uid: 1000, HomeDir: "/"},
 	}
+	fs.downloads = newDownloads(&SFTPServiceOptions{Filer: fs.filerAddr, GrpcDialOption: fs.grpcDialOption})
+	return fs
 }
 
 func chunkedEntry(size int64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
@@ -115,7 +117,7 @@ func TestCopyExistingContentFillsSparseGaps(t *testing.T) {
 // A remote-only file has no local chunks: copying nothing would upload an
 // empty replacement on close. Refusing the read keeps the remote object.
 func TestCopyExistingContentRejectsUnreadableEntry(t *testing.T) {
-	remoteOnly := chunkedEntry(0)
+	remoteOnly := chunkedEntry(100)
 	remoteOnly.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: 100}
 	entries := map[string]*filer_pb.Entry{
 		"/home/remote.bin": remoteOnly,

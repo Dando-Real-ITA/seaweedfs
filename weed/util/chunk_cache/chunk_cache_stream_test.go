@@ -2,6 +2,7 @@ package chunk_cache
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -237,7 +238,7 @@ func TestStreamingChunkCacheEviction(t *testing.T) {
 
 func TestStreamingChunkCacheRealignsPartialTailAfterRestart(t *testing.T) {
 	dir := t.TempDir()
-	cache := NewTieredChunkCache(16, dir, 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(0, dir, 32, 1024*1024, nil)
 	const first, second = "1,0000000100000001", "1,0000000200000001"
 	if err := cache.SetChunkFromReader(first, bytes.NewBufferString("first"), 5); err != nil {
 		t.Fatal(err)
@@ -257,7 +258,7 @@ func TestStreamingChunkCacheRealignsPartialTailAfterRestart(t *testing.T) {
 			f.Close()
 		}
 	}
-	cache = NewTieredChunkCache(16, dir, 32, 1024*1024, nil)
+	cache = NewTieredChunkCache(0, dir, 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	if err := cache.SetChunkFromReader(second, bytes.NewBufferString("second"), 6); err != nil {
 		t.Fatal(err)
@@ -283,13 +284,36 @@ func TestDiskCacheAvailableUsesLayerSegmentCount(t *testing.T) {
 	if cache.DiskCacheAvailable() {
 		t.Fatal("missing segment not detected")
 	}
-	extra, err := LoadOrCreateChunkCacheVolume(filepath.Join(dir, "c2_2_2"), 1<<20, 1<<20)
+	extra, err := LoadOrCreateChunkCacheVolume(filepath.Join(dir, "c2_2_2"), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
 	layer.diskCaches = append(layer.diskCaches, extra)
 	if !cache.DiskCacheAvailable() {
 		t.Fatal("cache with extra segments rejected")
+	}
+}
+
+func TestStreamingChunkCacheReservesSpaceWhileFillIsPending(t *testing.T) {
+	disk := useFakeDisk(t, 100<<20, 90<<20)
+	cache := NewTieredChunkCache(0, t.TempDir(), 32, 1<<20, minFreeSpace(t, "10MiB"))
+	defer cache.Shutdown()
+	disk.setFree(17 << 20)
+	const slow, other = "1,0000000100000001", "1,0000000200000001"
+	unblock, done := startBlockedInsert(t, cache, slow, make([]byte, 6<<20))
+	data := make([]byte, 2<<20)
+	if err := cache.SetChunkFromReader(other, bytes.NewReader(data), int64(len(data))); !errors.Is(err, errDiskSpaceLow) {
+		t.Errorf("second insert with only 1 MiB unclaimed: %v, want %v", err, errDiskSpaceLow)
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// The disk now reports the first write. The pending charge must not
+	// be counted against disk usage a second time.
+	disk.setFree(13 << 20)
+	if err := cache.SetChunkFromReader(other, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Errorf("insert after the pending charge was released: %v", err)
 	}
 }
 

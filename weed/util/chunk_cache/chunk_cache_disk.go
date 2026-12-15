@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -15,51 +16,53 @@ var errDiskSpaceLow = errors.New("chunk cache disk is at its minimum free space"
 
 // reserve returns a pinned segment and range for a new entry, or nil if the
 // chunk is already retained.
-func (c *TieredChunkCache) reserve(fid *needle.FileId, size int64) (*ChunkCacheVolume, int64, int64, error) {
+func (c *TieredChunkCache) reserve(fid *needle.FileId, size int64) (*ChunkCacheVolume, int64, int64, int64, error) {
 	c.Lock()
 	defer c.Unlock()
 	layer, paddedSize, err := c.retainLayer(size)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	// Do not let a stale, differently-sized entry prevent repair after a miss.
 	if _, _, _, ok := c.findEntry(fid, size, 0); ok {
-		return nil, 0, 0, nil
+		return nil, 0, 0, 0, nil
 	}
-	if layer.diskCaches[0].fileSize+paddedSize > layer.diskCaches[0].sizeLimit {
+	if front := layer.diskCaches[0]; !front.isOpen() || front.nextNeedleOffset()+paddedSize > front.sizeLimit {
 		if err := layer.rotate(); err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 	}
 	v := layer.diskCaches[0]
-	// Rebuilding the needle map from the .idx on restart treats offset 0 as a
-	// deletion, so no entry may start there.
-	if v.fileSize == 0 {
-		v.fileSize = int64(types.NeedlePaddingSize)
+	start := v.nextNeedleOffset()
+	end := start + paddedSize
+	space := max(0, end-v.reserved)
+	if !c.diskSpace.reserve(space) {
+		return nil, 0, 0, 0, errDiskSpaceLow
 	}
-	// Past the blocks the file holds, an entry takes new disk space, which must leave the floor free.
-	if !c.diskSpace.take(v.newSpaceFor(paddedSize)) {
-		return nil, 0, 0, errDiskSpaceLow
-	}
-	start := v.fileSize
-	v.fileSize += paddedSize
-	v.reserved = max(v.reserved, v.fileSize)
+	v.fileSize = end
+	v.reserved = max(v.reserved, end)
 	v.acquire()
-	return v, start, paddedSize, nil
+	return v, start, paddedSize, space, nil
 }
 
-func (c *TieredChunkCache) publish(v *ChunkCacheVolume, key types.NeedleId, start, entrySize, padded int64, err error) error {
+func (c *TieredChunkCache) publish(v *ChunkCacheVolume, key types.NeedleId, start, entrySize, padded, space int64, err error) error {
 	c.Lock()
 	defer c.Unlock()
+	defer c.diskSpace.release(space)
 	if err == nil && v.retired {
 		err = fmt.Errorf("cache segment %s recycled during insert", v.fileName)
 	}
 	if err == nil {
 		err = v.nm.Put(key, types.ToOffset(start), types.Size(entrySize))
+		if err == nil {
+			v.lastModTime = time.Now()
+		}
 	}
 	if err != nil && !v.retired && v.fileSize == start+padded {
 		v.fileSize = start
-		_ = v.DataBackend.Truncate(start)
+		if truncateErr := v.DataBackend.Truncate(start); truncateErr != nil {
+			glog.Warningf("roll back cache file %s to %d: %v", v.fileName, start, truncateErr)
+		}
 		v.measureReserved()
 	}
 	return err
@@ -85,7 +88,7 @@ func (c *TieredChunkCache) retainLayer(size int64) (*OnDiskCacheLayer, int64, er
 	}
 	entrySize := size + cacheHeaderSize
 	paddedSize := (entrySize + int64(types.NeedlePaddingSize) - 1) / int64(types.NeedlePaddingSize) * int64(types.NeedlePaddingSize)
-	if paddedSize > layer.diskCaches[0].sizeLimit {
+	if paddedSize > layer.diskCaches[0].sizeLimit-firstNeedleOffset {
 		return nil, 0, fmt.Errorf("chunk size %d exceeds cache segment capacity %d", size, layer.diskCaches[0].sizeLimit)
 	}
 	return layer, paddedSize, nil
@@ -138,6 +141,9 @@ func (c *TieredChunkCache) findEntry(fid *needle.FileId, chunkSize int64, minLev
 	header := make([]byte, cacheHeaderSize)
 	for _, layer := range c.diskCaches[minLevel:] {
 		for _, v := range layer.diskCaches {
+			if !v.isOpen() {
+				continue
+			}
 			nv, ok := v.nm.Get(fid.Key)
 			if !ok || int64(nv.Size) < cacheHeaderSize || chunkSize >= 0 && int64(nv.Size) != chunkSize+cacheHeaderSize {
 				continue
@@ -170,23 +176,13 @@ func (c *TieredChunkCache) DiskCacheAvailable() bool {
 		if len(layer.diskCaches) != layer.expectedCount {
 			return false
 		}
+		for _, v := range layer.diskCaches {
+			if !v.isOpen() {
+				return false
+			}
+		}
 	}
 	return true
-}
-
-// rotate recycles the oldest segment as the newest; the caller holds the cache write lock.
-func (c *OnDiskCacheLayer) rotate() error {
-	last := len(c.diskCaches) - 1
-	old := c.diskCaches[last]
-	t, err := old.Reset()
-	if err != nil {
-		// The old segment is already retired and must not be indexed again.
-		c.diskCaches = c.diskCaches[:last]
-		return fmt.Errorf("reset cache file %s: %w", old.fileName, err)
-	}
-	copy(c.diskCaches[1:], c.diskCaches[:last])
-	c.diskCaches[0] = t
-	return nil
 }
 
 func (v *ChunkCacheVolume) acquire() {

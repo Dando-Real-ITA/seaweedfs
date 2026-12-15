@@ -4,6 +4,7 @@ use std::net::UdpSocket;
 use std::path::PathBuf;
 
 use crate::security::tls::TlsPolicy;
+use crate::storage::dat_read_mode::DatReadMode;
 
 /// How this module reads the environment.
 ///
@@ -121,6 +122,12 @@ pub struct Cli {
     /// [local|proxy|redirect] how to deal with non-local volume.
     #[arg(long = "readMode", default_value = "proxy")]
     pub read_mode: String,
+
+    /// <experimental> how volume .dat files are read: [buffered|random|dontcache|direct].
+    /// random disables readahead, dontcache drops pages after each read (Linux 6.14+),
+    /// direct uses O_DIRECT; all but buffered are Linux-only.
+    #[arg(long = "dat.readMode", default_value = "buffered")]
+    pub dat_read_mode: String,
 
     /// CPU profile output file.
     #[arg(long = "cpuprofile", default_value = "")]
@@ -297,6 +304,7 @@ pub struct VolumeServerConfig {
     pub white_list: Vec<String>,
     pub fix_jpg_orientation: bool,
     pub read_mode: ReadMode,
+    pub dat_read_mode: DatReadMode,
     pub cpu_profile: String,
     pub mem_profile: String,
     pub compaction_byte_per_second: i64,
@@ -740,17 +748,28 @@ fn parse_bytes(s: &str) -> Result<u64, String> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
         .unwrap_or(s.len());
     let num = s[..digits_end].replace(',', "");
-    let value: f64 = num
-        .parse()
+    num.parse::<f64>()
         .map_err(|e| format!("invalid byte size {:?}: {}", s, e))?;
     let unit = s[digits_end..].trim().to_lowercase();
     let multiplier =
         byte_unit_multiplier(&unit).ok_or_else(|| format!("unhandled size name: {}", unit))?;
-    let bytes = value * multiplier as f64;
-    if bytes >= u64::MAX as f64 {
-        return Err(format!("too large: {}", s));
-    }
-    Ok(bytes as u64)
+    scale_decimal(&num, multiplier).ok_or_else(|| format!("too large: {}", s))
+}
+
+/// The digits-and-dot decimal `num` times `m`, rounded down, or `None` when
+/// the product does not fit in a `u64`.
+fn scale_decimal(num: &str, m: u64) -> Option<u64> {
+    let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let frac = frac
+        .bytes()
+        .rev()
+        .fold(0u64, |f, d| (u64::from(d - b'0') * m + f) / 10);
+    whole.checked_mul(m)?.checked_add(frac)
 }
 
 /// Parse one `-minFreeSpace` entry like Go's `util.ParseMinFreeSpace()`: a
@@ -982,6 +1001,8 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         "redirect" => ReadMode::Redirect,
         other => panic!("Unknown readMode: {}. Use local|proxy|redirect", other),
     };
+    let dat_read_mode =
+        DatReadMode::parse(&cli.dat_read_mode).unwrap_or_else(|e| panic!("-dat.readMode: {e}"));
 
     // Parse security config from TOML file
     let sec = parse_security_config_with_env(&cli.security_file, env);
@@ -1020,6 +1041,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         white_list,
         fix_jpg_orientation: cli.fix_jpg_orientation,
         read_mode,
+        dat_read_mode,
         cpu_profile: cli.cpu_profile,
         mem_profile: cli.mem_profile,
         compaction_byte_per_second: cli.compaction_mb_per_second as i64 * 1024 * 1024,
@@ -1718,7 +1740,7 @@ mod tests {
     #[test]
     fn test_parse_bytes_matches_go_parse_bytes() {
         // Expected values are what Go's util.ParseBytes returns (weed/util/bytes_test.go).
-        let cases: [(&str, u64); 14] = [
+        let cases: [(&str, u64); 23] = [
             ("42", 42),
             ("42MB", 42_000_000),
             ("42 MB", 42_000_000),
@@ -1735,6 +1757,15 @@ mod tests {
             ("1,024", 1024),
             ("1PiB", 1 << 50),
             ("1eb", 1_000_000_000_000_000_000),
+            ("9007199254740993 B", 9_007_199_254_740_993),
+            ("18446744073709551615", u64::MAX),
+            ("2.01 GB", 2_010_000_000),
+            ("2.03 KB", 2_030),
+            ("0.000000001 GB", 1),
+            ("1.0000000000000000001 EB", 1_000_000_000_000_000_000),
+            ("12.5 EiB", 25 << 59),
+            ("5.", 5),
+            (".5 KiB", 512),
         ];
         for (input, expected) in cases {
             assert_eq!(parse_bytes(input), Ok(expected), "input={:?}", input);
@@ -1747,6 +1778,10 @@ mod tests {
             "1.2.3GB",
             "10 Gi B",
             "99999999999999999999EB",
+            ".",
+            "18446744073709551616",
+            "16 EiB",
+            "18446744073709551615.5 KB",
         ] {
             assert!(
                 parse_bytes(input).is_err(),
@@ -2092,6 +2127,18 @@ mod tests {
                 resolve_config_with_env(Cli::parse_from(["bin", "--index", input]), &|_| None);
             assert_eq!(cfg.index_type, expected, "input={}", input);
         }
+    }
+
+    #[test]
+    fn test_resolve_config_dat_read_mode() {
+        let _guard = process_state_lock();
+        let cfg = resolve_config_with_env(Cli::parse_from(["bin"]), &|_| None);
+        assert_eq!(cfg.dat_read_mode, DatReadMode::Buffered);
+        let cfg = resolve_config_with_env(
+            Cli::parse_from(["bin", "--dat.readMode", "direct"]),
+            &|_| None,
+        );
+        assert_eq!(cfg.dat_read_mode, DatReadMode::Direct);
     }
 
     #[test]

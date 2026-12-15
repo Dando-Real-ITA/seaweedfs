@@ -175,7 +175,10 @@ type WalShipperSink interface {
 	StartSession(fromLSN uint64) error
 	DrainBacklog(ctx context.Context) error
 	EndSession()
-	NotifyAppend(lba uint32, lsn uint64, data []byte) error
+	// NotifyAppend reports whether this call wrote the entry to a
+	// connection; a sink that sends at its seal answers true for an
+	// accepted entry.
+	NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error)
 }
 
 // newSender is the private builder used by both sink-installing
@@ -302,16 +305,16 @@ func (w *senderBacklogSink) EndSession() {
 	w.sinkMu.Unlock()
 }
 
-func (w *senderBacklogSink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
+func (w *senderBacklogSink) NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error) {
 	w.sinkMu.Lock()
 	defer w.sinkMu.Unlock()
 	if w.sealed {
-		return errors.New("recovery: NotifyAppend after sink sealed (session is closing)")
+		return false, errors.New("recovery: NotifyAppend after sink sealed (session is closing)")
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	w.queue = append(w.queue, walItem{lba: lba, lsn: lsn, data: cp})
-	return nil
+	return true, nil
 }
 
 func (w *senderBacklogSink) SealBeforeBarrier() error {
@@ -390,7 +393,9 @@ func NewSenderWithBacklogRelay(primaryStore storage.LogicalStorage, coordinator 
 // After the sink seals (DrainBacklog completes or EndSession defer
 // fires), NotifyAppend returns an explicit error so post-session
 // callers learn the session is closing.
-func (s *Sender) PushLiveWrite(lba uint32, lsn uint64, data []byte) error {
+//
+// wrote is the sink's answer for this call (WalShipperSink.NotifyAppend).
+func (s *Sender) PushLiveWrite(lba uint32, lsn uint64, data []byte) (wrote bool, err error) {
 	return s.sink.NotifyAppend(lba, lsn, data)
 }
 
@@ -761,10 +766,11 @@ func (s *Sender) streamBase(numBlocks uint32) error {
 // the barrier witness + coordinator close predicate.
 func (s *Sender) streamBacklog() error {
 	var wireErr, contractErr error // surfaced from inside the callback
-	scanErr := s.primaryStore.ScanLBAs(s.fromLSN, func(e storage.RecoveryEntry) error {
-		// fromLSN is exclusive in our contract; ScanLBAs may emit
-		// LSN == fromLSN if the substrate's retention starts there.
-		// Skip the boundary entry.
+	// fromLSN is the last LSN the replica holds; stores scan from their
+	// argument inclusive and refuse it below their recycle floor, so ask
+	// for the first LSN to send; ScanFrom refuses a gap after it. The
+	// guard stays for a store that answers from earlier.
+	scanErr := storage.ScanFrom(s.primaryStore, s.fromLSN+1, func(e storage.RecoveryEntry) error {
 		if e.LSN <= s.fromLSN {
 			return nil
 		}

@@ -53,6 +53,9 @@ Inline and remote-only responses do not report chunk counts.
 The retained cache uses the mount cache's segmented FIFO layout. A chunk that is too large for a segment or does not fit a healthy segment rotation policy is served directly and
 not retained. Choose a disk-backed local directory, preferably SSD.
 
+Cache data files grow as chunks are stored, not when the cache opens. Below `-cacheMinFreeSpace`, the cache reclaims the oldest unpinned disk segments. A segment that is
+serving a cached download or receiving a fill is skipped during reclamation so the active I/O can finish.
+
 Background fills can consume additional volume read bandwidth and compete with foreground reads at the storage layer. The fixed worker count and bounded queue are intended to keep
 that work finite; increasing them trades backend load for cache warm-up speed.
 

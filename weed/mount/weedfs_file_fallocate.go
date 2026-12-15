@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -55,6 +56,12 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.EPERM
 	}
 
+	if wfs.option.SSES3CSIWrite || fh.sseStage != nil || fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
+		// Plain zeros after an S3 object's ciphertext corrupt it, and a
+		// staged handle's size is its stage's, as in resizeEntry.
+		return fuse.ENOTSUP
+	}
+
 	glog.V(4).Infof("Fallocate %s fh %d grow to %d", fh.FullPath(), fh.fh, newFileSize)
 
 	// Content inside the entry reads no further than itself: it becomes a
@@ -65,7 +72,9 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return writeErrorToFuseStatus(err)
 	}
 	entry.Attributes.FileSize = newFileSize
-	entry.Attributes.Md5 = nil
+	// The size it sets is not a record: the flush is the ordinary one.
+	fh.nonAppendWrite = true
+	fh.GetEntry().ClearContentDigest()
 	// The writes that fill the range will not grow the file, so they charge
 	// nothing; the growth is counted here or the quota never sees it.
 	wfs.AddUncommittedBytes(int64(newFileSize - oldFileSize))

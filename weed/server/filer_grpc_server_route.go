@@ -54,9 +54,6 @@ func (fs *FilerServer) ownerKeepsOwnStore(key string) bool {
 func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (*filer_pb.DeleteEntryResponse, bool, error) {
 	var ownerResp *filer_pb.DeleteEntryResponse
 	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(fullpath), func(owner pb.ServerAddress) error {
-		if scopeKeepOnly(ctx) {
-			return status.Error(codes.PermissionDenied, "filer: scoped DeleteEntry cannot be forwarded to the write owner")
-		}
 		glog.V(2).InfofCtx(ctx, "DeleteEntry %s: forwarding to owner %s", fullpath, owner)
 		req.IsMoved = true
 		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
@@ -113,31 +110,36 @@ func (fs *FilerServer) forwardStreamRenameEntry(req *filer_pb.StreamRenameEntryR
 	ctx := stream.Context()
 	return fs.forwardToWriteOwner(ctx, entryRouteKey(oldPath), func(owner pb.ServerAddress) error {
 		glog.V(2).InfofCtx(ctx, "StreamRenameEntry %s: forwarding to owner %s", oldPath, owner)
-		req.IsMoved = true
-		return pb.WithFilerClient(true, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
-			if err != nil {
-				return err
+		return fs.relayStreamRenameEntry(ctx, req, stream, owner)
+	})
+}
+
+// relayStreamRenameEntry has target apply the rename and relays its responses.
+func (fs *FilerServer) relayStreamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, target pb.ServerAddress) error {
+	req.IsMoved = true
+	return pb.WithFilerClient(true, 0, target, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
+		if err != nil {
+			return err
+		}
+		var lastEventTsNs int64
+		for {
+			resp, recvErr := forwarded.Recv()
+			if recvErr == io.EOF {
+				fs.awaitOwnerEvents(ctx, target, lastEventTsNs)
+				return nil
 			}
-			var lastEventTsNs int64
-			for {
-				resp, recvErr := forwarded.Recv()
-				if recvErr == io.EOF {
-					fs.awaitOwnerEvents(ctx, owner, lastEventTsNs)
-					return nil
-				}
-				if recvErr != nil {
-					return recvErr
-				}
-				if resp.EventNotification == nil {
-					lastEventTsNs = resp.TsNs
-					continue
-				}
-				if sendErr := stream.Send(resp); sendErr != nil {
-					return sendErr
-				}
+			if recvErr != nil {
+				return recvErr
 			}
-		})
+			if resp.EventNotification == nil {
+				lastEventTsNs = resp.TsNs
+				continue
+			}
+			if sendErr := stream.Send(resp); sendErr != nil {
+				return sendErr
+			}
+		}
 	})
 }
 

@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -77,6 +78,9 @@ const filerCopyReadbackTimeout = 15 * time.Second
  * glibc release branches.)
  */
 func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) (written uint32, code fuse.Status) {
+	if wfs.option.SSES3CSIWrite {
+		return 0, fuse.Status(syscall.EXDEV)
+	}
 	// flags must equal 0 for this syscall as of now
 	if in.Flags != 0 {
 		return 0, fuse.EINVAL
@@ -107,7 +111,9 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	if fhIn.entry.IsDirectory || fhOut.entry.IsDirectory {
 		return 0, fuse.EISDIR
 	}
-	if fhIn.entry.sseType() != filer_pb.SSEType_NONE {
+	// Neither decrypt the source nor mix plain bytes into the target's
+	// ciphertext.
+	if fhIn.entry.sseType() != filer_pb.SSEType_NONE || fhOut.entry.sseType() != filer_pb.SSEType_NONE {
 		return 0, fuse.ENOTSUP
 	}
 
@@ -198,7 +204,10 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
 			fhOut.dirtyContent = true
-			fhOut.entry.Attributes.Md5 = nil
+			// Copied bytes land where they were copied, not at the stored
+			// end, whichever exit the copy takes.
+			fhOut.nonAppendWrite = true
+			fhOut.entry.ClearContentDigest()
 		}
 		if err != nil {
 			glog.Errorf("AddPage error: %v", err)
@@ -363,7 +372,7 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 		glog.V(4).Infof("server-side copy: skipped (same file handle)")
 		return wholeFileServerCopyRequest{}, false
 	}
-	if fhIn.dirtyMetadata || fhIn.dirtyContent || fhOut.dirtyMetadata || fhOut.dirtyContent {
+	if fhIn.sseStage != nil || fhOut.sseStage != nil || fhIn.dirtyMetadata || fhIn.dirtyContent || fhOut.dirtyMetadata || fhOut.dirtyContent {
 		glog.V(4).Infof("server-side copy: skipped (dirty handle: in=%v/%v out=%v/%v)", fhIn.dirtyMetadata, fhIn.dirtyContent, fhOut.dirtyMetadata, fhOut.dirtyContent)
 		return wholeFileServerCopyRequest{}, false
 	}

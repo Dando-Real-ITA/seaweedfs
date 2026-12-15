@@ -31,7 +31,11 @@ func (wfs *WFS) subscribeFilerConfEvents() (*meta_cache.MetadataFollower, error)
 		fc := filer.NewFilerConf()
 		if len(content) > 0 {
 			if err := fc.LoadFromBytes(content); err != nil {
-				return fmt.Errorf("parse %s: %v", confFullName, err)
+				// An error here ends the metadata subscription, and with it the
+				// mount, through FatalOnError. Keep the rules in hand, as the
+				// filer does, until a version that parses arrives.
+				glog.Errorf("parse %s, keeping the rules read before: %v", confFullName, err)
+				return nil
 			}
 		}
 
@@ -54,6 +58,12 @@ func (wfs *WFS) loadFilerConf() error {
 
 	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		content, err := filer.ReadInsideFiler(ctx, client, confDir, confName)
+		if errors.Is(err, filer.ErrDataInChunks) {
+			// Answered here: failover would replace it with another filer's error.
+			glog.Warningf("fuse filer conf %s: %v", confFullName, err)
+			wfs.FilerConf = nil
+			return nil
+		}
 		if err != nil {
 			return err
 		}

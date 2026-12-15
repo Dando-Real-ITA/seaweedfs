@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
@@ -70,6 +71,8 @@ type MessageQueueBroker struct {
 	// new generations saved to topic.conf that their leaders have not taken yet
 	pendingGenerations pendingGenerations
 	generationsPending chan struct{}
+	// ended generations whose report to the balancer is still being retried
+	generationReports sync.Map
 
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
@@ -297,6 +300,15 @@ func (b *MessageQueueBroker) GetDataCenter() string {
 
 	return ""
 
+}
+
+// chunkLocator finds log chunks in the volume map the master keeps this broker
+// current on, as a filer does, and asks the filer without a master client.
+func (b *MessageQueueBroker) chunkLocator() filer.LogChunkLocator {
+	if b.MasterClient == nil {
+		return filer.NewFilerChunkLocator(b)
+	}
+	return b.MasterClient
 }
 
 func (b *MessageQueueBroker) withBrokerClient(streamingMode bool, server pb.ServerAddress, fn func(client mq_pb.SeaweedMessagingClient) error) error {

@@ -185,6 +185,9 @@ func TestReplicationVolume_QueueSaturationIsTypedAndCounted(t *testing.T) {
 		},
 		invalidate: peer.Invalidate,
 	})
+	// The worker is stuck, so the full queue saturates once its no-progress
+	// window passes with no slot freed (shortened here from 10 s).
+	q.noProgress = 100 * time.Millisecond
 	v.mu.Lock()
 	v.peerQueues["slow"] = q
 	v.mu.Unlock()
@@ -247,7 +250,7 @@ func TestReplicationVolume_HealthyRecoveryReplacesTerminalPeerQueue(t *testing.T
 		t.Fatal("healthy recovery did not replace terminal peer queue")
 	}
 	results := make(chan peerWorkResult, 1)
-	if _, err := newQueue.enqueueWrite(LocalWrite{LBA: 0, LSN: 1, Data: make([]byte, 4096)}, results); err != nil {
+	if _, err := newQueue.enqueueWrite(context.Background(), LocalWrite{LBA: 0, LSN: 1, Data: make([]byte, 4096)}, results); err != nil {
 		t.Fatalf("replacement queue rejected write: %v", err)
 	}
 	if result := <-results; result.err != nil {

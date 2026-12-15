@@ -39,14 +39,12 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 	return
 }
 
-// MarkInodeRenamed sets isRenamed on any file handle associated with the
-// given inode.  This prevents the async flush from recreating a renamed
-// file's metadata under its old path.
-func (i *FileHandleToInode) MarkInodeRenamed(inode uint64) {
+// MarkInodeRenamed sets or clears isRenamed on the inode's open handle.
+func (i *FileHandleToInode) MarkInodeRenamed(inode uint64, renamed bool) {
 	i.RLock()
 	defer i.RUnlock()
 	if fh, ok := i.inode2fh[inode]; ok {
-		fh.isRenamed = true
+		fh.isRenamed.Store(renamed)
 	}
 }
 
@@ -126,11 +124,38 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	return fh, openFh, true, false
 }
 
+// hold opens fh once more if it is still open, so a release meanwhile cannot
+// tear it down; ReleaseHandle of the returned id gives the open back.
+func (i *FileHandleToInode) hold(fh *FileHandle) (FileHandleId, bool) {
+	i.Lock()
+	defer i.Unlock()
+	if i.inode2fh[fh.inode] != fh || fh.counter <= 0 {
+		return 0, false
+	}
+	fh.counter++
+	openFh := FileHandleId(util.RandomUint64())
+	fh.fhs[openFh] = false
+	i.fh2inode[openFh] = fh.inode
+	return openFh, true
+}
+
 func (i *FileHandleToInode) isAppendHandle(openFh FileHandleId) bool {
 	i.RLock()
 	defer i.RUnlock()
 	if fh := i.inode2fh[i.fh2inode[openFh]]; fh != nil {
 		return fh.fhs[openFh]
+	}
+	return false
+}
+
+// hasAppendOpen reports whether one of fh's opens is O_APPEND.
+func (i *FileHandleToInode) hasAppendOpen(fh *FileHandle) bool {
+	i.RLock()
+	defer i.RUnlock()
+	for _, appendMode := range fh.fhs {
+		if appendMode {
+			return true
+		}
 	}
 	return false
 }

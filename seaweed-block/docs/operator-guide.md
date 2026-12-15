@@ -233,10 +233,12 @@ node's certificate must have the viewer role; check the role file (the chart ref
 named like an admin client's or blockmaster's, but it cannot see a certificate's role).
 `scripts/k8s-alpha-certs.sh` issues all four for a trial.
 
-**SeaweedFS is not authenticated.** sw-block reaches the filer over gRPC without TLS and the volume servers over
-plain HTTP, with no SeaweedFS credentials of its own (it only passes on the write token the filer returns with each
-assignment, when SeaweedFS signs them); `--chunk-filer`, `--chunk-path`, `--chunk-collection` and `--chunk-replication`
-are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers the blockmaster control API only.
+**SeaweedFS transport.** sw-block reaches the filer, and the masters its start check asks, over gRPC: in plaintext,
+or with mutual TLS when SeaweedFS's gRPC has TLS on (`--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`; see
+[SeaweedFS gRPC TLS](operations-manual.md#seaweedfs-grpc-tls)). It reaches the volume servers over plain HTTP, with no
+SeaweedFS credentials of its own (it only passes on the write token the filer returns with each assignment, when
+SeaweedFS signs them); HTTPS volume servers (`[https.volume]` in SeaweedFS's `security.toml`) are not supported. Run
+SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API only.
 
 ## Size a host
 
@@ -483,8 +485,8 @@ so such a rerun did not finish either.
 
 Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
 `sync-all`) they keep acknowledged data. The default `best-effort` acknowledges a write with no replica, and a
-`best-effort` volume is not failed over automatically: blockmaster holds it, and only the operator's forced failover
-(`sw-block ops failover`) moves it, which may lose the writes acknowledged last.
+`best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
+the volume waits for its primary to return.
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
@@ -512,10 +514,12 @@ acts. The limits, as they show on a running system:
     healthy, and the volume keeps serving while the remaining replicas meet the ack mode.
   - **If the re-add stops midway** (the rebuild is interrupted), the replica refuses every later rebuild: wipe it
     and add it again.
-- **A durability shortfall is an immediate I/O error, not a wait.** When the replicas that must acknowledge a write
-  cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the write fails at once and the guest gets `EIO`.
-  With three replicas and `sync-quorum`, one replica left out as above plus one more fault loses the quorum; a
-  single failover can already leave too few replicas, depending on timing.
+- **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
+  write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
+  Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
+  SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
+  v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
+  plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
 - **`sync-all` refuses every write while any replica is down.** It needs every replica for each write.
 - **Under `best-effort` (the default), a replica can fall behind while it shows `healthy`.** A `best-effort` write
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status

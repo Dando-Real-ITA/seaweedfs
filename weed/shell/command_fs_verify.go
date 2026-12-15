@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -38,7 +39,9 @@ type commandFsVerify struct {
 	verbose            *bool
 	metadataFromLog    *bool
 	pruneEntries       *bool
-	restore            *restoreSource
+	rehomeShadowed     *bool
+	shadowed           map[uint32]*shadowedVolume
+	restore            needleSource
 	uploadRestored     restoreUploadFn
 	concurrency        *int
 	modifyTimeAgoAtSec int64
@@ -54,7 +57,7 @@ func (c *commandFsVerify) Name() string {
 func (c *commandFsVerify) Help() string {
 	return `recursively verify all files under a directory
 
-	fs.verify [-v] [-modifyTimeAgo 1h] [-pruneEntries] [-restoreFrom /dir] [-concurrency 4] /buckets/dir
+	fs.verify [-v] [-modifyTimeAgo 1h] [-pruneEntries] [-restoreFrom /dir] [-rehomeShadowed] [-concurrency 4] /buckets/dir
 
 	-pruneEntries deletes filer entries whose needles are missing from every
 	volume location holding the volume (data lost, e.g. after a volume
@@ -80,6 +83,15 @@ func (c *commandFsVerify) Help() string {
 	An entry is never pruned while the restore source holds, or cannot be read
 	for, a missing needle of it.
 
+	-rehomeShadowed moves needles off volume ids the cluster holds both as EC
+	shards and as regular copies. Reads go to the regular copies, so a needle
+	written to them after the encode reads fine but is lost with them. Such a
+	chunk, one a regular copy holds and the EC shard holders do not (a holder
+	that also has a regular copy answers from it and is not asked), is read
+	from the regular copy without writing to it, stored under a file id on a
+	volume that is not shadowed, and repointed as -restoreFrom does. It cannot
+	be combined with -restoreFrom, -pruneEntries or -metadataFromLog.
+
 `
 }
 
@@ -97,17 +109,23 @@ func (c *commandFsVerify) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 	c.metadataFromLog = fsVerifyCommand.Bool("metadataFromLog", false, "Using  filer log to get metadata")
 	c.pruneEntries = fsVerifyCommand.Bool("pruneEntries", false, "delete filer entries whose needles are missing from all volume locations (data lost); a changed entry is never deleted")
 	restoreFrom := fsVerifyCommand.String("restoreFrom", "", "directory of leftover <collection>_<vid>.dat/.idx files to restore needles missing from all volume locations")
+	c.rehomeShadowed = fsVerifyCommand.Bool("rehomeShadowed", false, "move needles only the regular copies of an EC-encoded volume id hold onto volumes that are not shadowed")
 	if err = fsVerifyCommand.Parse(args); err != nil {
 		return err
 	}
+	if *c.rehomeShadowed && (*restoreFrom != "" || *c.pruneEntries || *c.metadataFromLog) {
+		return fmt.Errorf("-rehomeShadowed cannot be combined with -restoreFrom, -pruneEntries or -metadataFromLog")
+	}
 
 	if *restoreFrom != "" {
-		if c.restore, err = openRestoreSource(*restoreFrom); err != nil {
-			return fmt.Errorf("open restore source: %w", err)
+		source, openErr := openRestoreSource(*restoreFrom)
+		if openErr != nil {
+			return fmt.Errorf("open restore source: %w", openErr)
 		}
+		c.restore = source
 		c.uploadRestored = c.uploadRestoredBytes
 		defer func() {
-			c.restore.Close()
+			source.Close()
 			c.restore = nil
 		}()
 	}
@@ -126,10 +144,22 @@ func (c *commandFsVerify) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 		c.volumeIds = nil
 		c.waitChan = nil
 		c.volumeServers = nil
+		c.shadowed = nil
 	}()
 
 	if err := c.collectVolumeIds(); err != nil {
 		return err
+	}
+	if *c.rehomeShadowed {
+		for _, vid := range slices.Sorted(maps.Keys(c.shadowed)) {
+			v := c.shadowed[vid]
+			fmt.Fprintf(writer, "shadowed volume %d: regular copies on %v, EC shards on %v\n", vid, v.regular, v.ecHolders)
+		}
+		c.restore = newLiveNeedleSource(commandEnv.option.GrpcDialOption, c.shadowed)
+		c.uploadRestored = c.uploadRestoredBytes
+		defer func() {
+			c.restore = nil
+		}()
 	}
 
 	if *c.concurrency > 0 {
@@ -147,7 +177,9 @@ func (c *commandFsVerify) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 	} else {
 		counts, err = c.verifyTraverseBfs(path)
 	}
-	if c.restore != nil {
+	if *c.rehomeShadowed {
+		fmt.Fprintf(writer, "verified %d files, error %d files, rehomed %d entries \n", counts.verified, counts.errors, counts.rehomed)
+	} else if c.restore != nil {
 		fmt.Fprintf(writer, "verified %d files, error %d files, pruned %d entries, restored %d entries \n", counts.verified, counts.errors, counts.pruned, counts.restored)
 	} else {
 		fmt.Fprintf(writer, "verified %d files, error %d files, pruned %d entries \n", counts.verified, counts.errors, counts.pruned)
@@ -159,6 +191,9 @@ func (c *commandFsVerify) collectVolumeIds() error {
 	topologyInfo, _, err := collectTopologyInfo(c.env, 0)
 	if err != nil {
 		return err
+	}
+	if *c.rehomeShadowed {
+		c.shadowed = findShadowedVolumes(topologyInfo)
 	}
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, nodeInfo *master_pb.DataNodeInfo) {
 		for _, diskInfo := range nodeInfo.DiskInfos {
@@ -182,7 +217,14 @@ func (c *commandFsVerify) collectVolumeIds() error {
 }
 
 func (c *commandFsVerify) verifyChunk(volumeServer pb.ServerAddress, fileId *filer_pb.FileId) error {
-	err := operation.WithVolumeServerClient(false, volumeServer, c.env.option.GrpcDialOption,
+	if err := c.needleStatus(volumeServer, fileId); err != nil && !isNeedleDeletedError(err) {
+		return err
+	}
+	return nil
+}
+
+func (c *commandFsVerify) needleStatus(volumeServer pb.ServerAddress, fileId *filer_pb.FileId) error {
+	return operation.WithVolumeServerClient(false, volumeServer, c.env.option.GrpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
 			_, err := client.VolumeNeedleStatus(context.Background(),
 				&volume_server_pb.VolumeNeedleStatusRequest{
@@ -191,10 +233,10 @@ func (c *commandFsVerify) verifyChunk(volumeServer pb.ServerAddress, fileId *fil
 			return err
 		},
 	)
-	if err != nil && !strings.Contains(err.Error(), storage.ErrorDeleted.Error()) {
-		return err
-	}
-	return nil
+}
+
+func isNeedleDeletedError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), storage.ErrorDeleted.Error())
 }
 
 type ItemEntry struct {
@@ -207,16 +249,17 @@ type ItemEntry struct {
 }
 
 type fsVerifyCounts struct {
-	verified, errors, pruned, restored uint64
+	verified, errors, pruned, restored, rehomed uint64
 }
 
 // repairEntry restores an entry's missing needles when a restore source is
-// set, and prunes it when none of them is restorable.
-func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAttributes, rawChunks, missingChunks []*filer_pb.FileChunk, counts *fsVerifyCounts) {
+// set, and prunes it when none of them is restorable and no chunk sits on a
+// volume the cluster does not know, whose loss is unconfirmed.
+func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAttributes, rawChunks, missingChunks []*filer_pb.FileChunk, unknownVolume bool, counts *fsVerifyCounts) {
 	if len(missingChunks) == 0 {
 		return
 	}
-	if c.restore != nil {
+	if c.restore != nil && !*c.rehomeShadowed {
 		restored, restorable := c.restoreEntry(path, attr, rawChunks, missingChunks)
 		if restored {
 			counts.restored++
@@ -226,6 +269,10 @@ func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAtt
 		}
 	}
 	if !*c.pruneEntries {
+		return
+	}
+	if unknownVolume {
+		fmt.Fprintf(c.writer, "skip pruning %s: a chunk is on a volume the cluster does not know\n", path)
 		return
 	}
 	pruned, pruneErr := c.pruneEntry(path, attr, rawChunks)
@@ -241,7 +288,7 @@ func (c *commandFsVerify) repairEntry(path util.FullPath, attr *filer_pb.FuseAtt
 // An unresolvable manifest is an entry-level failure even when raw chunks are
 // healthy; the readable chunks are still checked so a missing manifest needle
 // can be pruned.
-func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.FileChunk, errorChunksCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk) {
+func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.FileChunk, errorChunksCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk, unknownVolume bool) {
 	dataChunks := chunks
 	manifestResolveFailed := false
 	if resolved, manifestChunks, resolveErr := filer.ResolveChunkManifest(context.Background(), filer.LookupFn(c.env), chunks, 0, math.MaxInt64, nil, true); resolveErr == nil {
@@ -251,13 +298,13 @@ func (c *commandFsVerify) resolveAndVerify(entryPath string, chunks []*filer_pb.
 		fmt.Fprintf(c.writer, "file: %s failed to resolve chunk manifest (%v), verifying readable chunks\n", entryPath, resolveErr)
 		dataChunks = readableChunks(filer.LookupFn(c.env), chunks, math.MaxInt64)
 	}
-	verified, missingChunks = c.verifyEntry(entryPath, dataChunks, errorChunksCount, wg)
+	verified, missingChunks, unknownVolume = c.verifyEntry(entryPath, dataChunks, errorChunksCount, wg)
 	if manifestResolveFailed && verified {
 		// an unreadable manifest is an entry-level failure even with healthy raw needles
 		verified = false
 		errorChunksCount.CompareAndSwap(0, 1)
 	}
-	return verified, missingChunks
+	return verified, missingChunks, unknownVolume
 }
 
 func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup) (counts fsVerifyCounts, err error) {
@@ -272,7 +319,7 @@ func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup)
 		}
 		entryPath := fmt.Sprintf("%s/%s", message.NewParentPath, message.NewEntry.Name)
 		errorChunksCount := atomic.NewUint64(0)
-		verified, missingChunks := c.resolveAndVerify(entryPath, message.NewEntry.Chunks, errorChunksCount, wg)
+		verified, missingChunks, unknownVolume := c.resolveAndVerify(entryPath, message.NewEntry.Chunks, errorChunksCount, wg)
 		if !verified {
 			if err = c.env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 				entryResp, errReq := client.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{
@@ -290,7 +337,7 @@ func (c *commandFsVerify) verifyProcessMetadata(path string, wg *sync.WaitGroup)
 					fmt.Fprintf(c.writer, "file: %s needles:%d failed:%d\n", entryPath, chunkCount, errorChunksCount.Load())
 					counts.errors++
 					c.repairEntry(util.NewFullPath(message.NewParentPath, message.NewEntry.Name),
-						message.NewEntry.Attributes, message.NewEntry.Chunks, missingChunks, &counts)
+						message.NewEntry.Attributes, message.NewEntry.Chunks, missingChunks, unknownVolume, &counts)
 				}
 				return nil
 			}); err != nil {
@@ -374,7 +421,7 @@ func isNeedleMissingError(err error) bool {
 // any chunk failed. missingChunks are the chunks whose needle is missing from
 // every volume location holding its volume, i.e. the data is lost rather than
 // a transient or routing error.
-func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk, errorCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk) {
+func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk, errorCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk, unknownVolume bool) {
 	fileMsg := fmt.Sprintf("file:%s", path)
 	itemIsVerifed := atomic.NewBool(true)
 	// tracks this entry's in-flight verifications so the missing-needle
@@ -440,6 +487,7 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 				missingChunks = append(missingChunks, chunk)
 			}
 		} else {
+			unknownVolume = true
 			if !*c.metadataFromLog {
 				err := fmt.Errorf("volumeId %d not found", chunk.Fid.VolumeId)
 				fmt.Fprintf(c.writer, "%s failed verify fileId %s: %+v\n",
@@ -454,7 +502,7 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 			}
 		}
 	}
-	return itemIsVerifed.Load(), missingChunks
+	return itemIsVerifed.Load(), missingChunks, unknownVolume
 }
 
 // deleteEntryCutoff splits an entry mtime into the conditional-delete fields:
@@ -619,7 +667,7 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (counts fsVerifyCounts,
 			for itemEntry := range outputChan {
 				i := itemEntry.(*ItemEntry)
 				itemPath := string(i.path)
-				verified, missingChunks := c.verifyEntry(itemPath, i.chunks, itemErrCount, &wg)
+				verified, missingChunks, unknownVolume := c.verifyEntry(itemPath, i.chunks, itemErrCount, &wg)
 				if verified && i.manifestUnresolved {
 					verified = false
 					itemErrCount.Add(1)
@@ -630,7 +678,10 @@ func (c *commandFsVerify) verifyTraverseBfs(path string) (counts fsVerifyCounts,
 					}
 					counts.verified++
 				} else {
-					c.repairEntry(i.path, i.attr, i.rawChunks, missingChunks, &counts)
+					c.repairEntry(i.path, i.attr, i.rawChunks, missingChunks, unknownVolume, &counts)
+				}
+				if *c.rehomeShadowed {
+					c.rehomeEntry(i.path, i.attr, i.rawChunks, i.chunks, &counts)
 				}
 			}
 			wg.Wait()
