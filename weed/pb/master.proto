@@ -570,7 +570,8 @@ message GetMasterConfigurationResponse {
   // MIGRATION: fields 8-9 help migrate master.toml [master.maintenance] to admin script plugin. Remove after March 2027.
   string maintenance_scripts = 8;
   uint32 maintenance_sleep_minutes = 9;
-  int64 deletion_retention_ns = 10;
+  // Fork-local fields are numbered from 10000 so upstream additions never collide.
+  int64 deletion_retention_ns = 10000;
 }
 
 message ListClusterNodesRequest {

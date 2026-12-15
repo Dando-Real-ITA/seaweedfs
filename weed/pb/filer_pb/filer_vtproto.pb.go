@@ -4246,9 +4246,11 @@ func (m *GetFilerConfigurationResponse) MarshalToSizedBufferVT(dAtA []byte) (int
 	if m.DeletionRetentionNs != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.DeletionRetentionNs))
 		i--
-		dAtA[i] = 0x1
+		dAtA[i] = 0x4
 		i--
-		dAtA[i] = 0x90
+		dAtA[i] = 0xf1
+		i--
+		dAtA[i] = 0x80
 	}
 	if len(m.Capabilities) > 0 {
 		for iNdEx := len(m.Capabilities) - 1; iNdEx >= 0; iNdEx-- {
@@ -8791,7 +8793,7 @@ func (m *GetFilerConfigurationResponse) SizeVT() (n int) {
 		}
 	}
 	if m.DeletionRetentionNs != 0 {
-		n += 2 + protohelpers.SizeOfVarint(uint64(m.DeletionRetentionNs))
+		n += 3 + protohelpers.SizeOfVarint(uint64(m.DeletionRetentionNs))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -22061,7 +22063,7 @@ func (m *GetFilerConfigurationResponse) UnmarshalVT(dAtA []byte) error {
 			}
 			m.Capabilities = append(m.Capabilities, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
-		case 18:
+		case 10000:
 			if wireType != 0 {
 				return fmt.Errorf("proto: wrong wireType = %d for field DeletionRetentionNs", wireType)
 			}

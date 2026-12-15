@@ -4615,24 +4615,25 @@ func (*GetFilerConfigurationRequest) Descriptor() ([]byte, []int) {
 }
 
 type GetFilerConfigurationResponse struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	Masters             []string               `protobuf:"bytes,1,rep,name=masters,proto3" json:"masters,omitempty"`
-	Replication         string                 `protobuf:"bytes,2,opt,name=replication,proto3" json:"replication,omitempty"`
-	Collection          string                 `protobuf:"bytes,3,opt,name=collection,proto3" json:"collection,omitempty"`
-	MaxMb               uint32                 `protobuf:"varint,4,opt,name=max_mb,json=maxMb,proto3" json:"max_mb,omitempty"`
-	DirBuckets          string                 `protobuf:"bytes,5,opt,name=dir_buckets,json=dirBuckets,proto3" json:"dir_buckets,omitempty"`
-	Cipher              bool                   `protobuf:"varint,7,opt,name=cipher,proto3" json:"cipher,omitempty"`
-	Signature           int32                  `protobuf:"varint,8,opt,name=signature,proto3" json:"signature,omitempty"`
-	MetricsAddress      string                 `protobuf:"bytes,9,opt,name=metrics_address,json=metricsAddress,proto3" json:"metrics_address,omitempty"`
-	MetricsIntervalSec  int32                  `protobuf:"varint,10,opt,name=metrics_interval_sec,json=metricsIntervalSec,proto3" json:"metrics_interval_sec,omitempty"`
-	Version             string                 `protobuf:"bytes,11,opt,name=version,proto3" json:"version,omitempty"`
-	ClusterId           string                 `protobuf:"bytes,12,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
-	FilerGroup          string                 `protobuf:"bytes,13,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
-	MajorVersion        int32                  `protobuf:"varint,14,opt,name=major_version,json=majorVersion,proto3" json:"major_version,omitempty"`
-	MinorVersion        int32                  `protobuf:"varint,15,opt,name=minor_version,json=minorVersion,proto3" json:"minor_version,omitempty"`
-	Digest              string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`             // "md5" or "sha256": the hash behind ETags and chunk digests
-	Capabilities        []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"` // guarantees a caller may require of the filer, such as "lock-required-mark"
-	DeletionRetentionNs int64                  `protobuf:"varint,18,opt,name=deletion_retention_ns,json=deletionRetentionNs,proto3" json:"deletion_retention_ns,omitempty"`
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Masters            []string               `protobuf:"bytes,1,rep,name=masters,proto3" json:"masters,omitempty"`
+	Replication        string                 `protobuf:"bytes,2,opt,name=replication,proto3" json:"replication,omitempty"`
+	Collection         string                 `protobuf:"bytes,3,opt,name=collection,proto3" json:"collection,omitempty"`
+	MaxMb              uint32                 `protobuf:"varint,4,opt,name=max_mb,json=maxMb,proto3" json:"max_mb,omitempty"`
+	DirBuckets         string                 `protobuf:"bytes,5,opt,name=dir_buckets,json=dirBuckets,proto3" json:"dir_buckets,omitempty"`
+	Cipher             bool                   `protobuf:"varint,7,opt,name=cipher,proto3" json:"cipher,omitempty"`
+	Signature          int32                  `protobuf:"varint,8,opt,name=signature,proto3" json:"signature,omitempty"`
+	MetricsAddress     string                 `protobuf:"bytes,9,opt,name=metrics_address,json=metricsAddress,proto3" json:"metrics_address,omitempty"`
+	MetricsIntervalSec int32                  `protobuf:"varint,10,opt,name=metrics_interval_sec,json=metricsIntervalSec,proto3" json:"metrics_interval_sec,omitempty"`
+	Version            string                 `protobuf:"bytes,11,opt,name=version,proto3" json:"version,omitempty"`
+	ClusterId          string                 `protobuf:"bytes,12,opt,name=cluster_id,json=clusterId,proto3" json:"cluster_id,omitempty"`
+	FilerGroup         string                 `protobuf:"bytes,13,opt,name=filer_group,json=filerGroup,proto3" json:"filer_group,omitempty"`
+	MajorVersion       int32                  `protobuf:"varint,14,opt,name=major_version,json=majorVersion,proto3" json:"major_version,omitempty"`
+	MinorVersion       int32                  `protobuf:"varint,15,opt,name=minor_version,json=minorVersion,proto3" json:"minor_version,omitempty"`
+	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`             // "md5" or "sha256": the hash behind ETags and chunk digests
+	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"` // guarantees a caller may require of the filer, such as "lock-required-mark"
+	// Fork-local fields are numbered from 10000 so upstream additions never collide.
+	DeletionRetentionNs int64 `protobuf:"varint,10000,opt,name=deletion_retention_ns,json=deletionRetentionNs,proto3" json:"deletion_retention_ns,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -8283,7 +8284,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
 	"stopTimeNs\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"\xd8\x04\n" +
+	"\x1cGetFilerConfigurationRequest\"\xd9\x04\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +
 	"\vreplication\x18\x02 \x01(\tR\vreplication\x12\x1e\n" +
@@ -8306,8 +8307,8 @@ const file_filer_proto_rawDesc = "" +
 	"\rmajor_version\x18\x0e \x01(\x05R\fmajorVersion\x12#\n" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
-	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x122\n" +
-	"\x15deletion_retention_ns\x18\x12 \x01(\x03R\x13deletionRetentionNs\"\xfd\x03\n" +
+	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x123\n" +
+	"\x15deletion_retention_ns\x18\x90N \x01(\x03R\x13deletionRetentionNs\"\xfd\x03\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +
