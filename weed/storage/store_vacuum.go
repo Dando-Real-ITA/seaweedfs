@@ -14,11 +14,13 @@ import (
 
 var ErrInsufficientSpace = fmt.Errorf("insufficient free space")
 
-// CheckCompactVolume reports the garbage ratio and the read-only causes a
-// sweep may still compact through.
+// CheckCompactVolume reports the garbage ratio a compaction can reclaim, which
+// leaves out deletions still inside the retention window, and the read-only
+// causes a sweep may still compact through.
 func (s *Store) CheckCompactVolume(volumeId needle.VolumeId) (garbageRatio float64, diskSpaceLow, canDeleteMark bool, err error) {
 	if v := s.findVolume(volumeId); v != nil {
-		glog.V(3).Infof("volume %d garbage level: %f", volumeId, v.garbageLevel())
+		garbageRatio = v.reclaimableGarbageLevel(s.deletionRetentionCutoff(time.Now()))
+		glog.V(3).Infof("volume %d garbage level: %f", volumeId, garbageRatio)
 		// diskSpaceLow only counts when it is the sole read-only cause — an
 		// operator mark or I/O quarantine still shields the volume.
 		_, noWriteOrDelete, noWriteCanDelete, isLow := v.ReadOnlyReasons()
@@ -27,25 +29,23 @@ func (s *Store) CheckCompactVolume(volumeId needle.VolumeId) (garbageRatio float
 		// quarantine still wins. A remote-tiered volume carries the same flag
 		// but cannot be compacted in place.
 		canDeleteMark = noWriteCanDelete && !noWriteOrDelete && !v.HasRemoteFile()
-		return v.garbageLevel(), isLow && !noWriteOrDelete && !noWriteCanDelete, canDeleteMark, nil
+		return garbageRatio, isLow && !noWriteOrDelete && !noWriteCanDelete, canDeleteMark, nil
 	}
 	return 0, false, false, fmt.Errorf("volume id %d is not found during check compact: %w", volumeId, ErrVolumeNotFound)
 }
 
 func (s *Store) CompactVolume(vid needle.VolumeId, preallocate int64, compactionBytePerSecond int64, progressFn ProgressFunc) error {
 	if v := s.findVolume(vid); v != nil {
-		if err := ensureCompactVolumeSpace(v, preallocate); err != nil {
+		cutoff := s.deletionRetentionCutoff(time.Now())
+		if err := ensureCompactVolumeSpace(v, preallocate, cutoff); err != nil {
 			return err
 		}
-		opts := &CompactOptions{
-			PreallocateBytes:  preallocate,
-			MaxBytesPerSecond: compactionBytePerSecond,
-			ProgressCallback:  progressFn,
-		}
-		if cutoff := s.deletionRetentionCutoff(time.Now()); !cutoff.IsZero() {
-			opts.retainDeletedSince = cutoff
-		}
-		return v.CompactByIndex(opts)
+		return v.CompactByIndex(&CompactOptions{
+			PreallocateBytes:   preallocate,
+			MaxBytesPerSecond:  compactionBytePerSecond,
+			ProgressCallback:   progressFn,
+			retainDeletedSince: cutoff,
+		})
 	}
 	return fmt.Errorf("volume id %d is not found during compact: %w", vid, ErrVolumeNotFound)
 }
@@ -93,12 +93,13 @@ var (
 // compactionSpaceNeeded estimates what CompactByIndex will write for v: a new
 // .dat holding the live needles with their on-disk framing behind a superblock
 // (or preallocate, when that is larger, since the file is preallocated to it),
-// and a rebuilt index with one entry per live needle. The volume's current size
+// and a rebuilt index with one entry per live needle. Deletions made since
+// retainCutoff are kept too, each with its tombstone and two index entries. The volume's current size
 // is the wrong yardstick: the more garbage a volume holds, the less its
 // compaction writes, and a store that filled up until its volumes went
 // read-only is exactly where the all-garbage volumes must still compact to
 // give the space back (issue #11516). Neither estimate exceeds the current file.
-func compactionSpaceNeeded(v *Volume, preallocate int64) (dataBytes, indexBytes int64) {
+func compactionSpaceNeeded(v *Volume, preallocate int64, retainCutoff time.Time) (dataBytes, indexBytes int64) {
 	datSize, idxSize, _ := v.FileStat()
 	dataBytes, indexBytes = int64(datSize), int64(idxSize)
 
@@ -112,14 +113,18 @@ func compactionSpaceNeeded(v *Volume, preallocate int64) (dataBytes, indexBytes 
 		// GetActualSize(0) is the framing of an empty needle; another
 		// padding unit covers the worst case for any other size.
 		perNeedle := needle.GetActualSize(0, v.Version()) + types.NeedlePaddingSize
+		retainedBytes, retainedCount := v.retainedDeletions(retainCutoff)
+		keptData := liveContent + int64(retainedBytes) + liveCount*perNeedle +
+			int64(retainedCount)*(perNeedle+needle.GetActualSize(0, v.Version()))
+		keptRows := liveCount + 2*int64(retainedCount)
 		// Counters rebuilt from an index file (LevelDB and sorted maps) go
 		// through a Bloom filter with a 0.1% false positive rate that can
 		// count a live needle as deleted. A few percent of headroom covers
 		// that many times over.
-		if estimate := withHeadroom(super_block.SuperBlockSize + liveContent + liveCount*perNeedle); estimate < dataBytes {
+		if estimate := withHeadroom(super_block.SuperBlockSize + keptData); estimate < dataBytes {
 			dataBytes = estimate
 		}
-		if estimate := withHeadroom(liveCount * types.NeedleMapEntrySize); estimate < indexBytes {
+		if estimate := withHeadroom(keptRows * types.NeedleMapEntrySize); estimate < indexBytes {
 			indexBytes = estimate
 		}
 	}
@@ -133,8 +138,8 @@ func withHeadroom(estimate int64) int64 {
 	return estimate + estimate/16
 }
 
-func ensureCompactVolumeSpace(v *Volume, preallocate int64) error {
-	dataBytes, indexBytes := compactionSpaceNeeded(v, preallocate)
+func ensureCompactVolumeSpace(v *Volume, preallocate int64, retainCutoff time.Time) error {
+	dataBytes, indexBytes := compactionSpaceNeeded(v, preallocate, retainCutoff)
 	volumeSize, indexSize, _ := v.FileStat()
 	check := func(dir string, needed int64) error {
 		free := compactionDiskFree(dir)
@@ -188,7 +193,7 @@ func (s *Store) CompactVolumeFiles(vid needle.VolumeId, collection string, locat
 		tempVolume.doClose()
 	}()
 
-	if err := ensureCompactVolumeSpace(tempVolume, preallocate); err != nil {
+	if err := ensureCompactVolumeSpace(tempVolume, preallocate, time.Time{}); err != nil {
 		return err
 	}
 

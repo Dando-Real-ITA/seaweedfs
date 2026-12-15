@@ -134,6 +134,18 @@ func checkCompactedAgainstSnapshot(vid needle.VolumeId, snapshot, copied, expire
 type ProgressFunc func(processed int64) bool
 
 func (v *Volume) garbageLevel() float64 {
+	return v.garbageLevelExcluding(0)
+}
+
+// reclaimableGarbageLevel is the garbage level a compaction keeping the
+// deletions made since cutoff can actually reclaim, so a volume whose garbage is
+// all still retained is not vacuumed over and over for nothing.
+func (v *Volume) reclaimableGarbageLevel(cutoff time.Time) float64 {
+	retained, _ := v.retainedDeletions(cutoff)
+	return v.garbageLevelExcluding(retained)
+}
+
+func (v *Volume) garbageLevelExcluding(retained uint64) float64 {
 	if v.ContentSize() == 0 {
 		return 0
 	}
@@ -145,6 +157,11 @@ func (v *Volume) garbageLevel() float64 {
 		datFileSize, _, _ := v.FileStat()
 		deletedSize = datFileSize - fileSize - super_block.SuperBlockSize
 		fileSize = datFileSize
+	}
+	if retained >= deletedSize {
+		deletedSize = 0
+	} else {
+		deletedSize -= retained
 	}
 	return float64(deletedSize) / float64(fileSize)
 }
@@ -180,7 +197,9 @@ func (v *Volume) CompactByVolumeData(opts *CompactOptions) error {
 		opts = &CompactOptions{}
 	}
 	if !opts.retainDeletedSince.IsZero() {
-		return fmt.Errorf("volume %d: deletion retention requires compaction by index", v.Id)
+		glog.Warningf("volume %d: compacting by volume data without deletion retention", v.Id)
+		stats.VolumeServerVacuumingRetentionCounter.WithLabelValues(v.Collection, "unsupported").Inc()
+		opts.retainDeletedSince = time.Time{}
 	}
 
 	if v.MemoryMapMaxSizeMb != 0 { //it makes no sense to compact in memory
@@ -232,9 +251,6 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 	}
 
 	if v.MemoryMapMaxSizeMb != 0 { //it makes no sense to compact in memory
-		if !opts.retainDeletedSince.IsZero() {
-			return fmt.Errorf("volume %d: deletion retention does not support memory-mapped volumes", v.Id)
-		}
 		return nil
 	}
 	glog.V(3).Infof("Compact2 volume %d ...", v.Id)
@@ -248,29 +264,30 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 	defer v.isCompactionInProgress.Store(false)
 
 	v.lastCompactRetention = nil
-	if opts.retainDeletedSince.IsZero() {
+	retainedIndexSize, unsupported := int64(0), ""
+	if !opts.retainDeletedSince.IsZero() {
+		if unsupported = v.deletionRetentionUnsupported(); unsupported == "" {
+			// A batch may roll back its index writes if its fsync fails.
+			v.dataFileSyncLock.Lock()
+			info, err := os.Stat(v.FileName(".idx"))
+			v.dataFileSyncLock.Unlock()
+			if err != nil {
+				return fmt.Errorf("read index size for retained compaction: %w", err)
+			}
+			// The copy covers whole rows only; makeupDiff replays a row still being written.
+			retainedIndexSize = info.Size() - info.Size()%NeedleMapEntrySize
+		}
+		if unsupported != "" {
+			// Retention is best effort: a volume it cannot cover still reclaims its space.
+			glog.Warningf("volume %d: compacting without deletion retention: %s", v.Id, unsupported)
+			stats.VolumeServerVacuumingRetentionCounter.WithLabelValues(v.Collection, "unsupported").Inc()
+		}
+	}
+	if opts.retainDeletedSince.IsZero() || unsupported != "" {
 		v.lastCompactIndexOffset = v.IndexFileSize()
 	} else {
 		v.lastCompactRetention = &vacuumRetention{cutoff: opts.retainDeletedSince}
-		if v.Version() != needle.Version3 ||
-			(v.needleMapKind != NeedleMapInMemory &&
-				v.needleMapKind != NeedleMapLevelDb &&
-				v.needleMapKind != NeedleMapLevelDbMedium &&
-				v.needleMapKind != NeedleMapLevelDbLarge) ||
-			v.IsReadOnly() {
-			return fmt.Errorf("volume %d: deletion retention requires a writable version 3 volume with a supported index", v.Id)
-		}
-		// A batch may roll back its index writes if its fsync fails.
-		v.dataFileSyncLock.Lock()
-		info, err := os.Stat(v.FileName(".idx"))
-		v.dataFileSyncLock.Unlock()
-		if err != nil {
-			return fmt.Errorf("read index size for retained compaction: %w", err)
-		}
-		if info.Size()%NeedleMapEntrySize != 0 {
-			return fmt.Errorf("volume %d: incomplete index row at size %d", v.Id, info.Size())
-		}
-		v.lastCompactIndexOffset = uint64(info.Size())
+		v.lastCompactIndexOffset = uint64(retainedIndexSize)
 	}
 	v.lastCompactRevision = v.SuperBlock.CompactionRevision
 	glog.V(3).Infof("creating copies for volume %d ...", v.Id)
@@ -335,13 +352,8 @@ func (v *Volume) CommitCompact() error {
 		}
 		return errTieredVolumeCompact(v.Id)
 	}
-	if retention := v.lastCompactRetention; retention != nil {
-		if !retention.ready {
-			return fmt.Errorf("volume %d: retained compaction copy did not complete", v.Id)
-		}
-		if v.IsReadOnly() {
-			return fmt.Errorf("volume %d became read-only during retained compaction", v.Id)
-		}
+	if retention := v.lastCompactRetention; retention != nil && !retention.ready {
+		return fmt.Errorf("volume %d: retained compaction copy did not complete", v.Id)
 	}
 	// A duplicate commit must fail before it closes the live files.
 	if err := v.checkCompactFiles(); err != nil {
@@ -413,6 +425,12 @@ func (v *Volume) CommitCompact() error {
 	}
 	if e != nil {
 		return e
+	}
+	if retention := v.lastCompactRetention; retention != nil {
+		v.deletionAges.replace(&retention.ages)
+		retention.report(v.Id, v.Collection)
+	} else {
+		v.deletionAges.reset()
 	}
 	v.lastCompactRetention = nil
 	glog.V(3).Infof("Finish committing volume %d", v.Id)
@@ -762,32 +780,48 @@ func (v *Volume) makeupDiff(newDatFileName, newIdxFileName, oldDatFileName, oldI
 	if oldDatCompactRevision+1 != newDatCompactRevision {
 		return fmt.Errorf("oldDatFile %s 's compact revision is %d while newDatFile %s 's compact revision is %d", oldDatFileName, oldDatCompactRevision, newDatFileName, newDatCompactRevision)
 	}
-	if v.lastCompactRetention != nil {
+	retention, now := v.lastCompactRetention, time.Now()
+	if retention != nil {
 		if err := checkRetentionOffsets(oldDatBackend); err != nil {
-			return err
+			glog.Warningf("volume %d: stamping deletions made during compaction with the commit time: %v", v.Id, err)
+			retention = nil
 		}
 	}
 
 	for key, increIdxEntry := range incrementedHasUpdatedIndexEntry {
 
-		if v.lastCompactRetention != nil && !isLiveIndexEntry(increIdxEntry.offset, increIdxEntry.size) {
+		if retention != nil && !isLiveIndexEntry(increIdxEntry.offset, increIdxEntry.size) {
 			value, found := v.nm.Get(key)
-			if !found || !value.Size.IsDeleted() || value.Offset.IsZero() {
-				return fmt.Errorf("volume %d: cannot resolve payload for concurrent deletion of needle %s", v.Id, key)
+			payloadSize := Size(0)
+			if found && value.Size.IsDeleted() && !value.Offset.IsZero() {
+				payloadSize = -value.Size
+				if value.Size == TombstoneFileSize {
+					// A sorted index keeps only the payload offset of a deletion.
+					payloadSize = 0
+					if n, _, _, err := needle.ReadNeedleHeader(oldDatBackend, v.Version(), value.Offset.ToActualOffset()); err == nil && n.Id == key && n.Size > 0 {
+						payloadSize = n.Size
+					}
+				}
 			}
-			if value.Size != TombstoneFileSize {
+			if payloadSize > 0 {
 				if _, err := idx.Seek(0, io.SeekEnd); err != nil {
 					return fmt.Errorf("seek compacted index %s: %w", newIdxFileName, err)
 				}
-				payload := needle_map.NeedleValue{Key: key, Offset: value.Offset, Size: -value.Size}
+				payload := needle_map.NeedleValue{Key: key, Offset: value.Offset, Size: payloadSize}
 				tombstone := vacuumTombstone{payload, increIdxEntry.offset, increIdxEntry.size}
 				// Keep tail deletions with their original stamps. The next copy
 				// can age them out without risking a live entry in this copy.
-				if _, err := tombstone.copy(oldDatBackend, dstDatBackend, idx, time.Time{}); err != nil {
+				_, outcome, deletedAtNs, err := tombstone.copy(oldDatBackend, dstDatBackend, idx, time.Time{}, now)
+				if err != nil {
 					return err
 				}
-				continue
+				v.lastCompactRetention.record(outcome, deletedAtNs, payload.Size)
+				if outcome != retentionDropped {
+					continue
+				}
 			}
+			// Otherwise the needle copied with the snapshot, if any, stays
+			// behind a commit-time tombstone.
 		}
 
 		idxEntryBytes := needle_map.ToBytes(key, increIdxEntry.offset, increIdxEntry.size)
@@ -824,7 +858,7 @@ func (v *Volume) makeupDiff(newDatFileName, newIdxFileName, oldDatFileName, oldI
 			fakeDelNeedle := new(needle.Needle)
 			fakeDelNeedle.Id = key
 			fakeDelNeedle.Cookie = 0x12345678
-			fakeDelNeedle.AppendAtNs = uint64(time.Now().UnixNano())
+			fakeDelNeedle.AppendAtNs = uint64(now.UnixNano())
 			fakeDelOffset, _, _, appendErr := fakeDelNeedle.Append(dstDatBackend, v.Version())
 			if appendErr != nil {
 				return fmt.Errorf("append deleted %d failed: %v", key, appendErr)
@@ -1175,7 +1209,7 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		return err
 	}
 	if len(deleted) != 0 {
-		if err = retention.appendTombstones(opts, deleted, srcDatBackend, dstDatBackend, dstCacheDropper, writeThrottler); err != nil {
+		if err = retention.appendTombstones(opts, deleted, srcDatBackend, dstDatBackend, dstCacheDropper, writeThrottler, now); err != nil {
 			return err
 		}
 	}

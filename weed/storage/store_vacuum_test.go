@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -42,12 +43,33 @@ func stubCompactionDiskFree(t *testing.T, free uint64) {
 	t.Cleanup(func() { compactionDiskFree = prev })
 }
 
+func TestCompactionSpaceNeeded_CoversRetainedDeletions(t *testing.T) {
+	v := newVolumeWithGarbage(t, 20, 2000)
+	cutoff := time.Now().Add(-time.Hour)
+	withoutRetention, withoutIndex := compactionSpaceNeeded(v, 0, time.Time{})
+	dataBytes, indexBytes := compactionSpaceNeeded(v, 0, cutoff)
+	if dataBytes <= withoutRetention || indexBytes <= withoutIndex {
+		t.Fatalf("estimate with retention %d+%d does not exceed the live-only %d+%d", dataBytes, indexBytes, withoutRetention, withoutIndex)
+	}
+	if err := v.CompactByIndex(&CompactOptions{retainDeletedSince: cutoff}); err != nil {
+		t.Fatal(err)
+	}
+	written, err := filepath.Glob(v.FileName(".cp[dx]"))
+	if err != nil || len(written) != 2 {
+		t.Fatalf("compaction files %v: %v", written, err)
+	}
+	datSize, idxSize := fileSize(t, v.FileName(".cpd")), fileSize(t, v.FileName(".cpx"))
+	if datSize > dataBytes || idxSize > indexBytes {
+		t.Fatalf("retained compaction wrote %d+%d bytes, above the estimate %d+%d", datSize, idxSize, dataBytes, indexBytes)
+	}
+}
+
 func TestCompactionSpaceNeeded_CountsLiveBytesNotVolumeSize(t *testing.T) {
 	v := newVolumeWithGarbage(t, 20, 2000)
 	datSize, idxSize, _ := v.FileStat()
 	liveContent := int64(v.ContentSize() - v.DeletedSize())
 
-	dataBytes, indexBytes := compactionSpaceNeeded(v, 0)
+	dataBytes, indexBytes := compactionSpaceNeeded(v, 0, time.Time{})
 
 	if dataBytes < liveContent+super_block.SuperBlockSize {
 		t.Fatalf("data estimate %d does not cover the %d live content bytes plus the superblock", dataBytes, liveContent)
@@ -64,7 +86,7 @@ func TestCompactionSpaceNeeded_AllGarbageNeedsAlmostNothing(t *testing.T) {
 	v := newVolumeWithGarbage(t, 0, 2000)
 	datSize, _, _ := v.FileStat()
 
-	dataBytes, indexBytes := compactionSpaceNeeded(v, 0)
+	dataBytes, indexBytes := compactionSpaceNeeded(v, 0, time.Time{})
 
 	if needed := dataBytes + indexBytes; needed > int64(datSize)/10 {
 		t.Fatalf("an all-garbage volume of %d bytes still asks for %d bytes", datSize, needed)
@@ -76,7 +98,7 @@ func TestCompactionSpaceNeeded_NeverAboveCurrentVolume(t *testing.T) {
 	v := newVolumeWithGarbage(t, 200, 0)
 	datSize, idxSize, _ := v.FileStat()
 
-	dataBytes, indexBytes := compactionSpaceNeeded(v, 0)
+	dataBytes, indexBytes := compactionSpaceNeeded(v, 0, time.Time{})
 
 	if dataBytes > int64(datSize) || indexBytes > int64(idxSize) {
 		t.Fatalf("estimate data=%d index=%d exceeds the current files data=%d index=%d", dataBytes, indexBytes, datSize, idxSize)
@@ -89,7 +111,7 @@ func TestCompactionSpaceNeeded_PreallocateWinsForDataOnly(t *testing.T) {
 	v := newVolumeWithGarbage(t, 5, 5)
 	const preallocate = int64(1) << 30
 
-	dataBytes, indexBytes := compactionSpaceNeeded(v, preallocate)
+	dataBytes, indexBytes := compactionSpaceNeeded(v, preallocate, time.Time{})
 
 	if dataBytes != preallocate {
 		t.Fatalf("data estimate %d, want the preallocate size %d", dataBytes, preallocate)
@@ -104,19 +126,19 @@ func TestEnsureCompactVolumeSpace_FullDiskWithGarbage(t *testing.T) {
 	// size, but well above what compacting its live needles will write.
 	v := newVolumeWithGarbage(t, 20, 2000)
 	datSize, idxSize, _ := v.FileStat()
-	dataBytes, indexBytes := compactionSpaceNeeded(v, 0)
+	dataBytes, indexBytes := compactionSpaceNeeded(v, 0, time.Time{})
 	needed := dataBytes + indexBytes
 	if uint64(needed) >= datSize+idxSize {
 		t.Fatalf("test setup: estimate %d is not below volume size %d", needed, datSize+idxSize)
 	}
 
 	stubCompactionDiskFree(t, uint64(needed))
-	if err := ensureCompactVolumeSpace(v, 0); err != nil {
+	if err := ensureCompactVolumeSpace(v, 0, time.Time{}); err != nil {
 		t.Fatalf("free %d covers the estimate %d, volume is %d: unexpected %v", needed, needed, datSize+idxSize, err)
 	}
 
 	stubCompactionDiskFree(t, uint64(needed)-1)
-	err := ensureCompactVolumeSpace(v, 0)
+	err := ensureCompactVolumeSpace(v, 0, time.Time{})
 	if !errors.Is(err, ErrInsufficientSpace) {
 		t.Fatalf("free %d below the estimate %d: got %v, want ErrInsufficientSpace", needed-1, needed, err)
 	}
@@ -134,7 +156,7 @@ func TestEnsureCompactVolumeSpace_SeparateIndexDisk(t *testing.T) {
 			t.Fatalf("write needle %d: %v", i, err)
 		}
 	}
-	dataBytes, indexBytes := compactionSpaceNeeded(v, 0)
+	dataBytes, indexBytes := compactionSpaceNeeded(v, 0, time.Time{})
 
 	free := map[string]uint64{dataDir: uint64(dataBytes), idxDir: uint64(indexBytes)}
 	prevFree, prevSame := compactionDiskFree, compactionSameFilesystem
@@ -142,13 +164,13 @@ func TestEnsureCompactVolumeSpace_SeparateIndexDisk(t *testing.T) {
 	compactionSameFilesystem = func(string, string) bool { return false }
 	t.Cleanup(func() { compactionDiskFree, compactionSameFilesystem = prevFree, prevSame })
 
-	if err := ensureCompactVolumeSpace(v, 0); err != nil {
+	if err := ensureCompactVolumeSpace(v, 0, time.Time{}); err != nil {
 		t.Fatalf("each disk covers its own share: unexpected %v", err)
 	}
 	// Plenty of room on the data disk cannot make up for a full index disk.
 	free[dataDir] = uint64(dataBytes) * 10
 	free[idxDir] = uint64(indexBytes) - 1
-	if err := ensureCompactVolumeSpace(v, 0); !errors.Is(err, ErrInsufficientSpace) {
+	if err := ensureCompactVolumeSpace(v, 0, time.Time{}); !errors.Is(err, ErrInsufficientSpace) {
 		t.Fatalf("full index disk: got %v, want ErrInsufficientSpace", err)
 	}
 
@@ -157,18 +179,18 @@ func TestEnsureCompactVolumeSpace_SeparateIndexDisk(t *testing.T) {
 	compactionSameFilesystem = func(string, string) bool { return true }
 	free[dataDir] = uint64(dataBytes+indexBytes) - 1
 	free[idxDir] = uint64(dataBytes+indexBytes) - 1
-	if err := ensureCompactVolumeSpace(v, 0); !errors.Is(err, ErrInsufficientSpace) {
+	if err := ensureCompactVolumeSpace(v, 0, time.Time{}); !errors.Is(err, ErrInsufficientSpace) {
 		t.Fatalf("shared filesystem short of the sum: got %v, want ErrInsufficientSpace", err)
 	}
 	free[dataDir] = uint64(dataBytes + indexBytes)
 	free[idxDir] = uint64(dataBytes + indexBytes)
-	if err := ensureCompactVolumeSpace(v, 0); err != nil {
+	if err := ensureCompactVolumeSpace(v, 0, time.Time{}); err != nil {
 		t.Fatalf("shared filesystem covering the sum: unexpected %v", err)
 	}
 	// A mount point the identity check cannot see: the index directory
 	// reports its own, smaller pool and must still be checked.
 	free[idxDir] = uint64(indexBytes) - 1
-	if err := ensureCompactVolumeSpace(v, 0); !errors.Is(err, ErrInsufficientSpace) {
+	if err := ensureCompactVolumeSpace(v, 0, time.Time{}); !errors.Is(err, ErrInsufficientSpace) {
 		t.Fatalf("index mount point short of the index: got %v, want ErrInsufficientSpace", err)
 	}
 }
@@ -201,7 +223,7 @@ func TestCompactionSpaceNeededCoversNeedleFraming(t *testing.T) {
 	}
 	datSize, _, _ := v.FileStat()
 
-	dataBytes, _ := compactionSpaceNeeded(v, 0)
+	dataBytes, _ := compactionSpaceNeeded(v, 0, time.Time{})
 	if dataBytes < int64(datSize) {
 		t.Fatalf("estimate %d below .dat size %d for an all-live volume: missing per-needle framing", dataBytes, datSize)
 	}

@@ -530,7 +530,7 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 		return 0, syncErr
 	}
 	if tombstoned {
-		if err = v.publishDeleteRequest(n, offset); err != nil {
+		if err = v.publishDeleteRequest(n, offset, size); err != nil {
 			return size, err
 		}
 	}
@@ -565,7 +565,7 @@ func (v *Volume) doDeleteRequest(n *needle.Needle) (Size, error) {
 	if err != nil || !tombstoned {
 		return size, err
 	}
-	if err = v.publishDeleteRequest(n, offset); err != nil {
+	if err = v.publishDeleteRequest(n, offset, size); err != nil {
 		return size, err
 	}
 	return size, nil
@@ -594,7 +594,7 @@ func (v *Volume) appendDeleteRequest(n *needle.Needle) (size Size, offset uint64
 	return size, offset, true, nil
 }
 
-func (v *Volume) publishDeleteRequest(n *needle.Needle, offset uint64) error {
+func (v *Volume) publishDeleteRequest(n *needle.Needle, offset uint64, size Size) error {
 	if err := v.nm.Delete(n.Id, ToOffset(int64(offset))); err != nil {
 		// The map already dropped the needle, so a retry, durable or not, would
 		// ack without the missing .idx row. Stop taking writes.
@@ -606,6 +606,10 @@ func (v *Volume) publishDeleteRequest(n *needle.Needle, offset uint64) error {
 	if n.Id == v.lastWriteNeedleKey {
 		v.lastWriteAppendAtNs, v.lastWriteNeedleKey = 0, 0
 		v.lastWriteDeleted = true
+	}
+	// A tiered volume appends no tombstone, so it has no deletion time.
+	if !v.HasRemoteFile() {
+		v.deletionAges.add(int64(n.AppendAtNs), uint64(size))
 	}
 	return nil
 }
@@ -668,6 +672,7 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 	stagedWriteOffsets := make([]uint64, len(run))
 	stagedWriteOk := make([]bool, len(run))
 	stagedDeleteOffsets := make([]uint64, len(run))
+	stagedDeleteSizes := make([]Size, len(run))
 	stagedDeleteOk := make([]bool, len(run))
 	needIndexSync := false
 	for i := 0; i < len(run); i++ {
@@ -701,6 +706,7 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 					needIndexSync = true
 					if tombstoned {
 						stagedDeleteOffsets[i] = offset
+						stagedDeleteSizes[i] = size
 						stagedDeleteOk[i] = true
 					}
 				}
@@ -759,7 +765,7 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 				}
 			}
 		} else if stagedDeleteOk[i] {
-			if perr := v.publishDeleteRequest(run[i].N, stagedDeleteOffsets[i]); perr != nil {
+			if perr := v.publishDeleteRequest(run[i].N, stagedDeleteOffsets[i], stagedDeleteSizes[i]); perr != nil {
 				run[i].UpdateResult(0, 0, false, perr)
 				refused = true
 			}

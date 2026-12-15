@@ -214,7 +214,7 @@ func testIndexCompactionRetainsDeletedNeedles(t *testing.T, kind NeedleMapKind) 
 	}
 }
 
-func TestIndexCompactionRetentionRefusesUnknownDeletionTime(t *testing.T) {
+func TestIndexCompactionRetentionRestampsUnknownDeletionTime(t *testing.T) {
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
 	if err != nil {
@@ -233,20 +233,187 @@ func TestIndexCompactionRetentionRefusesUnknownDeletionTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	opts := &CompactOptions{retainDeletedSince: time.Now().Add(-time.Hour)}
-	if err := v.CompactByIndex(opts); err != nil {
-		t.Fatal(err)
-	}
 	backdateAppendAtNs(t, v, offset.ToActualOffset(), 0, 0)
-	if err := v.CompactByIndex(opts); err == nil {
-		t.Fatal("compaction succeeded without a valid deletion time")
+
+	// An unknown deletion time must neither block compaction nor lose the data:
+	// the file is kept and its window restarts from this compaction.
+	beforeCompaction := time.Now()
+	if err := v.CompactByIndex(&CompactOptions{retainDeletedSince: beforeCompaction.Add(-time.Hour)}); err != nil {
+		t.Fatalf("compaction with an unknown deletion time: %v", err)
 	}
-	if err := v.CommitCompact(); err == nil {
-		t.Fatal("commit succeeded after a failed retained compaction")
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit: %v", err)
 	}
 	got := &needle.Needle{Id: n.Id}
 	if _, err := v.readNeedle(got, &ReadOption{ReadDeleted: true}, nil); err != nil || !bytes.Equal(got.Data, n.Data) {
-		t.Fatalf("failed compaction lost deleted data: %v", err)
+		t.Fatalf("restamped deletion lost its data: %v", err)
+	}
+	if _, err := v.readNeedle(&needle.Needle{Id: n.Id}, nil, nil); !errors.Is(err, ErrorDeleted) && !errors.Is(err, ErrorNotFound) {
+		t.Fatalf("restamped needle became readable: %v", err)
+	}
+	if level := v.reclaimableGarbageLevel(beforeCompaction.Add(-time.Hour)); level != 0 {
+		t.Fatalf("restamped deletion counted as reclaimable: %f", level)
+	}
+
+	if err := v.CompactByIndex(&CompactOptions{retainDeletedSince: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CommitCompact(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.readNeedle(&needle.Needle{Id: n.Id}, &ReadOption{ReadDeleted: true}, nil); !errors.Is(err, ErrorNotFound) {
+		t.Fatalf("restamped deletion never expired: %v", err)
+	}
+}
+
+// Read-only-can-delete and low-disk volumes are the ones vacuum is most often
+// asked to reclaim, so they must keep the window like writable ones.
+func TestStoreVacuumRetainsDeletionsOnReadOnlyVolumes(t *testing.T) {
+	for _, mode := range []string{"read-only-can-delete", "disk-space-low"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			store := newSingleDirStore(t, dir)
+			const vid = needle.VolumeId(7)
+			if err := store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.Version3, 0, types.HardDriveType, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SetDeletionRetention(72 * time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			stubCompactionDiskFree(t, 1<<50)
+			var needles []*needle.Needle
+			for i := uint64(1); i <= 4; i++ {
+				n := newRandomNeedle(i)
+				if _, err := store.WriteVolumeNeedle(vid, n, true, false); err != nil {
+					t.Fatal(err)
+				}
+				needles = append(needles, n)
+			}
+			if mode == "disk-space-low" {
+				store.Locations[0].isDiskSpaceLow.Store(true)
+			} else if err := store.MarkVolumeReadonly(vid, true, false); err != nil {
+				t.Fatal(err)
+			}
+			if !store.GetVolume(vid).IsReadOnly() {
+				t.Fatal("precondition: the volume is read-only")
+			}
+			remove := func(n *needle.Needle) {
+				t.Helper()
+				if _, err := store.DeleteVolumeNeedle(vid, &needle.Needle{Id: n.Id, Cookie: n.Cookie}, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// One deletion before each copy and one while it runs; after the
+			// first commit a marked volume reloads into a sorted index.
+			remove(needles[0])
+			for _, during := range needles[1:3] {
+				if err := store.CompactVolume(vid, 0, 0, nil); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				remove(during)
+				if _, _, err := store.CommitCompactVolume(vid); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+			}
+			if _, count := store.GetVolume(vid).deletionAges.retainedSince(time.Now().Add(-time.Hour)); count != 3 {
+				t.Fatalf("retained deletions tallied = %d, want 3", count)
+			}
+			// A copy made while a deletion lands leaves a duplicate payload,
+			// which the next vacuum reclaims; then nothing reclaimable remains.
+			compactAndCommit := func() {
+				t.Helper()
+				if err := store.CompactVolume(vid, 0, 0, nil); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if _, _, err := store.CommitCompactVolume(vid); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+			}
+			compactAndCommit()
+			if ratio, _, _, err := store.CheckCompactVolume(vid); err != nil || ratio != 0 {
+				t.Fatalf("garbage inside the window = %f, %v; want 0", ratio, err)
+			}
+			settled, _, _ := store.GetVolume(vid).FileStat()
+			compactAndCommit()
+			if size, _, _ := store.GetVolume(vid).FileStat(); size != settled {
+				t.Fatalf("a vacuum with nothing reclaimable changed the volume from %d to %d bytes", settled, size)
+			}
+			store.Close()
+
+			// The mark is not persisted, so the reopened volume is writable
+			// and indexes the kept deletions from its .idx.
+			store = newSingleDirStore(t, dir)
+			defer store.Close()
+			v := store.GetVolume(vid)
+			for _, n := range needles[:3] {
+				got := &needle.Needle{Id: n.Id}
+				if _, err := v.readNeedle(got, &ReadOption{ReadDeleted: true}, nil); err != nil || !bytes.Equal(got.Data, n.Data) {
+					t.Fatalf("deleted needle %v was not retained: %v", n.Id, err)
+				}
+			}
+			got := &needle.Needle{Id: needles[3].Id}
+			if _, err := v.readNeedle(got, nil, nil); err != nil || !bytes.Equal(got.Data, needles[3].Data) {
+				t.Fatalf("live needle: %v", err)
+			}
+		})
+	}
+}
+
+func TestReclaimableGarbageLevelExcludesRetainedDeletions(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	var deleted *needle.Needle
+	for id := uint64(1); id <= 2; id++ {
+		n := newRandomNeedle(id)
+		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if deleted == nil {
+			deleted = n
+		}
+	}
+	if _, err := v.deleteNeedle2(&needle.Needle{Id: deleted.Id, Cookie: deleted.Cookie}, false); err != nil {
+		t.Fatal(err)
+	}
+	if v.garbageLevel() == 0 {
+		t.Fatal("deletion produced no garbage")
+	}
+	if level := v.reclaimableGarbageLevel(time.Now().Add(-time.Hour)); level != 0 {
+		t.Fatalf("garbage inside the window = %f, want 0", level)
+	}
+	if level := v.reclaimableGarbageLevel(time.Now().Add(time.Hour)); level != v.garbageLevel() {
+		t.Fatalf("garbage past the window = %f, want %f", level, v.garbageLevel())
+	}
+	if level := v.reclaimableGarbageLevel(time.Time{}); level != v.garbageLevel() {
+		t.Fatalf("garbage without retention = %f, want %f", level, v.garbageLevel())
+	}
+}
+
+func TestDeletionAgesBucketsAndPrunes(t *testing.T) {
+	var ages deletionAges
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 4*maxDeletionAgeBuckets; i++ {
+		ages.add(base.Add(time.Duration(i)*time.Minute).UnixNano(), 1)
+	}
+	ages.add(0, 100)
+	ages.add(base.UnixNano(), 0)
+	if got, count := ages.retainedSince(base.Add(-time.Minute)); got != 4*maxDeletionAgeBuckets || count != 4*maxDeletionAgeBuckets {
+		t.Fatalf("total retained = %d bytes in %d needles, want %d of each", got, count, 4*maxDeletionAgeBuckets)
+	}
+	if n := len(ages.buckets); n > maxDeletionAgeBuckets {
+		t.Fatalf("%d buckets exceed the cap %d", n, maxDeletionAgeBuckets)
+	}
+	// Buckets are dated by their newest deletion, so a cutoff may only
+	// over-count what is still retained, never under-count it.
+	half := base.Add(2 * maxDeletionAgeBuckets * time.Minute)
+	if got, _ := ages.retainedSince(half); got < 2*maxDeletionAgeBuckets {
+		t.Fatalf("retained since half = %d, want at least %d", got, 2*maxDeletionAgeBuckets)
+	}
+	if got, _ := ages.retainedSince(base.Add(time.Duration(4*maxDeletionAgeBuckets) * time.Minute)); got != 0 {
+		t.Fatalf("retained past the newest deletion = %d, want 0", got)
 	}
 }
