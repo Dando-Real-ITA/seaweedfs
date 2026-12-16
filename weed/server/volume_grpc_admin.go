@@ -279,6 +279,9 @@ func volumeStatusError(err error) error {
 	if errors.Is(err, storage.ErrVolumeNotEmpty) {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
+	if errors.Is(err, storage.ErrVolumeHasRetainedDeletions) {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
 	if errors.Is(err, storage.ErrInsufficientSpace) {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	}

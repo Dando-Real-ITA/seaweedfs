@@ -32,6 +32,10 @@ func TestVolumeStatusErrorDistinguishesAbsentFromTransportFailure(t *testing.T) 
 	assert.Equal(t, codes.FailedPrecondition, status.Code(notEmpty))
 	assert.Contains(t, notEmpty.Error(), "volume not empty")
 
+	retained := volumeStatusError(storage.ErrVolumeHasRetainedDeletions)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(retained))
+	assert.Contains(t, retained.Error(), "volume not empty")
+
 	noSpace := volumeStatusError(fmt.Errorf("compact volume 17: %w", storage.ErrInsufficientSpace))
 	assert.Equal(t, codes.ResourceExhausted, status.Code(noSpace))
 	assert.Contains(t, noSpace.Error(), "insufficient free space")

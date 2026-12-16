@@ -18,6 +18,7 @@ var ErrorNotFound = errors.New("not found")
 var ErrorDeleted = errors.New("already deleted")
 var ErrorSizeMismatch = errors.New("size mismatch")
 var ErrorReadOnly = errors.New("read only")
+var ErrVolumeHasRetainedDeletions = errors.New("volume not empty: deletions are inside the recovery retention window")
 
 // isFileUnchanged checks whether this needle to write is same as last one.
 // It requires serialized access in the same volume.

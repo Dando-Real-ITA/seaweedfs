@@ -85,6 +85,58 @@ func (v *Volume) retainedDeletions(cutoff time.Time) (bytes, count uint64) {
 	return v.deletionAges.retainedSince(cutoff)
 }
 
+// hasRetainedDeletions checks the in-memory tally first, then replays .idx so
+// a volume loaded after restart cannot lose this deletion safeguard.
+func (v *Volume) hasRetainedDeletions(cutoff time.Time) (bool, error) {
+	if cutoff.IsZero() || v.MemoryMapMaxSizeMb != 0 || v.Version() != needle.Version3 {
+		return false, nil
+	}
+	if _, count := v.deletionAges.retainedSince(cutoff); count > 0 {
+		return true, nil
+	}
+	datSize, _, err := v.DataBackend.GetStat()
+	if err != nil {
+		return false, fmt.Errorf("stat data file: %w", err)
+	}
+	if uint64(datSize) >= MaxPossibleVolumeSize {
+		return false, nil
+	}
+	index, err := os.Open(v.FileName(".idx"))
+	if err != nil {
+		return false, fmt.Errorf("open recovery index: %w", err)
+	}
+	defer index.Close()
+	info, err := index.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat recovery index: %w", err)
+	}
+	if info.Size()%NeedleMapEntrySize != 0 {
+		return false, fmt.Errorf("recovery index has a partial trailing row")
+	}
+	deleted := make(map[NeedleId]vacuumTombstone)
+	if _, err := replayIdxSnapshot(needle_map.NewMemDb(), index, deleted); err != nil {
+		return false, fmt.Errorf("scan recovery index: %w", err)
+	}
+	now := time.Now()
+	for _, tombstone := range deleted {
+		payloadAt := tombstone.payload.Offset.ToActualOffset()
+		if _, err := tombstone.readRecord(v.DataBackend, payloadAt, tombstone.payload.Size); err != nil {
+			return false, fmt.Errorf("verify retained payload %s: %w", tombstone.payload.Key, err)
+		}
+		_, deletedAtNs, err := tombstone.readDeletion(v.DataBackend, payloadAt, now)
+		if err != nil {
+			// Compaction restamps an unknown deletion time and retains a readable
+			// payload for one more window, so do not let an empty-volume sweep
+			// destroy it before that compaction can apply the same policy.
+			return true, nil
+		}
+		if !time.Unix(0, deletedAtNs).Before(cutoff) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 type vacuumTombstone struct {
 	payload needle_map.NeedleValue
 	offset  Offset

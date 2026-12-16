@@ -1397,6 +1397,7 @@ func (s *Store) DeleteVolume(i needle.VolumeId, onlyEmpty bool, onlyGarbage bool
 // removal, so a write or mount cannot slip between the check on one copy and
 // the destroy of another and leave a partial delete.
 func (s *Store) deleteVolumeGuarded(i needle.VolumeId, onlyEmpty bool, onlyGarbage bool, keepRemoteData bool) error {
+	retainCutoff := s.deletionRetentionCutoff(time.Now())
 	var lockedLocations []*DiskLocation
 	var lockedVolumes []*Volume
 	unlockAll := func() {
@@ -1423,8 +1424,33 @@ func (s *Store) deleteVolumeGuarded(i needle.VolumeId, onlyEmpty bool, onlyGarba
 	}
 
 	for _, v := range lockedVolumes {
+		if onlyGarbage {
+			retained, err := v.hasRetainedDeletions(retainCutoff)
+			if err != nil {
+				return fmt.Errorf("DeleteVolume %d cannot establish recovery retention state for volume on disk %d: %w", i, v.diskId, err)
+			}
+			if retained {
+				return fmt.Errorf("DeleteVolume %d: %w", i, ErrVolumeHasRetainedDeletions)
+			}
+		}
 		if err := v.checkDeletableLocked(onlyEmpty, onlyGarbage); err != nil {
 			return fmt.Errorf("DeleteVolume %d: %w", i, err)
+		}
+	}
+
+	// Recheck every copy immediately before starting destructive work. All
+	// volume locks remain held through the delete loop, so no index mutation
+	// can invalidate these results between validation and removal.
+	for _, v := range lockedVolumes {
+		if !onlyGarbage {
+			continue
+		}
+		retained, err := v.hasRetainedDeletions(retainCutoff)
+		if err != nil {
+			return fmt.Errorf("DeleteVolume %d cannot establish recovery retention state for volume on disk %d: %w", i, v.diskId, err)
+		}
+		if retained {
+			return fmt.Errorf("DeleteVolume %d: %w", i, ErrVolumeHasRetainedDeletions)
 		}
 	}
 

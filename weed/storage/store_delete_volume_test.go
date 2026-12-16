@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -61,5 +62,55 @@ func TestDeleteVolumeOnlyGarbage(t *testing.T) {
 	}
 	if _, found := store.Locations[0].FindVolume(5); found {
 		t.Fatal("fully deleted volume survived")
+	}
+}
+
+func TestDeleteVolumeOnlyGarbageRespectsDeletionRetention(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deletionAge time.Duration
+		retention   time.Duration
+		wantRetain  bool
+	}{
+		{name: "retained after restart", deletionAge: time.Minute, retention: time.Hour, wantRetain: true},
+		{name: "expired", deletionAge: 2 * time.Hour, retention: time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStore(t, 1)
+			mountCollectionVolume(t, store.Locations[0], 5, "")
+			if err := store.SetDeletionRetention(tc.retention); err != nil {
+				t.Fatal(err)
+			}
+			n := &needle.Needle{Id: types.Uint64ToNeedleId(1), Data: []byte("recoverable")}
+			if _, err := store.WriteVolumeNeedle(5, n, false, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.DeleteVolumeNeedle(5, n, false); err != nil {
+				t.Fatal(err)
+			}
+			v := store.Locations[0].volumes[5]
+			_, tombstoneOffset, _, err := v.nm.ReadIndexEntry(int64(v.nm.IndexFileSize()/types.NeedleMapEntrySize) - 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backdateAppendAtNs(t, v, tombstoneOffset.ToActualOffset(), 0, uint64(time.Now().Add(-tc.deletionAge).UnixNano()))
+			// Simulate a volume loaded after restart, where this in-memory tally
+			// has not yet been rebuilt by a vacuum.
+			v.deletionAges.reset()
+
+			err = store.DeleteVolume(5, true, true, false)
+			if tc.wantRetain {
+				if !errors.Is(err, ErrVolumeHasRetainedDeletions) {
+					t.Fatalf("delete with retained data = %v, want ErrVolumeHasRetainedDeletions", err)
+				}
+				if _, found := store.Locations[0].FindVolume(5); !found {
+					t.Fatal("retained volume was deleted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("delete after retention expiry: %v", err)
+			}
+		})
 	}
 }
