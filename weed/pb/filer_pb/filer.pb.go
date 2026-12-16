@@ -4634,8 +4634,11 @@ type GetFilerConfigurationResponse struct {
 	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"` // guarantees a caller may require of the filer, such as "lock-required-mark"
 	// Fork-local fields are numbered from 10000 so upstream additions never collide.
 	DeletionRetentionNs int64 `protobuf:"varint,10000,opt,name=deletion_retention_ns,json=deletionRetentionNs,proto3" json:"deletion_retention_ns,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Conservative start of this filer's recovery coverage, set after it observes
+	// a positive master deletion-retention policy.
+	RecoveryHistoryStartNs int64 `protobuf:"varint,10001,opt,name=recovery_history_start_ns,json=recoveryHistoryStartNs,proto3" json:"recovery_history_start_ns,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *GetFilerConfigurationResponse) Reset() {
@@ -4783,6 +4786,13 @@ func (x *GetFilerConfigurationResponse) GetCapabilities() []string {
 func (x *GetFilerConfigurationResponse) GetDeletionRetentionNs() int64 {
 	if x != nil {
 		return x.DeletionRetentionNs
+	}
+	return 0
+}
+
+func (x *GetFilerConfigurationResponse) GetRecoveryHistoryStartNs() int64 {
+	if x != nil {
+		return x.RecoveryHistoryStartNs
 	}
 	return 0
 }
@@ -8293,7 +8303,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
 	"stopTimeNs\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"\xd9\x04\n" +
+	"\x1cGetFilerConfigurationRequest\"\x95\x05\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +
 	"\vreplication\x18\x02 \x01(\tR\vreplication\x12\x1e\n" +
@@ -8317,7 +8327,8 @@ const file_filer_proto_rawDesc = "" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
 	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x123\n" +
-	"\x15deletion_retention_ns\x18\x90N \x01(\x03R\x13deletionRetentionNs\"\xb8\x04\n" +
+	"\x15deletion_retention_ns\x18\x90N \x01(\x03R\x13deletionRetentionNs\x12:\n" +
+	"\x19recovery_history_start_ns\x18\x91N \x01(\x03R\x16recoveryHistoryStartNs\"\xb8\x04\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +

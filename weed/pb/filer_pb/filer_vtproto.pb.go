@@ -4243,6 +4243,15 @@ func (m *GetFilerConfigurationResponse) MarshalToSizedBufferVT(dAtA []byte) (int
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.RecoveryHistoryStartNs != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.RecoveryHistoryStartNs))
+		i--
+		dAtA[i] = 0x4
+		i--
+		dAtA[i] = 0xf1
+		i--
+		dAtA[i] = 0x88
+	}
 	if m.DeletionRetentionNs != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.DeletionRetentionNs))
 		i--
@@ -8808,6 +8817,9 @@ func (m *GetFilerConfigurationResponse) SizeVT() (n int) {
 	}
 	if m.DeletionRetentionNs != 0 {
 		n += 3 + protohelpers.SizeOfVarint(uint64(m.DeletionRetentionNs))
+	}
+	if m.RecoveryHistoryStartNs != 0 {
+		n += 3 + protohelpers.SizeOfVarint(uint64(m.RecoveryHistoryStartNs))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -22095,6 +22107,25 @@ func (m *GetFilerConfigurationResponse) UnmarshalVT(dAtA []byte) error {
 				b := dAtA[iNdEx]
 				iNdEx++
 				m.DeletionRetentionNs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 10001:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field RecoveryHistoryStartNs", wireType)
+			}
+			m.RecoveryHistoryStartNs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.RecoveryHistoryStartNs |= int64(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}

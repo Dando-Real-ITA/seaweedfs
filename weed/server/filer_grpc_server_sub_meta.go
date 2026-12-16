@@ -728,7 +728,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		defer func() { err = scoped.endErr(err) }()
 		stream = &scopedSubscribeStream{SeaweedFiler_SubscribeMetadataServer: stream, scopedMetadataStream: scoped}
 	}
-	if err := validateStrictHistoryStart(req, fs.recoveryHistoryStartNs); err != nil {
+	if err := validateStrictHistoryCoverageStart(req, fs.recoveryHistoryStartNs); err != nil {
 		return err
 	}
 	// A filer that has not learned remote peers yet serves the local log and
@@ -1197,17 +1197,17 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 
 }
 
-func validateStrictHistoryStart(req *filer_pb.SubscribeMetadataRequest, recoveryHistoryStartNs int64) error {
+func validateStrictHistoryCoverageStart(req *filer_pb.SubscribeMetadataRequest, recoveryHistoryStartNs int64) error {
 	if req == nil || !req.RequireCompleteHistory {
 		return nil
 	}
 	if recoveryHistoryStartNs <= 0 {
-		return status.Error(codes.DataLoss, "metadata history is incomplete: filer process start time is unavailable")
+		return status.Error(codes.DataLoss, "metadata history is incomplete: retention coverage start is unavailable")
 	}
 	// SinceNs is an exclusive cursor. Allow start-1 so a history scan can
 	// include an event stamped exactly at the process-start boundary.
 	if req.SinceNs < recoveryHistoryStartNs-1 {
-		return status.Error(codes.DataLoss, "metadata history is incomplete: requested range predates this filer process start")
+		return status.Error(codes.DataLoss, "metadata history is incomplete: requested range predates the local retention coverage start")
 	}
 	return nil
 }
@@ -1270,7 +1270,7 @@ func (fs *FilerServer) SubscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 	if err != nil {
 		return err
 	}
-	if err := validateStrictHistoryStart(req, fs.recoveryHistoryStartNs); err != nil {
+	if err := validateStrictHistoryCoverageStart(req, fs.recoveryHistoryStartNs); err != nil {
 		return err
 	}
 	if scope != nil {

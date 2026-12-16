@@ -776,6 +776,9 @@ message GetFilerConfigurationResponse {
     repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
     // Fork-local fields are numbered from 10000 so upstream additions never collide.
     int64 deletion_retention_ns = 10000;
+    // Conservative start of this filer's recovery coverage, set after it observes
+    // a positive master deletion-retention policy.
+    int64 recovery_history_start_ns = 10001;
 }
 
 message SubscribeMetadataRequest {

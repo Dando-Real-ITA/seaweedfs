@@ -59,6 +59,9 @@ func TestCheckWithMasterStopsAtFirstAnswer(t *testing.T) {
 	live := startFakeMasterServerForLeaderLookup(t, &fakeMetricsConfigServer{})
 	fs := newCheckWithMasterFilerServer(live, startUnresponsiveMaster(t))
 	checkWithMasterWithin(t, fs, 3*time.Second)
+	if fs.recoveryHistoryStartNs != 0 {
+		t.Fatalf("recovery history start = %d, want unset when retention is disabled", fs.recoveryHistoryStartNs)
+	}
 }
 
 func TestCheckWithMasterMovesPastUnresponsiveMaster(t *testing.T) {
@@ -75,11 +78,17 @@ func TestCheckWithMasterReadsDeletionRetention(t *testing.T) {
 	if fs.deletionRetention != retention {
 		t.Fatalf("deletion retention = %s, want %s", fs.deletionRetention, retention)
 	}
+	if fs.recoveryHistoryStartNs <= 0 {
+		t.Fatalf("recovery history start = %d, want a positive timestamp", fs.recoveryHistoryStartNs)
+	}
 	resp, err := fs.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := time.Duration(resp.GetDeletionRetentionNs()); got != retention {
 		t.Fatalf("filer configuration deletion retention = %s, want %s", got, retention)
+	}
+	if got := resp.GetRecoveryHistoryStartNs(); got != fs.recoveryHistoryStartNs {
+		t.Fatalf("filer configuration recovery history start = %d, want %d", got, fs.recoveryHistoryStartNs)
 	}
 }

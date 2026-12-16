@@ -711,8 +711,8 @@ func TestGapPassStrictHistoryRefusesToSkipGap(t *testing.T) {
 	}
 }
 
-func TestStrictHistoryStartRejectsRangesBeforeProcessStart(t *testing.T) {
-	const processStartNs = int64(1000)
+func TestStrictHistoryRejectsRangesBeforeCoverageStart(t *testing.T) {
+	const coverageStartNs = int64(1000)
 	tests := []struct {
 		name         string
 		req          *filer_pb.SubscribeMetadataRequest
@@ -721,29 +721,29 @@ func TestStrictHistoryStartRejectsRangesBeforeProcessStart(t *testing.T) {
 	}{
 		{
 			name:         "strict range before start",
-			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: processStartNs - 2},
-			startNs:      processStartNs,
+			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: coverageStartNs - 2},
+			startNs:      coverageStartNs,
 			wantDataLoss: true,
 		},
 		{
 			name:    "strict exclusive cursor includes exact start",
-			req:     &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: processStartNs - 1},
-			startNs: processStartNs,
+			req:     &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: coverageStartNs - 1},
+			startNs: coverageStartNs,
 		},
 		{
 			name:    "ordinary subscriber unchanged",
 			req:     &filer_pb.SubscribeMetadataRequest{SinceNs: 1},
-			startNs: processStartNs,
+			startNs: coverageStartNs,
 		},
 		{
-			name:         "unknown process start",
-			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: processStartNs},
+			name:         "unknown coverage start",
+			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: coverageStartNs},
 			wantDataLoss: true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateStrictHistoryStart(tt.req, tt.startNs)
+			err := validateStrictHistoryCoverageStart(tt.req, tt.startNs)
 			if got := status.Code(err) == codes.DataLoss; got != tt.wantDataLoss {
 				t.Fatalf("DataLoss = %v, want %v (err: %v)", got, tt.wantDataLoss, err)
 			}

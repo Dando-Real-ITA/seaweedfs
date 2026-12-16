@@ -806,3 +806,18 @@ func TestSubscribeMetadataRequestStrictHistoryVtRoundTrip(t *testing.T) {
 		t.Fatal("strict history field was lost in the vtproto round trip")
 	}
 }
+
+func TestFilerConfigurationRecoveryHistoryStartVtRoundTrip(t *testing.T) {
+	want := &filer_pb.GetFilerConfigurationResponse{RecoveryHistoryStartNs: 123456789}
+	data, err := want.MarshalVT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &filer_pb.GetFilerConfigurationResponse{}
+	if err := got.UnmarshalVT(data); err != nil {
+		t.Fatal(err)
+	}
+	if got.GetRecoveryHistoryStartNs() != want.GetRecoveryHistoryStartNs() {
+		t.Fatalf("recovery history start = %d, want %d", got.GetRecoveryHistoryStartNs(), want.GetRecoveryHistoryStartNs())
+	}
+}

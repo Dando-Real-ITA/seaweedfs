@@ -33,10 +33,10 @@ type RecoveryHistoryResult struct {
 	Events                  []RecoveryHistoryEvent
 }
 
-// ReadRecoveryHistory reads a bounded mutation-time range. activeSinceNs is
-// supplied by the retention-policy owner; without it, retained payload
-// availability before an unknown activation point cannot be established.
-func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clientName, pathPrefix string, sinceNs, untilNs, activeSinceNs int64, maxEvents int) (*RecoveryHistoryResult, error) {
+// ReadRecoveryHistory reads a bounded mutation-time range. The filer supplies
+// the conservative start of its local retention coverage; older ranges fail
+// closed rather than assuming that retained payloads are available.
+func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clientName, pathPrefix string, sinceNs, untilNs int64, maxEvents int) (*RecoveryHistoryResult, error) {
 	if pathPrefix == "" || pathPrefix[0] != '/' {
 		return nil, fmt.Errorf("recovery history path %q must be absolute", pathPrefix)
 	}
@@ -49,11 +49,8 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 	if maxEvents <= 0 {
 		return nil, fmt.Errorf("recovery history event limit must be positive")
 	}
-	if activeSinceNs <= 0 {
-		return nil, fmt.Errorf("%w: retention activation time is unavailable", ErrIncompleteRecoveryHistory)
-	}
-
-	if err := requireCompleteHistoryCapability(ctx, client); err != nil {
+	activeSinceNs, retention, err := recoveryHistoryStart(ctx, client)
+	if err != nil {
 		return nil, err
 	}
 	logStartNs, err := recoveryLogStart(ctx, client)
@@ -63,7 +60,7 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 	if logStartNs <= 0 {
 		return nil, fmt.Errorf("%w: no persisted metadata logs are available", ErrIncompleteRecoveryHistory)
 	}
-	coverageStartNs := max(activeSinceNs, logStartNs)
+	coverageStartNs := max(activeSinceNs, logStartNs, time.Now().Add(-retention).UnixNano())
 	if sinceNs < coverageStartNs {
 		return nil, fmt.Errorf("%w: requested since %d is before available coverage start %d",
 			ErrIncompleteRecoveryHistory, sinceNs, coverageStartNs)
@@ -151,7 +148,7 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 	return result, nil
 }
 
-func requireCompleteHistoryCapability(ctx context.Context, client filer_pb.FilerClient) error {
+func recoveryHistoryStart(ctx context.Context, client filer_pb.FilerClient) (int64, time.Duration, error) {
 	var config *filer_pb.GetFilerConfigurationResponse
 	err := client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
 		var err error
@@ -159,14 +156,23 @@ func requireCompleteHistoryCapability(ctx context.Context, client filer_pb.Filer
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("read metadata history capability: %w", err)
+		return 0, 0, fmt.Errorf("read metadata history capability: %w", err)
+	}
+	if config == nil {
+		return 0, 0, fmt.Errorf("%w: filer returned no configuration", ErrIncompleteRecoveryHistory)
 	}
 	for _, capability := range config.GetCapabilities() {
 		if capability == filer_pb.CapabilityStrictMetadataHistoryGaps {
-			return nil
+			if config.GetDeletionRetentionNs() <= 0 {
+				return 0, 0, fmt.Errorf("%w: master deletion retention is disabled", ErrIncompleteRecoveryHistory)
+			}
+			if config.GetRecoveryHistoryStartNs() <= 0 {
+				return 0, 0, fmt.Errorf("%w: retention coverage start is unavailable", ErrIncompleteRecoveryHistory)
+			}
+			return config.GetRecoveryHistoryStartNs(), time.Duration(config.GetDeletionRetentionNs()), nil
 		}
 	}
-	return fmt.Errorf("%w: filer does not advertise strict metadata-gap handling", ErrIncompleteRecoveryHistory)
+	return 0, 0, fmt.Errorf("%w: filer does not advertise strict metadata-gap handling", ErrIncompleteRecoveryHistory)
 }
 
 func recoveryLogStart(ctx context.Context, client filer_pb.FilerClient) (int64, error) {

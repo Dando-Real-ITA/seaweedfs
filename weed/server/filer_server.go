@@ -155,7 +155,7 @@ type FilerServer struct {
 	metricsAddress     string
 	metricsIntervalSec int
 	deletionRetention  time.Duration
-	// Strict recovery cannot prove that the preceding process flushed every event.
+	// Conservative local boundary for strict recovery coverage.
 	recoveryHistoryStartNs int64
 
 	// track known metadata listeners
@@ -293,22 +293,21 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	option.ExposeDirectoryData = option.ExposeDirectoryData && v.GetBool("filer.expose_directory_metadata.enabled")
 
 	fs = &FilerServer{
-		downloadCache:          downloadCache,
-		closeDownloadCache:     closeDownloadCache,
-		option:                 option,
-		recoveryHistoryStartNs: time.Now().UnixNano(),
-		grpcDialOption:         security.LoadClientTLS(util.GetViper(), "grpc.filer"),
-		grpcDialOptionMaster:   security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.master"),
-		grpcDialOptionVolume:   security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.volume"),
-		grpcDialOptionS3:       security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.s3"),
-		knownListeners:         make(map[int32]int32),
-		subscribers:            make(map[int32]*metadataSubscriber),
-		inFlightDataLimitCond:  sync.NewCond(new(sync.Mutex)),
-		recentCopyRequests:     make(map[string]recentCopyRequest),
-		recentObjectTxns:       make(map[string]recentObjectTxn),
-		CredentialManager:      option.CredentialManager,
-		entryLockTable:         util.NewLockTable[util.FullPath](),
-		posixLocks:             posixlock.NewManager(),
+		downloadCache:         downloadCache,
+		closeDownloadCache:    closeDownloadCache,
+		option:                option,
+		grpcDialOption:        security.LoadClientTLS(util.GetViper(), "grpc.filer"),
+		grpcDialOptionMaster:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.master"),
+		grpcDialOptionVolume:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.volume"),
+		grpcDialOptionS3:      security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.s3"),
+		knownListeners:        make(map[int32]int32),
+		subscribers:           make(map[int32]*metadataSubscriber),
+		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
+		recentCopyRequests:    make(map[string]recentCopyRequest),
+		recentObjectTxns:      make(map[string]recentObjectTxn),
+		CredentialManager:     option.CredentialManager,
+		entryLockTable:        util.NewLockTable[util.FullPath](),
+		posixLocks:            posixlock.NewManager(),
 	}
 	fs.subscriptionsStopped, fs.stopSubscriptions = context.WithCancel(context.Background())
 	fs.startPosixLockSweeper()
@@ -540,6 +539,10 @@ func (fs *FilerServer) checkWithMaster() {
 				}
 				fs.metricsAddress, fs.metricsIntervalSec = resp.MetricsAddress, int(resp.MetricsIntervalSeconds)
 				fs.deletionRetention = time.Duration(resp.GetDeletionRetentionNs())
+				fs.recoveryHistoryStartNs = 0
+				if fs.deletionRetention > 0 {
+					fs.recoveryHistoryStartNs = time.Now().UnixNano()
+				}
 				fs.filer.SetVolumeSizeLimit(uint64(resp.VolumeSizeLimitMB) << 20)
 				return nil
 			})

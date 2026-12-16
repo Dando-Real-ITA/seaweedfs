@@ -30,8 +30,10 @@ import (
 type Filer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 
-	Signature  int32
-	DirBuckets string
+	Signature              int32
+	DirBuckets             string
+	DeletionRetentionNs    int64
+	RecoveryHistoryStartNs int64
 
 	// Pause, if set, is called between the entries of a listing, a recursive
 	// delete and a rename, without the lock, so changes land inside listings
@@ -443,9 +445,11 @@ func (f *Filer) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest)
 
 func (f *Filer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
 	return &filer_pb.GetFilerConfigurationResponse{
-		Signature:    f.Signature,
-		DirBuckets:   f.DirBuckets,
-		Capabilities: []string{filer_pb.CapabilityStrictMetadataHistoryGaps},
+		Signature:              f.Signature,
+		DirBuckets:             f.DirBuckets,
+		DeletionRetentionNs:    f.DeletionRetentionNs,
+		RecoveryHistoryStartNs: f.RecoveryHistoryStartNs,
+		Capabilities:           []string{filer_pb.CapabilityStrictMetadataHistoryGaps},
 	}, nil
 }
 
