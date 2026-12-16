@@ -755,3 +755,54 @@ func TestProcessOneLogEntryCursorIgnoresCallbackRestamp(t *testing.T) {
 		t.Fatalf("cursor = %d, want stream position 101", lastTsNs)
 	}
 }
+
+func TestMetadataEventMatchesSubscriptionUsesPathComponentsAndBothRenameSides(t *testing.T) {
+	event := &filer_pb.SubscribeMetadataResponse{
+		Directory: "/data",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "old"},
+			NewEntry:      &filer_pb.Entry{Name: "new"},
+			NewParentPath: "/archive",
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		want   bool
+	}{
+		{name: "source side", prefix: "/data", want: true},
+		{name: "target side", prefix: "/archive", want: true},
+		{name: "component sibling", prefix: "/data-old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := filer_pb.MetadataEventMatchesSubscription(event, tc.prefix, nil, nil)
+			if got != tc.want {
+				t.Fatalf("matches prefix %q = %v, want %v", tc.prefix, got, tc.want)
+			}
+		})
+	}
+	if !filer_pb.MetadataEventMatchesSubscription(event, "", []string{"/data"}, nil) {
+		t.Fatal("path-prefix list failed to match the rename source")
+	}
+	if !filer_pb.MetadataEventMatchesSubscription(event, "", []string{"/archive"}, nil) {
+		t.Fatal("path-prefix list failed to match the rename target")
+	}
+	if filer_pb.MetadataEventMatchesSubscription(event, "", []string{"/data-old"}, nil) {
+		t.Fatal("path-prefix list matched a sibling path")
+	}
+}
+
+func TestSubscribeMetadataRequestStrictHistoryVtRoundTrip(t *testing.T) {
+	want := &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true}
+	data, err := want.MarshalVT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &filer_pb.SubscribeMetadataRequest{}
+	if err := got.UnmarshalVT(data); err != nil {
+		t.Fatal(err)
+	}
+	if !got.RequireCompleteHistory {
+		t.Fatal("strict history field was lost in the vtproto round trip")
+	}
+}

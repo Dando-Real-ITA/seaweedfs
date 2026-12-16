@@ -107,6 +107,16 @@ func (f *Filer) LastTs() int64 {
 	return f.lastTs
 }
 
+// SetLastMutationTsNs lets history tests model a delayed delivery whose
+// mutation stamp differs from the position at which it was appended.
+func (f *Filer) SetLastMutationTsNs(tsNs int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.log) > 0 {
+		f.log[len(f.log)-1].MutationTsNs = tsNs
+	}
+}
+
 // Entry is the entry at path, or nil.
 func (f *Filer) Entry(path util.FullPath) *filer_pb.Entry {
 	f.mu.Lock()
@@ -432,7 +442,11 @@ func (f *Filer) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest)
 }
 
 func (f *Filer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{Signature: f.Signature, DirBuckets: f.DirBuckets}, nil
+	return &filer_pb.GetFilerConfigurationResponse{
+		Signature:    f.Signature,
+		DirBuckets:   f.DirBuckets,
+		Capabilities: []string{filer_pb.CapabilityStrictMetadataHistoryGaps},
+	}, nil
 }
 
 // Client reaches a Filer over an in-memory connection.

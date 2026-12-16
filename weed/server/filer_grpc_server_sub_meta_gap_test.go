@@ -451,7 +451,9 @@ func TestReportUnprovenAggregatedCrossing(t *testing.T) {
 
 	// From below the watermark to above it, flush watermark short of the
 	// boundary: unproven.
-	reportUnprovenAggregatedCrossing(before, after, evicted, evicted-1, "c", "/")
+	if !reportUnprovenAggregatedCrossing(before, after, evicted, evicted-1, "c", "/") {
+		t.Fatal("an unproven crossing was not reported")
+	}
 	if got := crossings(); got != start+1 {
 		t.Fatalf("counter = %v, want %v after one unproven crossing", got, start+1)
 	}
@@ -670,6 +672,40 @@ func TestRingServesCursor(t *testing.T) {
 					cursor, tc.earliest, tc.evictedTsNs, tc.peerStartTsNs, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestGapPassStrictHistoryRefusesToSkipGap(t *testing.T) {
+	fs := &FilerServer{knownListeners: map[int32]int32{7: 3}}
+	lb := log_buffer.NewLogBuffer("strict-history-gap", time.Minute, nil, nil, nil)
+	defer lb.ShutdownLogBuffer()
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for i := 0; i < log_buffer.PreviousBufferCount+2; i++ {
+		if err := lb.AddLogEntryToBuffer(&filer_pb.LogEntry{
+			TsNs: base.Add(time.Duration(i) * 2 * time.Minute).UnixNano(), Data: []byte("x"), Key: []byte("k"),
+		}); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	evicted := lb.GetLastEvictedTsNs()
+	if evicted == 0 {
+		t.Fatal("precondition: the ring evicted nothing")
+	}
+
+	cursor := log_buffer.NewMessagePosition(evicted-int64(time.Minute), gapResumeCursorOffset)
+	gapStall := &gapStallReporter{scope: "aggregated", clientName: "history", pathPrefix: "/"}
+	gapStall.park(cursor.Time, "test gap")
+	gapStall.since = time.Now().Add(-maxGapStall)
+	req := &filer_pb.SubscribeMetadataRequest{
+		ClientId: 7, ClientEpoch: 3, UntilNs: evicted + int64(time.Second), RequireCompleteHistory: true,
+	}
+	pass := &gapPass{fs: fs, req: req, gapStall: gapStall, evicted: lb.GetLastEvictedTsNs}
+	latch := error(log_buffer.ResumeFromDiskError)
+	if got := pass.park(context.Background(), &cursor, &latch, nil, "test gap"); got != gapIncomplete {
+		t.Fatalf("gap outcome = %v, want gapIncomplete", got)
+	}
+	if got := cursor.Time.UnixNano(); got != evicted-int64(time.Minute) {
+		t.Fatalf("strict history advanced cursor to %d, want unchanged %d", got, evicted-int64(time.Minute))
 	}
 }
 

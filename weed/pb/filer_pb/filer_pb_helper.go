@@ -578,13 +578,16 @@ func MetadataEventMatchesSubscription(event *SubscribeMetadataResponse, pathPref
 }
 
 func metadataEventMatchesPath(fullPath, dirPath, pathPrefix string, pathPrefixes []string, directories []string) bool {
+	if pathPrefix == "" && len(pathPrefixes) == 0 && len(directories) == 0 {
+		return true
+	}
 	if hasPrefixIn(fullPath, pathPrefixes) {
 		return true
 	}
 	if matchByDirectory(dirPath, directories) {
 		return true
 	}
-	return strings.HasPrefix(fullPath, pathPrefix)
+	return pathPrefix != "" && pathHasComponentPrefix(fullPath, pathPrefix)
 }
 
 // MetadataDirectoryMayMatchSubscription reports whether an event in dir could
@@ -627,11 +630,22 @@ func directoryMayHavePrefix(dir []byte, prefix string) bool {
 
 func hasPrefixIn(text string, prefixes []string) bool {
 	for _, p := range prefixes {
-		if strings.HasPrefix(text, p) {
+		if pathHasComponentPrefix(text, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func pathHasComponentPrefix(fullPath, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	prefix = strings.TrimSuffix(prefix, "/")
+	if prefix == "" {
+		return strings.HasPrefix(fullPath, "/")
+	}
+	return fullPath == prefix || strings.HasPrefix(fullPath, prefix+"/")
 }
 
 func matchByDirectory(dirPath string, directories []string) bool {

@@ -298,16 +298,17 @@ func (s *pipelinedSender) Close() error {
 // flush low-watermark frozen before the pass listed files) is proven and not
 // reported, so what remains is exactly what the settled-horizon escape
 // allowed past a stalled peer.
-func reportUnprovenAggregatedCrossing(cursorBeforeTsNs, cursorAfterTsNs, evictedTsNs, provenThroughTsNs int64, clientName, pathPrefix string) {
+func reportUnprovenAggregatedCrossing(cursorBeforeTsNs, cursorAfterTsNs, evictedTsNs, provenThroughTsNs int64, clientName, pathPrefix string) bool {
 	if evictedTsNs == 0 || cursorBeforeTsNs >= evictedTsNs || cursorAfterTsNs < evictedTsNs {
-		return
+		return false
 	}
 	if provenThroughTsNs >= evictedTsNs {
-		return
+		return false
 	}
 	stats.FilerSubscribeUnprovenGapCrossings.WithLabelValues("aggregated").Inc()
 	glog.Warningf("aggregated subscriber %s %s crossed an evicted range (%v..%v] on peer disk reads; a peer that flushes into it later will not be re-read",
 		clientName, pathPrefix, time.Unix(0, cursorBeforeTsNs), time.Unix(0, evictedTsNs))
+	return true
 }
 
 // diskReadAdvanced reports whether a persisted read moved the subscriber on.
@@ -638,10 +639,11 @@ type gapPass struct {
 type gapOutcome int
 
 const (
-	gapProceed  gapOutcome = iota // read memory
-	gapContinue                   // restart the pass
-	gapDone                       // the stream is over
-	gapUpgrade                    // remote peer arrived; end for reconnect
+	gapProceed    gapOutcome = iota // read memory
+	gapContinue                     // restart the pass
+	gapDone                         // the stream is over
+	gapUpgrade                      // remote peer arrived; end for reconnect
+	gapIncomplete                   // strict history request encountered a skipped gap
 )
 
 // resolve is the gap decision both loops run between the disk pass and the
@@ -702,6 +704,9 @@ func (p *gapPass) park(ctx context.Context, cursor *log_buffer.MessagePosition, 
 	}
 	if upgrade {
 		return gapUpgrade
+	}
+	if skip && p.req.RequireCompleteHistory {
+		return gapIncomplete
 	}
 	if skip {
 		*cursor = log_buffer.NewMessagePosition(skipTo, gapResumeCursorOffset)
@@ -1041,7 +1046,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 			lastEvictedTsNs := fs.filer.MetaAggregator.MetaLogBuffer.GetLastEvictedOriginalTsNs()
 			if diskAdvanced {
 				gapStall.resumed()
-				reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, processedTsNs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix)
+				if unproven := reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, processedTsNs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix); unproven && req.RequireCompleteHistory {
+					return status.Error(codes.DataLoss, "metadata history is incomplete: aggregated subscription crossed an unproven log gap")
+				}
 				lastReadTime = log_buffer.NewMessagePosition(processedTsNs, gapResumeCursorOffset)
 				if processedTsNs > diskAnchorTsNs {
 					diskAnchorTsNs = processedTsNs
@@ -1060,7 +1067,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 					}
 					if found {
 						gapStall.resumed()
-						reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, nextDayTs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix)
+						if unproven := reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, nextDayTs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix); unproven && req.RequireCompleteHistory {
+							return status.Error(codes.DataLoss, "metadata history is incomplete: aggregated subscription crossed an unproven log gap")
+						}
 						lastReadTime = position
 						if nextDayTs > diskAnchorTsNs {
 							diskAnchorTsNs = nextDayTs
@@ -1074,6 +1083,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		switch gaps.resolve(ctx, &lastReadTime, &readInMemoryLogErr, diskAdvanced) {
 		case gapDone:
 			return nil
+		case gapIncomplete:
+			return status.Error(codes.DataLoss, "metadata history is incomplete: subscription would skip an unproven log gap")
 		case gapContinue:
 			// A cursor move here is a give-up or proven-empty skip (original space);
 			// anchor it so a later eviction rewind cannot undo the decision.
@@ -1417,6 +1428,8 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 		switch gaps.resolve(ctx, &lastReadTime, &readInMemoryLogErr, diskAdvanced) {
 		case gapDone:
 			return nil
+		case gapIncomplete:
+			return status.Error(codes.DataLoss, "metadata history is incomplete: subscription would skip an unproven log gap")
 		case gapUpgrade:
 			return errAggregationUpgrade
 		case gapContinue:

@@ -4801,8 +4801,10 @@ type SubscribeMetadataRequest struct {
 	ClientSupportsBatching       bool                   `protobuf:"varint,11,opt,name=client_supports_batching,json=clientSupportsBatching,proto3" json:"client_supports_batching,omitempty"`                     // client can unpack SubscribeMetadataResponse.events
 	ClientSupportsMetadataChunks bool                   `protobuf:"varint,12,opt,name=client_supports_metadata_chunks,json=clientSupportsMetadataChunks,proto3" json:"client_supports_metadata_chunks,omitempty"` // client can read log file chunks from volume servers
 	ClientSupportsIdleHeartbeat  bool                   `protobuf:"varint,13,opt,name=client_supports_idle_heartbeat,json=clientSupportsIdleHeartbeat,proto3" json:"client_supports_idle_heartbeat,omitempty"`    // server may send empty responses carrying the current time while the client is caught up
-	unknownFields                protoimpl.UnknownFields
-	sizeCache                    protoimpl.SizeCache
+	// Fork-local recovery readers fail instead of skipping an unproven metadata-log gap.
+	RequireCompleteHistory bool `protobuf:"varint,10000,opt,name=require_complete_history,json=requireCompleteHistory,proto3" json:"require_complete_history,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *SubscribeMetadataRequest) Reset() {
@@ -4915,6 +4917,13 @@ func (x *SubscribeMetadataRequest) GetClientSupportsMetadataChunks() bool {
 func (x *SubscribeMetadataRequest) GetClientSupportsIdleHeartbeat() bool {
 	if x != nil {
 		return x.ClientSupportsIdleHeartbeat
+	}
+	return false
+}
+
+func (x *SubscribeMetadataRequest) GetRequireCompleteHistory() bool {
+	if x != nil {
+		return x.RequireCompleteHistory
 	}
 	return false
 }
@@ -8308,7 +8317,7 @@ const file_filer_proto_rawDesc = "" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
 	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x123\n" +
-	"\x15deletion_retention_ns\x18\x90N \x01(\x03R\x13deletionRetentionNs\"\xfd\x03\n" +
+	"\x15deletion_retention_ns\x18\x90N \x01(\x03R\x13deletionRetentionNs\"\xb8\x04\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +
@@ -8324,7 +8333,8 @@ const file_filer_proto_rawDesc = "" +
 	" \x03(\tR\vdirectories\x128\n" +
 	"\x18client_supports_batching\x18\v \x01(\bR\x16clientSupportsBatching\x12E\n" +
 	"\x1fclient_supports_metadata_chunks\x18\f \x01(\bR\x1cclientSupportsMetadataChunks\x12C\n" +
-	"\x1eclient_supports_idle_heartbeat\x18\r \x01(\bR\x1bclientSupportsIdleHeartbeat\"\xe0\x02\n" +
+	"\x1eclient_supports_idle_heartbeat\x18\r \x01(\bR\x1bclientSupportsIdleHeartbeat\x129\n" +
+	"\x18require_complete_history\x18\x90N \x01(\bR\x16requireCompleteHistory\"\xe0\x02\n" +
 	"\x19SubscribeMetadataResponse\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12J\n" +
 	"\x12event_notification\x18\x02 \x01(\v2\x1b.filer_pb.EventNotificationR\x11eventNotification\x12\x13\n" +
