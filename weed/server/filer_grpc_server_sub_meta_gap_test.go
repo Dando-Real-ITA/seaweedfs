@@ -11,6 +11,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // TestResolveGapResume pins the one decision both subscribe paths share: a gap
@@ -706,6 +708,46 @@ func TestGapPassStrictHistoryRefusesToSkipGap(t *testing.T) {
 	}
 	if got := cursor.Time.UnixNano(); got != evicted-int64(time.Minute) {
 		t.Fatalf("strict history advanced cursor to %d, want unchanged %d", got, evicted-int64(time.Minute))
+	}
+}
+
+func TestStrictHistoryStartRejectsRangesBeforeProcessStart(t *testing.T) {
+	const processStartNs = int64(1000)
+	tests := []struct {
+		name         string
+		req          *filer_pb.SubscribeMetadataRequest
+		startNs      int64
+		wantDataLoss bool
+	}{
+		{
+			name:         "strict range before start",
+			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: processStartNs - 2},
+			startNs:      processStartNs,
+			wantDataLoss: true,
+		},
+		{
+			name:    "strict exclusive cursor includes exact start",
+			req:     &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: processStartNs - 1},
+			startNs: processStartNs,
+		},
+		{
+			name:    "ordinary subscriber unchanged",
+			req:     &filer_pb.SubscribeMetadataRequest{SinceNs: 1},
+			startNs: processStartNs,
+		},
+		{
+			name:         "unknown process start",
+			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: processStartNs},
+			wantDataLoss: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateStrictHistoryStart(tt.req, tt.startNs)
+			if got := status.Code(err) == codes.DataLoss; got != tt.wantDataLoss {
+				t.Fatalf("DataLoss = %v, want %v (err: %v)", got, tt.wantDataLoss, err)
+			}
+		})
 	}
 }
 

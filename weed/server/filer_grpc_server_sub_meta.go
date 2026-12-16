@@ -728,6 +728,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		defer func() { err = scoped.endErr(err) }()
 		stream = &scopedSubscribeStream{SeaweedFiler_SubscribeMetadataServer: stream, scopedMetadataStream: scoped}
 	}
+	if err := validateStrictHistoryStart(req, fs.recoveryHistoryStartNs); err != nil {
+		return err
+	}
 	// A filer that has not learned remote peers yet serves the local log and
 	// upgrades when the first one appears. RemotePeerArrivedChan takes the
 	// arrival channel under the same lock as the peer check, so a peer
@@ -1194,6 +1197,21 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 
 }
 
+func validateStrictHistoryStart(req *filer_pb.SubscribeMetadataRequest, recoveryHistoryStartNs int64) error {
+	if req == nil || !req.RequireCompleteHistory {
+		return nil
+	}
+	if recoveryHistoryStartNs <= 0 {
+		return status.Error(codes.DataLoss, "metadata history is incomplete: filer process start time is unavailable")
+	}
+	// SinceNs is an exclusive cursor. Allow start-1 so a history scan can
+	// include an event stamped exactly at the process-start boundary.
+	if req.SinceNs < recoveryHistoryStartNs-1 {
+		return status.Error(codes.DataLoss, "metadata history is incomplete: requested range predates this filer process start")
+	}
+	return nil
+}
+
 // StopSubscriptions ends every metadata subscription and any started later.
 // Shutdown calls it before gRPC GracefulStop, which waits on open streams;
 // subscribers living in this process - the filer's own MetaAggregator and an
@@ -1250,6 +1268,9 @@ func (fs *FilerServer) endOfSubscription(stream context.Context, err error) erro
 func (fs *FilerServer) SubscribeLocalMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) (err error) {
 	scope, err := fs.metadataSubscriptionScope(stream.Context(), security.MethodSubscribeLocalMetadata)
 	if err != nil {
+		return err
+	}
+	if err := validateStrictHistoryStart(req, fs.recoveryHistoryStartNs); err != nil {
 		return err
 	}
 	if scope != nil {
