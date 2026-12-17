@@ -84,28 +84,10 @@ func (c *commandFsRecoveryList) Do(args []string, commandEnv *CommandEnv, writer
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	var config *filer_pb.GetFilerConfigurationResponse
-	if err := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		var err error
-		config, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
-		if err != nil {
-			return fmt.Errorf("get filer configuration: %w", err)
-		}
-		return nil
-	}); err != nil {
+	bucketsRoot, err := recoveryBucketsRoot(ctx, commandEnv)
+	if err != nil {
 		return err
 	}
-	if config == nil {
-		return fmt.Errorf("filer returned no configuration")
-	}
-	bucketsRoot := config.GetDirBuckets()
-	if bucketsRoot == "" {
-		bucketsRoot = "/buckets"
-	}
-	if !strings.HasPrefix(bucketsRoot, "/") || path.Clean(bucketsRoot) != bucketsRoot {
-		return fmt.Errorf("filer returned invalid S3 bucket root %q", bucketsRoot)
-	}
-	bucketsRoot = path.Clean(bucketsRoot)
 
 	directBucket, isDirectBucket := recoveryBucketName(*pathFlag, bucketsRoot)
 	if isDirectBucket {
@@ -197,6 +179,29 @@ func (c *commandFsRecoveryList) Do(args []string, commandEnv *CommandEnv, writer
 		})
 	}
 	return json.NewEncoder(writer).Encode(document)
+}
+
+func recoveryBucketsRoot(ctx context.Context, commandEnv *CommandEnv) (string, error) {
+	var config *filer_pb.GetFilerConfigurationResponse
+	err := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var err error
+		config, err = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("get filer configuration: %w", err)
+	}
+	if config == nil {
+		return "", fmt.Errorf("filer returned no configuration")
+	}
+	root := config.GetDirBuckets()
+	if root == "" {
+		root = "/buckets"
+	}
+	if !strings.HasPrefix(root, "/") || path.Clean(root) != root {
+		return "", fmt.Errorf("filer returned invalid S3 bucket root %q", root)
+	}
+	return root, nil
 }
 
 type recoveryListDocument struct {
