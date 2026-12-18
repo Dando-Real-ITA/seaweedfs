@@ -319,6 +319,13 @@ func restoreRecoveryEntry(ctx context.Context, event *filer_pb.SubscribeMetadata
 	if oldEntry == nil || oldEntry.IsDirectory {
 		return nil, fmt.Errorf("event does not contain a historical regular file")
 	}
+	return restoreRecoveryHistoricalEntry(ctx, oldEntry, sourcePath, destination, ops)
+}
+
+func restoreRecoveryHistoricalEntry(ctx context.Context, oldEntry *filer_pb.Entry, sourcePath, destination string, ops recoveryRestoreOps) (*filer_pb.Entry, error) {
+	if oldEntry == nil || oldEntry.IsDirectory {
+		return nil, fmt.Errorf("historical entry is not a regular file")
+	}
 	if path.Base(sourcePath) != oldEntry.Name {
 		return nil, fmt.Errorf("historical entry name %q does not match source path %q", oldEntry.Name, sourcePath)
 	}

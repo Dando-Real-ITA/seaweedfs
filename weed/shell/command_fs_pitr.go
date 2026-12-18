@@ -32,12 +32,16 @@ func (c *commandFsPitrPlan) Name() string {
 func (c *commandFsPitrPlan) Help() string {
 	return `preview historical state for changed paths without writing data
 
-	fs.pitr.plan -path /data -at <RFC3339-time> [-max-events=10000]
+	fs.pitr.plan -path /data -at <RFC3339-time> [-max-events=10000] > /tmp/pitr.json
+	fs.pitr.apply -plan /tmp/pitr.json -to /recovery/data
 
-	Prints a JSON plan to stdout. Redirect it to a file for later application.
-	The plan identifies historical versions by event ID and side, not by
-	serializing file IDs or chunk keys. Paths first created after -at are
-	reported but not staged. History coverage is connected-filer only.
+	Prints a JSON plan to stdout. Save it and pass it to fs.pitr.apply.
+	The target must be within the available history window; -master.deletionRetention
+	sets the retention floor. Retaining deleted and replaced data increases
+	storage use with the volume of changes during that window. The plan
+	identifies versions by event ID and side, not file IDs or chunk keys. It
+	covers changed paths only, omits post-target additions, excludes unsupported
+	S3 buckets, and does not prove cluster-wide history coverage.
 `
 }
 
@@ -77,22 +81,32 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	bucketsRoot, err := recoveryBucketsRoot(ctx, commandEnv)
+	plan, _, err := createPitrPlan(ctx, commandEnv, *pathFlag, at, now, *maxEvents)
 	if err != nil {
 		return err
 	}
-	directBucket, isBucketPath := recoveryBucketName(*pathFlag, bucketsRoot)
+	encoder := json.NewEncoder(writer)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(plan)
+}
+
+func createPitrPlan(ctx context.Context, commandEnv *CommandEnv, scope string, at, through time.Time, maxEvents int) (*pitrPlanDocument, *treewalk.RecoveryHistoryResult, error) {
+	bucketsRoot, err := recoveryBucketsRoot(ctx, commandEnv)
+	if err != nil {
+		return nil, nil, err
+	}
+	directBucket, isBucketPath := recoveryBucketName(scope, bucketsRoot)
 	if isBucketPath {
 		state := readRecoveryBucketState(ctx, commandEnv, bucketsRoot, directBucket)
 		if reason := recoveryBucketExclusionReason(state); reason != "" {
-			return fmt.Errorf("PITR is unsupported for requested bucket %q: %s", directBucket, reason)
+			return nil, nil, fmt.Errorf("PITR is unsupported for requested bucket %q: %s", directBucket, reason)
 		}
 	}
 
-	history, err := treewalk.ReadRecoveryHistory(ctx, commandEnv, "weed-shell-pitr-plan", *pathFlag,
-		at.UnixNano(), now.UnixNano(), *maxEvents)
+	history, err := treewalk.ReadRecoveryHistory(ctx, commandEnv, "weed-shell-pitr-plan", scope,
+		at.UnixNano(), through.UnixNano(), maxEvents)
 	if err != nil {
-		return fmt.Errorf("read PITR history: %w", err)
+		return nil, nil, fmt.Errorf("read PITR history: %w", err)
 	}
 
 	bucketNames := make(map[string]struct{})
@@ -108,11 +122,11 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 			}
 		}
 	}
-	if isBucketPath && path.Clean(*pathFlag) != path.Join(bucketsRoot, directBucket) {
+	if isBucketPath && path.Clean(scope) != path.Join(bucketsRoot, directBucket) {
 		bucketHistory, err := treewalk.ReadRecoveryHistory(ctx, commandEnv, "weed-shell-pitr-plan",
-			path.Join(bucketsRoot, directBucket), at.UnixNano(), now.UnixNano(), *maxEvents)
+			path.Join(bucketsRoot, directBucket), at.UnixNano(), through.UnixNano(), maxEvents)
 		if err != nil {
-			return fmt.Errorf("check bucket deletion history: %w", err)
+			return nil, nil, fmt.Errorf("check bucket deletion history: %w", err)
 		}
 		for _, event := range bucketHistory.Events {
 			if bucket, deleted := recoveryWholeBucketDelete(event, bucketsRoot); deleted {
@@ -122,9 +136,9 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 		}
 	}
 	states, err := loadRecoveryBucketStates(ctx, commandEnv, bucketsRoot, bucketNames,
-		recoveryScanIncludesBucketRoot(*pathFlag, bucketsRoot))
+		recoveryScanIncludesBucketRoot(scope, bucketsRoot))
 	if err != nil {
-		return fmt.Errorf("read S3 bucket versioning states: %w", err)
+		return nil, nil, fmt.Errorf("read S3 bucket versioning states: %w", err)
 	}
 	for bucket := range deletedBuckets {
 		state := states[bucket]
@@ -133,14 +147,14 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 	}
 	if isBucketPath {
 		if reason := recoveryBucketExclusionReason(states[directBucket]); reason != "" {
-			return fmt.Errorf("PITR is unsupported for requested bucket %q: %s", directBucket, reason)
+			return nil, nil, fmt.Errorf("PITR is unsupported for requested bucket %q: %s", directBucket, reason)
 		}
 	}
 
 	eligible := make([]treewalk.RecoveryHistoryEvent, 0, len(history.Events))
 	var blockers []pitrPlanBlocker
 	for _, event := range history.Events {
-		if !pitrPathWithinScope(event.SourcePath, *pathFlag) && !pitrPathWithinScope(event.TargetPath, *pathFlag) {
+		if !pitrPathWithinScope(event.SourcePath, scope) && !pitrPathWithinScope(event.TargetPath, scope) {
 			continue
 		}
 		sourceExcluded := pitrPathUsesExcludedBucket(event.SourcePath, bucketsRoot, states)
@@ -149,10 +163,10 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 			if sourceExcluded != targetExcluded {
 				eventID, err := recoveryEventID(event.Event)
 				if err != nil {
-					return fmt.Errorf("encode excluded PITR transition: %w", err)
+					return nil, nil, fmt.Errorf("encode excluded PITR transition: %w", err)
 				}
 				blockers = append(blockers, pitrPlanBlocker{
-					Path:    pitrEligibleEventPath(event, *pathFlag, sourceExcluded),
+					Path:    pitrEligibleEventPath(event, scope, sourceExcluded),
 					EventID: eventID,
 					Reason:  "transition crosses an excluded or unknown S3 bucket boundary",
 				})
@@ -162,10 +176,10 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 		if event.Event.GetEventNotification().GetIsFromOtherCluster() {
 			eventID, err := recoveryEventID(event.Event)
 			if err != nil {
-				return fmt.Errorf("encode cross-cluster PITR transition: %w", err)
+				return nil, nil, fmt.Errorf("encode cross-cluster PITR transition: %w", err)
 			}
 			blockers = append(blockers, pitrPlanBlocker{
-				Path:    pitrEligibleEventPath(event, *pathFlag, false),
+				Path:    pitrEligibleEventPath(event, scope, false),
 				EventID: eventID,
 				Reason:  "cross-cluster transitions are not supported",
 			})
@@ -174,9 +188,9 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 		eligible = append(eligible, event)
 	}
 
-	plan, err := buildPitrPlan(*pathFlag, at, now, history, eligible, recoverySkippedBuckets(states))
+	plan, err := buildPitrPlan(scope, at, through, history, eligible, recoverySkippedBuckets(states))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	plan.Blockers = append(plan.Blockers, blockers...)
 	sort.Slice(plan.Blockers, func(i, j int) bool {
@@ -188,11 +202,9 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 	plan.CanApply = len(plan.Blockers) == 0
 	plan.PlanID, err = pitrPlanID(plan)
 	if err != nil {
-		return fmt.Errorf("encode PITR plan ID: %w", err)
+		return nil, nil, fmt.Errorf("encode PITR plan ID: %w", err)
 	}
-	encoder := json.NewEncoder(writer)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(plan)
+	return plan, history, nil
 }
 
 type pitrPlanDocument struct {
