@@ -12,12 +12,15 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -54,9 +57,9 @@ func (c *commandFsRecoveryRestore) Help() string {
 	Use the same -path, -since, and -until history scope used to list the event.
 	The destination must not exist. Source and destination S3 buckets are
 	rechecked and versioned, suspended, Object-Lock, or unknown buckets are
-	refused. Encrypted data, TTL files, remote entries, volume-level chunked
-	manifests, and chunks larger than 1 GiB are not restored. Every copied
-	chunk is assigned a new file ID and verified before the entry is created.
+	refused. Encrypted data, TTL files, remote entries, and chunks larger than
+	1 GiB are not restored. Every copied chunk is assigned a new file ID and
+	verified before the entry is created.
 `
 }
 
@@ -228,8 +231,8 @@ type recoveryRestoreResult struct {
 }
 
 type recoveryRestoreOps struct {
-	readChunk    func(context.Context, *filer_pb.FileChunk) ([]byte, bool, string, error)
-	uploadChunk  func(context.Context, restoreTarget, []byte, bool, string, map[string]struct{}) (string, string, error)
+	readChunk    func(context.Context, *filer_pb.FileChunk) (recoveryChunkPayload, error)
+	uploadChunk  func(context.Context, restoreTarget, []byte, bool, string, bool, map[string]struct{}) (string, string, error)
 	createEntry  func(context.Context, *filer_pb.CreateEntryRequest) error
 	lookupEntry  func(context.Context, string, string) (*filer_pb.Entry, error)
 	lookupFileID func(context.Context, string) ([]string, error)
@@ -237,21 +240,32 @@ type recoveryRestoreOps struct {
 	beforeCreate func(context.Context) error
 }
 
+type recoveryChunkPayload struct {
+	data           []byte
+	gzipped        bool
+	mimeType       string
+	volumeManifest bool
+}
+
 type recoveryChunkCopy struct {
-	fid      *filer_pb.FileId
-	manifest bool
+	fid            *filer_pb.FileId
+	filerManifest  bool
+	volumeManifest bool
+	size           uint64
+	exactSize      bool
 }
 
 type recoveryCopyState struct {
-	ctx        context.Context
-	ops        recoveryRestoreOps
-	target     restoreTarget
-	avoid      map[string]struct{}
-	auth       map[string]string
-	uploaded   []orphanedNeedle
-	cache      map[string]recoveryChunkCopy
-	inProgress map[string]bool
-	count      int
+	ctx                    context.Context
+	ops                    recoveryRestoreOps
+	target                 restoreTarget
+	avoid                  map[string]struct{}
+	auth                   map[string]string
+	uploaded               []orphanedNeedle
+	cache                  map[string]recoveryChunkCopy
+	inProgress             map[string]bool
+	volumeManifestChildren map[string]map[string]struct{}
+	count                  int
 }
 
 func newRecoveryRestoreOps(commandEnv *CommandEnv) recoveryRestoreOps {
@@ -264,10 +278,13 @@ func newRecoveryRestoreOps(commandEnv *CommandEnv) recoveryRestoreOps {
 		},
 	}
 	return recoveryRestoreOps{
-		readChunk: func(ctx context.Context, chunk *filer_pb.FileChunk) ([]byte, bool, string, error) {
+		readChunk: func(ctx context.Context, chunk *filer_pb.FileChunk) (recoveryChunkPayload, error) {
 			return readRecoveryChunk(ctx, commandEnv, indexReader, chunk)
 		},
-		uploadChunk: func(ctx context.Context, target restoreTarget, data []byte, gzipped bool, mimeType string, avoid map[string]struct{}) (string, string, error) {
+		uploadChunk: func(ctx context.Context, target restoreTarget, data []byte, gzipped bool, mimeType string, volumeManifest bool, avoid map[string]struct{}) (string, string, error) {
+			if volumeManifest {
+				return uploader.uploadRestoredVolumeManifestWithAuthAvoid(ctx, target, data, gzipped, mimeType, avoid)
+			}
 			return uploader.uploadRestoredBytesWithAuthAvoid(ctx, target, data, gzipped, mimeType, avoid)
 		},
 		createEntry: func(ctx context.Context, request *filer_pb.CreateEntryRequest) error {
@@ -316,13 +333,14 @@ func restoreRecoveryEntry(ctx context.Context, event *filer_pb.SubscribeMetadata
 	}
 
 	state := &recoveryCopyState{
-		ctx:        ctx,
-		ops:        ops,
-		target:     restoreTarget{path: util.FullPath(destination)},
-		avoid:      make(map[string]struct{}),
-		auth:       make(map[string]string),
-		cache:      make(map[string]recoveryChunkCopy),
-		inProgress: make(map[string]bool),
+		ctx:                    ctx,
+		ops:                    ops,
+		target:                 restoreTarget{path: util.FullPath(destination)},
+		avoid:                  make(map[string]struct{}),
+		auth:                   make(map[string]string),
+		cache:                  make(map[string]recoveryChunkCopy),
+		inProgress:             make(map[string]bool),
+		volumeManifestChildren: make(map[string]map[string]struct{}),
 	}
 	for _, chunk := range entry.Chunks {
 		if chunk == nil {
@@ -334,12 +352,12 @@ func restoreRecoveryEntry(ctx context.Context, event *filer_pb.SubscribeMetadata
 	}
 	fail := func(err error) (*filer_pb.Entry, error) {
 		if ops.cleanup != nil {
-			ops.cleanup(destination, state.uploaded)
+			ops.cleanup(destination, state.cleanupUploads())
 		}
 		return nil, err
 	}
 	for i, chunk := range entry.Chunks {
-		copied, err := state.copyChunk(chunk, 0)
+		copied, err := state.copyChunk(chunk, 0, false)
 		if err != nil {
 			return fail(fmt.Errorf("restore chunk %s for %s: %w", chunk.GetFileIdString(), destination, err))
 		}
@@ -390,7 +408,7 @@ func restoreRecoveryEntry(ctx context.Context, event *filer_pb.SubscribeMetadata
 		}
 	}
 	if ops.cleanup != nil {
-		ops.cleanup(destination, state.uploaded)
+		ops.cleanup(destination, state.cleanupUploads())
 	}
 	return nil, fmt.Errorf("create restored entry at %s: %w", destination, createErr)
 }
@@ -423,7 +441,7 @@ func validateRecoveryEntry(entry *filer_pb.Entry) error {
 	return nil
 }
 
-func (state *recoveryCopyState) copyChunk(chunk *filer_pb.FileChunk, depth int) (*filer_pb.FileChunk, error) {
+func (state *recoveryCopyState) copyChunk(chunk *filer_pb.FileChunk, depth int, exactSize bool) (*filer_pb.FileChunk, error) {
 	if chunk == nil {
 		return nil, fmt.Errorf("manifest contains a nil chunk")
 	}
@@ -439,11 +457,11 @@ func (state *recoveryCopyState) copyChunk(chunk *filer_pb.FileChunk, depth int) 
 	}
 	state.avoid[oldID] = struct{}{}
 	if cached, ok := state.cache[oldID]; ok {
-		if cached.manifest != chunk.IsChunkManifest {
-			return nil, fmt.Errorf("file ID %s is referenced as both a manifest and data chunk", oldID)
+		if cached.filerManifest != chunk.IsChunkManifest || cached.size != chunk.Size || exactSize && !cached.exactSize {
+			return nil, fmt.Errorf("file ID %s has conflicting chunk metadata", oldID)
 		}
 		copied := recoveryChunkWithFid(chunk, cached.fid)
-		if chunk.IsChunkManifest {
+		if cached.filerManifest || cached.volumeManifest {
 			copied.IsCompressed = false
 		}
 		return copied, nil
@@ -461,28 +479,45 @@ func (state *recoveryCopyState) copyChunk(chunk *filer_pb.FileChunk, depth int) 
 	if state.ops.readChunk == nil || state.ops.uploadChunk == nil {
 		return nil, fmt.Errorf("recovery chunk reader or writer is unavailable")
 	}
-	data, gzipped, mimeType, err := state.ops.readChunk(state.ctx, chunk)
+	payload, err := state.ops.readChunk(state.ctx, chunk)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > recoveryMaxChunkBytes {
+	if chunk.IsChunkManifest && payload.volumeManifest {
+		return nil, fmt.Errorf("file ID %s is marked as both a filer and volume-level manifest", oldID)
+	}
+	if len(payload.data) > recoveryMaxChunkBytes {
 		return nil, fmt.Errorf("chunk exceeds the %d MiB buffered recovery limit", recoveryMaxChunkBytes>>20)
 	}
-	plain, err := recoveryPlainChunk(data, gzipped || chunk.IsCompressed)
+	plain, err := recoveryPlainChunk(payload.data, payload.gzipped || chunk.IsCompressed)
 	if err != nil {
 		return nil, err
 	}
 
-	uploadData := data
-	uploadGzip := gzipped
-	if chunk.IsChunkManifest {
+	uploadData := payload.data
+	uploadGzip := payload.gzipped
+	uploadVolumeManifest := false
+	var volumeChildren map[string]struct{}
+	if payload.volumeManifest {
+		manifest, children, err := state.rewriteVolumeManifest(plain, chunk.Size, depth)
+		if err != nil {
+			return nil, err
+		}
+		uploadData, err = manifest.Marshal()
+		if err != nil {
+			return nil, fmt.Errorf("encode rewritten volume manifest: %w", err)
+		}
+		uploadGzip = false
+		uploadVolumeManifest = true
+		volumeChildren = children
+	} else if chunk.IsChunkManifest {
 		manifest := &filer_pb.FileChunkManifest{}
 		if err := proto.Unmarshal(plain, manifest); err != nil {
 			return nil, fmt.Errorf("decode file chunk manifest: %w", err)
 		}
 		filer_pb.AfterEntryDeserialization(manifest.Chunks)
 		for i, child := range manifest.Chunks {
-			copied, err := state.copyChunk(child, depth+1)
+			copied, err := state.copyChunk(child, depth+1, false)
 			if err != nil {
 				return nil, fmt.Errorf("copy manifest child %d: %w", i, err)
 			}
@@ -495,7 +530,10 @@ func (state *recoveryCopyState) copyChunk(chunk *filer_pb.FileChunk, depth int) 
 		}
 		uploadGzip = false
 	} else {
-		if uint64(len(plain)) < chunk.Size {
+		if (exactSize && uint64(len(plain)) != chunk.Size) || (!exactSize && uint64(len(plain)) < chunk.Size) {
+			if exactSize {
+				return nil, fmt.Errorf("payload holds %d bytes, volume manifest chunk needs exactly %d", len(plain), chunk.Size)
+			}
 			return nil, fmt.Errorf("payload holds %d bytes, chunk needs %d", len(plain), chunk.Size)
 		}
 		if !chunkETagMatches(chunk.ETag, plain) {
@@ -503,7 +541,11 @@ func (state *recoveryCopyState) copyChunk(chunk *filer_pb.FileChunk, depth int) 
 		}
 	}
 
-	newID, auth, err := state.ops.uploadChunk(state.ctx, state.target, uploadData, uploadGzip, mimeType, state.avoid)
+	mimeType := payload.mimeType
+	if uploadVolumeManifest && mimeType == "" {
+		mimeType = "application/json"
+	}
+	newID, auth, err := state.ops.uploadChunk(state.ctx, state.target, uploadData, uploadGzip, mimeType, uploadVolumeManifest, state.avoid)
 	if err != nil {
 		return nil, err
 	}
@@ -518,14 +560,89 @@ func (state *recoveryCopyState) copyChunk(chunk *filer_pb.FileChunk, depth int) 
 		state.auth[newID] = auth
 	}
 	state.cache[oldID] = recoveryChunkCopy{
-		fid:      proto.Clone(newFid).(*filer_pb.FileId),
-		manifest: chunk.IsChunkManifest,
+		fid:            proto.Clone(newFid).(*filer_pb.FileId),
+		filerManifest:  chunk.IsChunkManifest,
+		volumeManifest: payload.volumeManifest,
+		size:           chunk.Size,
+		exactSize:      exactSize,
+	}
+	if uploadVolumeManifest {
+		state.volumeManifestChildren[newID] = volumeChildren
 	}
 	copied := recoveryChunkWithFid(chunk, newFid)
-	if chunk.IsChunkManifest {
+	if chunk.IsChunkManifest || payload.volumeManifest {
 		copied.IsCompressed = false
 	}
 	return copied, nil
+}
+
+func (state *recoveryCopyState) rewriteVolumeManifest(data []byte, expectedSize uint64, depth int) (*operation.ChunkManifest, map[string]struct{}, error) {
+	manifest := &operation.ChunkManifest{}
+	if err := json.Unmarshal(data, manifest); err != nil {
+		return nil, nil, fmt.Errorf("decode volume-level chunk manifest: %w", err)
+	}
+	if len(manifest.Chunks) > recoveryMaxChunkCount-state.count {
+		return nil, nil, fmt.Errorf("volume manifest exceeds the recovery limit of %d unique chunks", recoveryMaxChunkCount)
+	}
+	for i, child := range manifest.Chunks {
+		if child == nil {
+			return nil, nil, fmt.Errorf("volume manifest contains a nil chunk at index %d", i)
+		}
+	}
+	sort.Sort(manifest.Chunks)
+	if manifest.Size < 0 || uint64(manifest.Size) != expectedSize {
+		return nil, nil, fmt.Errorf("volume manifest size %d does not match filer chunk size %d", manifest.Size, expectedSize)
+	}
+	manifest.Name = path.Base(string(state.target.path))
+	if manifest.Size == 0 && len(manifest.Chunks) != 0 {
+		return nil, nil, fmt.Errorf("empty volume manifest has %d chunks", len(manifest.Chunks))
+	}
+	children := make(map[string]struct{}, len(manifest.Chunks))
+	nextOffset := int64(0)
+	for i, child := range manifest.Chunks {
+		if child.Size <= 0 || child.Offset != nextOffset || child.Offset > math.MaxInt64-child.Size {
+			return nil, nil, fmt.Errorf("volume manifest chunk %d has invalid extent offset=%d size=%d", i, child.Offset, child.Size)
+		}
+		oldID := child.Fid
+		childFid, err := filer_pb.ToFileIdObject(oldID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("volume manifest chunk %d has invalid file ID %q: %w", i, oldID, err)
+		}
+		if _, duplicate := children[oldID]; duplicate {
+			return nil, nil, fmt.Errorf("volume manifest references file ID %s more than once", oldID)
+		}
+		children[oldID] = struct{}{}
+		copied, err := state.copyChunk(&filer_pb.FileChunk{Fid: childFid, Size: uint64(child.Size)}, depth+1, true)
+		if err != nil {
+			return nil, nil, fmt.Errorf("copy volume manifest chunk %d: %w", i, err)
+		}
+		child.Fid = copied.GetFileIdString()
+		nextOffset += child.Size
+	}
+	if nextOffset != manifest.Size {
+		return nil, nil, fmt.Errorf("volume manifest chunks cover %d bytes, manifest declares %d", nextOffset, manifest.Size)
+	}
+	rewrittenChildren := make(map[string]struct{}, len(manifest.Chunks))
+	for _, child := range manifest.Chunks {
+		rewrittenChildren[child.Fid] = struct{}{}
+	}
+	return manifest, rewrittenChildren, nil
+}
+
+func (state *recoveryCopyState) cleanupUploads() []orphanedNeedle {
+	covered := make(map[string]struct{})
+	for _, children := range state.volumeManifestChildren {
+		for childID := range children {
+			covered[childID] = struct{}{}
+		}
+	}
+	uploads := make([]orphanedNeedle, 0, len(state.uploaded))
+	for _, upload := range state.uploaded {
+		if _, found := covered[upload.fileId]; !found {
+			uploads = append(uploads, upload)
+		}
+	}
+	return uploads
 }
 
 func recoveryChunkWithFid(chunk *filer_pb.FileChunk, fid *filer_pb.FileId) *filer_pb.FileChunk {
@@ -640,77 +757,115 @@ type recoveryIndexedChunkReader struct {
 	source     *liveNeedleSource
 }
 
-func readRecoveryChunk(ctx context.Context, commandEnv *CommandEnv, indexReader *recoveryIndexedChunkReader, chunk *filer_pb.FileChunk) ([]byte, bool, string, error) {
+func readRecoveryChunk(ctx context.Context, commandEnv *CommandEnv, indexReader *recoveryIndexedChunkReader, chunk *filer_pb.FileChunk) (recoveryChunkPayload, error) {
 	if chunk == nil {
-		return nil, false, "", fmt.Errorf("nil chunk")
+		return recoveryChunkPayload{}, fmt.Errorf("nil chunk")
 	}
 	fileID := chunk.GetFileIdString()
 	fid, err := filer_pb.ToFileIdObject(fileID)
 	if err != nil {
-		return nil, false, "", fmt.Errorf("parse chunk file ID %q: %w", fileID, err)
+		return recoveryChunkPayload{}, fmt.Errorf("parse chunk file ID %q: %w", fileID, err)
 	}
 	if commandEnv.MasterClient == nil {
-		return nil, false, "", fmt.Errorf("master client is unavailable")
+		return recoveryChunkPayload{}, fmt.Errorf("master client is unavailable")
 	}
 	locations, err := commandEnv.MasterClient.LookupVolumeServerUrl(needle.VolumeId(fid.VolumeId).String())
 	if err != nil {
-		return nil, false, "", fmt.Errorf("locate volume %d: %w", fid.VolumeId, err)
+		return recoveryChunkPayload{}, fmt.Errorf("locate volume %d: %w", fid.VolumeId, err)
 	}
 	if len(locations) == 0 {
-		return nil, false, "", fmt.Errorf("no volume servers for volume %d", fid.VolumeId)
+		return recoveryChunkPayload{}, fmt.Errorf("no volume servers for volume %d", fid.VolumeId)
 	}
 	var readErrors []error
 	for _, location := range locations {
-		url := fmt.Sprintf("http://%s/%s?readDeleted=true", location, fileID)
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		payload, readErr := readRecoveryChunkFromHTTP(ctx, location, fileID)
+		if readErr != nil {
+			readErrors = append(readErrors, fmt.Errorf("%s: %w", location, readErr))
+			continue
+		}
+		return payload, nil
+	}
+	if indexReader != nil {
+		payload, indexErr := indexReader.read(ctx, fid)
+		if indexErr == nil {
+			return payload, nil
+		}
+		return recoveryChunkPayload{}, fmt.Errorf("read deleted chunk %s from HTTP replicas: %v; read retained .idx payload: %w",
+			fileID, errors.Join(readErrors...), indexErr)
+	}
+	return recoveryChunkPayload{}, fmt.Errorf("read deleted chunk %s from all replicas: %w", fileID, errors.Join(readErrors...))
+}
+
+func readRecoveryChunkFromHTTP(ctx context.Context, location, fileID string) (recoveryChunkPayload, error) {
+	read := func(rawManifest bool) (*http.Response, error) {
+		requestURL := fmt.Sprintf("http://%s/%s", location, fileID)
+		parsed, err := url.Parse(requestURL)
 		if err != nil {
-			return nil, false, "", err
+			return nil, err
+		}
+		query := parsed.Query()
+		query.Set("readDeleted", "true")
+		if rawManifest {
+			query.Set("cm", "false")
+		}
+		parsed.RawQuery = query.Encode()
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+		if err != nil {
+			return nil, err
 		}
 		request.Header.Set("Accept-Encoding", "gzip")
 		if jwt := filer.JwtForVolumeServer(fileID); jwt != "" {
 			request.Header.Set("Authorization", security.BearerPrefix+jwt)
 		}
-		response, err := util_http.GetGlobalHttpClient().Do(request)
+		return util_http.GetGlobalHttpClient().Do(request)
+	}
+
+	response, err := read(false)
+	if err != nil {
+		return recoveryChunkPayload{}, err
+	}
+	if response.StatusCode >= http.StatusBadRequest {
+		status := response.Status
+		util_http.CloseResponse(response)
+		return recoveryChunkPayload{}, fmt.Errorf("%s", status)
+	}
+	volumeManifest := response.Header.Get("X-File-Store") == "chunked"
+	if volumeManifest {
+		response.Body.Close()
+		response, err = read(true)
 		if err != nil {
-			readErrors = append(readErrors, fmt.Errorf("%s: %w", location, err))
-			continue
+			return recoveryChunkPayload{}, fmt.Errorf("read raw volume manifest: %w", err)
 		}
 		if response.StatusCode >= http.StatusBadRequest {
-			readErrors = append(readErrors, fmt.Errorf("%s: %s", location, response.Status))
+			status := response.Status
 			util_http.CloseResponse(response)
-			continue
+			return recoveryChunkPayload{}, fmt.Errorf("read raw volume manifest: %s", status)
 		}
 		if response.Header.Get("X-File-Store") == "chunked" {
 			util_http.CloseResponse(response)
-			return nil, false, "", fmt.Errorf("volume-level chunked manifests are not supported")
+			return recoveryChunkPayload{}, fmt.Errorf("volume server assembled the manifest despite cm=false")
 		}
-		data, readErr := io.ReadAll(io.LimitReader(response.Body, recoveryMaxChunkBytes+1))
-		gzipped := response.Header.Get("Content-Encoding") == "gzip"
-		mimeType := response.Header.Get("Content-Type")
-		util_http.CloseResponse(response)
-		if readErr != nil {
-			readErrors = append(readErrors, fmt.Errorf("%s: read chunk: %w", location, readErr))
-			continue
-		}
-		if len(data) > recoveryMaxChunkBytes {
-			return nil, false, "", fmt.Errorf("chunk exceeds the %d MiB buffered recovery limit", recoveryMaxChunkBytes>>20)
-		}
-		return data, gzipped, mimeType, nil
 	}
-	if indexReader != nil {
-		data, gzipped, mimeType, indexErr := indexReader.read(ctx, fid)
-		if indexErr == nil {
-			return data, gzipped, mimeType, nil
-		}
-		return nil, false, "", fmt.Errorf("read deleted chunk %s from HTTP replicas: %v; read retained .idx payload: %w",
-			fileID, errors.Join(readErrors...), indexErr)
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, recoveryMaxChunkBytes+1))
+	payload := recoveryChunkPayload{
+		data:           data,
+		gzipped:        response.Header.Get("Content-Encoding") == "gzip",
+		mimeType:       response.Header.Get("Content-Type"),
+		volumeManifest: volumeManifest,
 	}
-	return nil, false, "", fmt.Errorf("read deleted chunk %s from all replicas: %w", fileID, errors.Join(readErrors...))
+	util_http.CloseResponse(response)
+	if readErr != nil {
+		return recoveryChunkPayload{}, fmt.Errorf("read chunk: %w", readErr)
+	}
+	if len(data) > recoveryMaxChunkBytes {
+		return recoveryChunkPayload{}, fmt.Errorf("chunk exceeds the %d MiB buffered recovery limit", recoveryMaxChunkBytes>>20)
+	}
+	return payload, nil
 }
 
-func (reader *recoveryIndexedChunkReader) read(ctx context.Context, fid *filer_pb.FileId) ([]byte, bool, string, error) {
+func (reader *recoveryIndexedChunkReader) read(ctx context.Context, fid *filer_pb.FileId) (recoveryChunkPayload, error) {
 	if reader == nil || reader.commandEnv == nil || reader.commandEnv.MasterClient == nil || reader.source == nil {
-		return nil, false, "", fmt.Errorf("retained index reader is unavailable")
+		return recoveryChunkPayload{}, fmt.Errorf("retained index reader is unavailable")
 	}
 	volumeID := needle.VolumeId(fid.VolumeId)
 	volume, found := reader.source.volumes[volumeID]
@@ -720,9 +875,9 @@ func (reader *recoveryIndexedChunkReader) read(ctx context.Context, fid *filer_p
 		locations := locationsByVolume[volumeIDString]
 		if len(locations) == 0 {
 			if lookupErr != nil {
-				return nil, false, "", fmt.Errorf("locate volume %d for .idx recovery: %w", fid.VolumeId, lookupErr)
+				return recoveryChunkPayload{}, fmt.Errorf("locate volume %d for .idx recovery: %w", fid.VolumeId, lookupErr)
 			}
-			return nil, false, "", fmt.Errorf("no local volume servers for .idx recovery of volume %d", fid.VolumeId)
+			return recoveryChunkPayload{}, fmt.Errorf("no local volume servers for .idx recovery of volume %d", fid.VolumeId)
 		}
 		copies := make([]*liveVolumeCopy, 0, len(locations))
 		for _, location := range locations {
@@ -731,24 +886,26 @@ func (reader *recoveryIndexedChunkReader) read(ctx context.Context, fid *filer_p
 			}
 		}
 		if len(copies) == 0 {
-			return nil, false, "", fmt.Errorf("volume %d is only available in remote storage", fid.VolumeId)
+			return recoveryChunkPayload{}, fmt.Errorf("volume %d is only available in remote storage", fid.VolumeId)
 		}
 		volume = &liveVolume{copies: copies}
 		reader.source.volumes[volumeID] = volume
 	}
 	if len(volume.copies) == 0 {
-		return nil, false, "", fmt.Errorf("volume %d has no local copies for .idx recovery", fid.VolumeId)
+		return recoveryChunkPayload{}, fmt.Errorf("volume %d has no local copies for .idx recovery", fid.VolumeId)
 	}
 	n, err := reader.source.readNeedleLimited(
 		volumeID, types.NeedleId(fid.FileKey), types.Cookie(fid.Cookie), types.Size(recoveryMaxIndexedNeedleBytes))
 	if err != nil {
-		return nil, false, "", fmt.Errorf("find retained needle %s in volume %d .idx: %w", needle.NewFileId(volumeID, fid.FileKey, fid.Cookie), fid.VolumeId, err)
-	}
-	if n.IsChunkedManifest() {
-		return nil, false, "", fmt.Errorf("volume-level chunked manifests are not supported")
+		return recoveryChunkPayload{}, fmt.Errorf("find retained needle %s in volume %d .idx: %w", needle.NewFileId(volumeID, fid.FileKey, fid.Cookie), fid.VolumeId, err)
 	}
 	if len(n.Data) > recoveryMaxChunkBytes {
-		return nil, false, "", fmt.Errorf("chunk exceeds the %d MiB buffered recovery limit", recoveryMaxChunkBytes>>20)
+		return recoveryChunkPayload{}, fmt.Errorf("chunk exceeds the %d MiB buffered recovery limit", recoveryMaxChunkBytes>>20)
 	}
-	return n.Data, n.IsCompressed(), string(n.Mime), nil
+	return recoveryChunkPayload{
+		data:           n.Data,
+		gzipped:        n.IsCompressed(),
+		mimeType:       string(n.Mime),
+		volumeManifest: n.IsChunkedManifest(),
+	}, nil
 }

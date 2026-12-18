@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
@@ -15,15 +20,17 @@ import (
 )
 
 type recoveryRestoreTestPayload struct {
-	data     []byte
-	gzipped  bool
-	mimeType string
+	data           []byte
+	gzipped        bool
+	mimeType       string
+	volumeManifest bool
 }
 
 type recoveryRestoreTestUpload struct {
-	data     []byte
-	gzipped  bool
-	mimeType string
+	data           []byte
+	gzipped        bool
+	mimeType       string
+	volumeManifest bool
 }
 
 type recoveryRestoreTestFixture struct {
@@ -48,14 +55,19 @@ func newRecoveryRestoreTestFixture() *recoveryRestoreTestFixture {
 
 func (fixture *recoveryRestoreTestFixture) ops() recoveryRestoreOps {
 	return recoveryRestoreOps{
-		readChunk: func(_ context.Context, chunk *filer_pb.FileChunk) ([]byte, bool, string, error) {
+		readChunk: func(_ context.Context, chunk *filer_pb.FileChunk) (recoveryChunkPayload, error) {
 			payload, ok := fixture.payloads[chunk.GetFileIdString()]
 			if !ok {
-				return nil, false, "", errors.New("payload missing")
+				return recoveryChunkPayload{}, errors.New("payload missing")
 			}
-			return append([]byte(nil), payload.data...), payload.gzipped, payload.mimeType, nil
+			return recoveryChunkPayload{
+				data:           append([]byte(nil), payload.data...),
+				gzipped:        payload.gzipped,
+				mimeType:       payload.mimeType,
+				volumeManifest: payload.volumeManifest,
+			}, nil
 		},
-		uploadChunk: func(_ context.Context, _ restoreTarget, data []byte, gzipped bool, mimeType string, avoid map[string]struct{}) (string, string, error) {
+		uploadChunk: func(_ context.Context, _ restoreTarget, data []byte, gzipped bool, mimeType string, volumeManifest bool, avoid map[string]struct{}) (string, string, error) {
 			for {
 				fileID := needle.NewFileId(9, fixture.nextID, 0xabcdef01).String()
 				fixture.nextID++
@@ -63,9 +75,10 @@ func (fixture *recoveryRestoreTestFixture) ops() recoveryRestoreOps {
 					continue
 				}
 				fixture.uploads[fileID] = recoveryRestoreTestUpload{
-					data:     append([]byte(nil), data...),
-					gzipped:  gzipped,
-					mimeType: mimeType,
+					data:           append([]byte(nil), data...),
+					gzipped:        gzipped,
+					mimeType:       mimeType,
+					volumeManifest: volumeManifest,
 				}
 				return fileID, "auth-" + fileID, nil
 			}
@@ -89,6 +102,219 @@ func (fixture *recoveryRestoreTestFixture) ops() recoveryRestoreOps {
 		cleanup: func(_ string, uploads []orphanedNeedle) {
 			fixture.cleanupUploads = append(fixture.cleanupUploads, uploads...)
 		},
+	}
+}
+
+func TestRestoreRecoveryEntryRebuildsVolumeLevelChunkManifest(t *testing.T) {
+	fixture := newRecoveryRestoreTestFixture()
+	manifestID := needle.NewFileId(7, 10, 0x10101010).String()
+	firstID := needle.NewFileId(7, 11, 0x11111111).String()
+	secondID := needle.NewFileId(7, 12, 0x12121212).String()
+	firstData, secondData := []byte("first-"), []byte("second")
+	manifestData, err := json.Marshal(&operation.ChunkManifest{
+		Name: "old-name",
+		Mime: "text/plain",
+		Size: int64(len(firstData) + len(secondData)),
+		Chunks: operation.ChunkList{
+			{Fid: firstID, Offset: 0, Size: int64(len(firstData))},
+			{Fid: secondID, Offset: int64(len(firstData)), Size: int64(len(secondData))},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.payloads[manifestID] = recoveryRestoreTestPayload{
+		data: manifestData, mimeType: "application/json", volumeManifest: true,
+	}
+	fixture.payloads[firstID] = recoveryRestoreTestPayload{data: firstData}
+	fixture.payloads[secondID] = recoveryRestoreTestPayload{data: secondData}
+	entry := recoveryTestEntry([]*filer_pb.FileChunk{
+		recoveryTestChunk(manifestID, uint64(len(firstData)+len(secondData)), 0, "", false),
+	}, uint64(len(firstData)+len(secondData)))
+
+	restored, err := restoreRecoveryEntry(context.Background(), &filer_pb.SubscribeMetadataResponse{
+		EventNotification: &filer_pb.EventNotification{OldEntry: entry},
+	}, "/data/old-name", "/recovery/file", fixture.ops())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newManifestID := restored.Chunks[0].GetFileIdString()
+	if newManifestID == manifestID || restored.Chunks[0].IsCompressed {
+		t.Fatalf("restored volume manifest chunk = %+v", restored.Chunks[0])
+	}
+	manifestUpload, ok := fixture.uploads[newManifestID]
+	if !ok || !manifestUpload.volumeManifest || manifestUpload.gzipped {
+		t.Fatalf("volume manifest upload = %+v, found=%v", manifestUpload, ok)
+	}
+	rewritten := &operation.ChunkManifest{}
+	if err := json.Unmarshal(manifestUpload.data, rewritten); err != nil {
+		t.Fatal(err)
+	}
+	if rewritten.Size != int64(len(firstData)+len(secondData)) ||
+		rewritten.Mime != "text/plain" || rewritten.Name != "file" || len(rewritten.Chunks) != 2 {
+		t.Fatalf("rewritten volume manifest = %+v", rewritten)
+	}
+	for i, oldID := range []string{firstID, secondID} {
+		newID := rewritten.Chunks[i].Fid
+		if newID == oldID {
+			t.Fatalf("volume manifest child %d still references old ID %s", i, oldID)
+		}
+		upload, ok := fixture.uploads[newID]
+		if !ok || upload.volumeManifest || !bytes.Equal(upload.data, [][]byte{firstData, secondData}[i]) {
+			t.Fatalf("volume child upload %d = %+v, found=%v", i, upload, ok)
+		}
+	}
+	if len(fixture.createRequest.ChunkAuth) != 3 {
+		t.Fatalf("chunk auth contains %d uploads, want two children and manifest", len(fixture.createRequest.ChunkAuth))
+	}
+}
+
+func TestRestoreRecoveryVolumeManifestConflictCleanupDeletesOnlyRootManifest(t *testing.T) {
+	fixture := newRecoveryRestoreTestFixture()
+	manifestID := needle.NewFileId(7, 30, 0x30303030).String()
+	childID := needle.NewFileId(7, 31, 0x31313131).String()
+	content := []byte("volume child")
+	manifestData, err := json.Marshal(&operation.ChunkManifest{
+		Size: int64(len(content)),
+		Chunks: operation.ChunkList{
+			{Fid: childID, Offset: 0, Size: int64(len(content))},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.payloads[manifestID] = recoveryRestoreTestPayload{data: manifestData, volumeManifest: true}
+	fixture.payloads[childID] = recoveryRestoreTestPayload{data: content}
+	fixture.createErr = errors.New("destination already exists")
+	fixture.currentEntry = recoveryTestEntry(nil, 0)
+	fixture.currentEntry.Name = "file"
+	entry := recoveryTestEntry([]*filer_pb.FileChunk{
+		recoveryTestChunk(manifestID, uint64(len(content)), 0, "", false),
+	}, uint64(len(content)))
+
+	if _, err := restoreRecoveryEntry(context.Background(), &filer_pb.SubscribeMetadataResponse{
+		EventNotification: &filer_pb.EventNotification{OldEntry: entry},
+	}, "/data/old-name", "/recovery/file", fixture.ops()); err == nil {
+		t.Fatal("expected destination conflict")
+	}
+	if len(fixture.cleanupUploads) != 1 {
+		t.Fatalf("cleanup contains %d uploads, want only the root volume manifest", len(fixture.cleanupUploads))
+	}
+	manifestUploadID := ""
+	for id, upload := range fixture.uploads {
+		if upload.volumeManifest {
+			manifestUploadID = id
+		}
+	}
+	if manifestUploadID == "" || fixture.cleanupUploads[0].fileId != manifestUploadID {
+		t.Fatalf("cleanup = %+v, want only volume manifest %s", fixture.cleanupUploads, manifestUploadID)
+	}
+}
+
+func TestRecoveryRewriteVolumeManifestRejectsInvalidStructure(t *testing.T) {
+	tests := []struct {
+		name         string
+		data         string
+		expectedSize uint64
+	}{
+		{name: "nil child", data: `{"size":0,"chunks":[null]}`},
+		{name: "gap", data: `{"size":2,"chunks":[{"fid":"7,00000001","offset":1,"size":1}]}`, expectedSize: 2},
+		{name: "size mismatch", data: `{"size":1,"chunks":[]}`, expectedSize: 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			state := &recoveryCopyState{}
+			if _, _, err := state.rewriteVolumeManifest([]byte(test.data), test.expectedSize, 0); err == nil {
+				t.Fatal("expected invalid volume manifest to be rejected")
+			}
+		})
+	}
+}
+
+func TestRestoreRecoveryEntryCleansVolumeManifestChildrenWhenChildIsMissing(t *testing.T) {
+	fixture := newRecoveryRestoreTestFixture()
+	manifestID := needle.NewFileId(7, 20, 0x20202020).String()
+	childID := needle.NewFileId(7, 21, 0x21212121).String()
+	missingID := needle.NewFileId(7, 22, 0x22222222).String()
+	childData := []byte("first")
+	manifestData, err := json.Marshal(&operation.ChunkManifest{
+		Size: int64(len(childData) + 4),
+		Chunks: operation.ChunkList{
+			{Fid: childID, Offset: 0, Size: int64(len(childData))},
+			{Fid: missingID, Offset: int64(len(childData)), Size: 4},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.payloads[manifestID] = recoveryRestoreTestPayload{data: manifestData, volumeManifest: true}
+	fixture.payloads[childID] = recoveryRestoreTestPayload{data: childData}
+	entry := recoveryTestEntry([]*filer_pb.FileChunk{
+		recoveryTestChunk(manifestID, uint64(len(childData)+4), 0, "", false),
+	}, uint64(len(childData)+4))
+
+	if _, err := restoreRecoveryEntry(context.Background(), &filer_pb.SubscribeMetadataResponse{
+		EventNotification: &filer_pb.EventNotification{OldEntry: entry},
+	}, "/data/old-name", "/recovery/file", fixture.ops()); err == nil {
+		t.Fatal("expected a missing historical volume chunk error")
+	}
+	if fixture.createRequest != nil {
+		t.Fatal("CreateEntry ran after an incomplete volume manifest copy")
+	}
+	if len(fixture.uploads) != 1 || len(fixture.cleanupUploads) != 1 {
+		t.Fatalf("uploads=%d cleanup=%d, want the uploaded child cleaned up", len(fixture.uploads), len(fixture.cleanupUploads))
+	}
+}
+
+func TestReadRecoveryChunkFromHTTPFetchesRawVolumeManifest(t *testing.T) {
+	manifest := []byte(`{"name":"file","mime":"text/plain","size":0,"chunks":[]}`)
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Query().Get("readDeleted") != "true" {
+			t.Errorf("readDeleted = %q, want true", r.URL.Query().Get("readDeleted"))
+		}
+		if requests == 1 {
+			if r.URL.Query().Get("cm") != "" {
+				t.Errorf("initial cm = %q, want unset", r.URL.Query().Get("cm"))
+			}
+			w.Header().Set("X-File-Store", "chunked")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Query().Get("cm") != "false" {
+			t.Errorf("raw manifest cm = %q, want false", r.URL.Query().Get("cm"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(manifest)
+	}))
+	defer server.Close()
+
+	payload, err := readRecoveryChunkFromHTTP(context.Background(), strings.TrimPrefix(server.URL, "http://"),
+		needle.NewFileId(7, 1, 0xabcdef01).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !payload.volumeManifest || payload.mimeType != "application/json" || !bytes.Equal(payload.data, manifest) {
+		t.Fatalf("payload = %+v, want raw volume manifest", payload)
+	}
+	if requests != 2 {
+		t.Fatalf("HTTP requests = %d, want initial probe and raw manifest read", requests)
+	}
+}
+
+func TestVerifyRestoredVolumeManifestFlagUsesRangeRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-0" {
+			t.Errorf("Range = %q, want bytes=0-0", r.Header.Get("Range"))
+		}
+		w.Header().Set("X-File-Store", "chunked")
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	defer server.Close()
+
+	if err := verifyRestoredVolumeManifestFlag(context.Background(), server.URL, needle.NewFileId(7, 1, 0xabcdef01).String()); err != nil {
+		t.Fatal(err)
 	}
 }
 
