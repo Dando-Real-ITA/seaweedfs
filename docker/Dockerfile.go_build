@@ -33,7 +33,7 @@ WORKDIR seaweedfs/weed
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
   --mount=type=cache,target=/go/pkg/mod \
-  export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse --short HEAD) -X github.com/seaweedfs/seaweedfs/weed/util/version.PRIVATE_VERSION=$(git describe --tags --abbrev=0)" \
+  export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse --short HEAD) -X github.com/seaweedfs/seaweedfs/weed/util/version.PRIVATE_VERSION=$(git describe --tags --abbrev=0 --match 'v[0-9]*')" \
   && export GOOS=$TARGETOS GOARCH=$TARGETARCH \
   && case "$TARGETARCH" in arm) export GOARM="${TARGETVARIANT#v}";; esac \
   && CGO_ENABLED=0 go install -tags "$TAGS" -ldflags "-static ${LDFLAGS}" -o /go/bin/weed .
@@ -100,7 +100,7 @@ FROM builder AS builder_large
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
   --mount=type=cache,target=/go/pkg/mod \
-  export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse --short HEAD) -X github.com/seaweedfs/seaweedfs/weed/util/version.PRIVATE_VERSION=$(git describe --tags --abbrev=0)" \
+  export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse --short HEAD) -X github.com/seaweedfs/seaweedfs/weed/util/version.PRIVATE_VERSION=$(git describe --tags --abbrev=0 --match 'v[0-9]*')" \
   && export GOOS=$TARGETOS GOARCH=$TARGETARCH \
   && case "$TARGETARCH" in arm) export GOARM="${TARGETVARIANT#v}";; esac \
   && CGO_ENABLED=0 go install -tags "5BytesOffset,$TAGS" -ldflags "-static ${LDFLAGS}" -o /go/bin/weed .
