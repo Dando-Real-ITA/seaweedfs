@@ -94,6 +94,10 @@ func (c *commandFsPitrApply) Do(args []string, commandEnv *CommandEnv, writer io
 	if err != nil {
 		return fmt.Errorf("revalidate PITR plan: %w", err)
 	}
+	effectiveThrough, err := time.Parse(time.RFC3339Nano, currentPlan.PlannedThrough)
+	if err != nil {
+		return fmt.Errorf("parse revalidated PITR through time: %w", err)
+	}
 	if !pitrPlansMatchForApply(plan, currentPlan) {
 		return fmt.Errorf("saved PITR plan is stale or no longer matches retained history; generate a new plan")
 	}
@@ -128,7 +132,7 @@ func (c *commandFsPitrApply) Do(args []string, commandEnv *CommandEnv, writer io
 		return err
 	}
 	if err := validatePitrDestination(ctx, commandEnv, bucketsRoot, *destination, plan.Scope, resolved,
-		at.UnixNano(), now.UnixNano(), *maxEvents); err != nil {
+		at.UnixNano(), effectiveThrough.UnixNano(), *maxEvents); err != nil {
 		return err
 	}
 	ops := newRecoveryRestoreOps(commandEnv)
@@ -170,7 +174,7 @@ func (c *commandFsPitrApply) Do(args []string, commandEnv *CommandEnv, writer io
 				return err
 			}
 			if err := recoveryCheckNoWholeBucketDelete(ctx, commandEnv, bucketsRoot, item.sourcePath,
-				at.UnixNano(), now.UnixNano(), *maxEvents); err != nil {
+				at.UnixNano(), effectiveThrough.UnixNano(), *maxEvents); err != nil {
 				return err
 			}
 			return recoveryCheckNoTtl(commandEnv, util.FullPath(item.destination))

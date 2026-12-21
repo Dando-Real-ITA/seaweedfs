@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -91,6 +92,20 @@ func (c *commandFsPitrPlan) Do(args []string, commandEnv *CommandEnv, writer io.
 }
 
 func createPitrPlan(ctx context.Context, commandEnv *CommandEnv, scope string, at, through time.Time, maxEvents int) (*pitrPlanDocument, *treewalk.RecoveryHistoryResult, error) {
+	snapshotThroughNs, err := readPitrSnapshotThrough(ctx, commandEnv)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read PITR snapshot watermark: %w", err)
+	}
+	if snapshotThroughNs <= 0 {
+		return nil, nil, fmt.Errorf("%w: filer returned no PITR snapshot watermark", treewalk.ErrIncompleteRecoveryHistory)
+	}
+	if through.UnixNano() > snapshotThroughNs {
+		through = time.Unix(0, snapshotThroughNs)
+	}
+	if !at.Before(through) {
+		return nil, nil, fmt.Errorf("PITR target time is not before the available snapshot watermark")
+	}
+
 	bucketsRoot, err := recoveryBucketsRoot(ctx, commandEnv)
 	if err != nil {
 		return nil, nil, err
@@ -205,6 +220,18 @@ func createPitrPlan(ctx context.Context, commandEnv *CommandEnv, scope string, a
 		return nil, nil, fmt.Errorf("encode PITR plan ID: %w", err)
 	}
 	return plan, history, nil
+}
+
+func readPitrSnapshotThrough(ctx context.Context, commandEnv *CommandEnv) (int64, error) {
+	var snapshot int64
+	err := commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var err error
+		snapshot, err = filer_pb.DoSeaweedListWithSnapshot(ctx, client, util.FullPath("/"), "", func(*filer_pb.Entry, bool) error {
+			return nil
+		}, "", false, 1, 0)
+		return err
+	})
+	return snapshot, err
 }
 
 type pitrPlanDocument struct {
