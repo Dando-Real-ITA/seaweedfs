@@ -3024,6 +3024,10 @@ func (iam *IdentityAccessManagement) isActionExplicitlyDeniedByIAM(r *http.Reque
 	if s3iam, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
 		requestContext = s3iam.extractRequestContext(r)
 	}
+	if requestContext == nil {
+		requestContext = make(map[string]interface{})
+	}
+	addIdentityClaims(requestContext, identity.Claims)
 	denied, err := manager.IsPrincipalActionExplicitlyDenied(r.Context(), principal, action, resource, policyNames, sessionToken, requestContext)
 	if err != nil {
 		glog.Warningf("AssumeRole explicit-deny check failed for %s, denying: %v", identity.Name, err)
@@ -3497,7 +3501,7 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 // AuthorizeAction applies, so the native-permission floor's explicit-deny
 // check evaluates the same action and resource ARN as the policy engine.
 func resolveS3AuthTarget(action Action, bucket, object string, r *http.Request) (s3Action, resourceArn string) {
-	if strings.HasPrefix(string(action), "s3vectors:") {
+	if strings.HasPrefix(string(action), "s3vectors:") || strings.HasPrefix(string(action), "s3tables:") {
 		return string(action), bucket
 	}
 	resourceObjectKey := object

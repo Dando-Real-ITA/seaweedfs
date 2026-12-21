@@ -506,6 +506,7 @@ func initMiniFilerFlags() {
 	miniFilerOptions.tusMaxSizeMB = cmdMini.Flag.Int("filer.tusMaxSizeMB", 5*1024, "maximum TUS upload size in MB")
 	miniFilerOptions.tusSessionExpiry = cmdMini.Flag.Duration("filer.tusSessionExpiry", 24*time.Hour, "incomplete TUS upload sessions are cleaned up after this duration")
 	miniFilerOptions.allowUntrustedRemoteEndpoints = cmdMini.Flag.Bool("filer.allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
+	miniFilerOptions.remoteLazyFetch = cmdMini.Flag.Bool("filer.remoteLazyFetch", true, remoteLazyFetchUsage)
 	miniFilerOptions.digest = cmdMini.Flag.String("filer.digest", "", filerDigestUsage)
 	miniFilerOptions.assignBatch = cmdMini.Flag.Bool("filer.assignBatch", true, assignBatchUsage)
 	miniFilerOptions.remoteCacheEvictThreshold = cmdMini.Flag.Float64("filer.remoteCacheEvictThreshold", 0.9, "evict remote-cached objects (oldest first) when any volume disk exceeds this usage fraction; 0 disables")
@@ -759,7 +760,7 @@ func quietMiniLogs() {
 // ensureMiniDevSSES3Keys silences two startup messages that would otherwise
 // dominate mini's output even with quietMiniLogs():
 //
-//  1. the SSE-S3 "KEK will be stored in plaintext" warning from s3_sse_s3.go
+//  1. the SSE-S3 "KEK will be stored in plaintext" warning from s3_sse/key_manager.go
 //     (cleared by providing s3.sse.kek.passphrase), and
 //  2. the IAM "no signing key found for STS service" error from s3api_server.go
 //     (cleared by populating the SSE-S3 master KEK so the IAM loader's fallback
@@ -785,7 +786,7 @@ func ensureMiniDevSSES3Keys(dataFolder string) {
 	}
 
 	// (1) KEK passphrase — wraps the KEK on the filer at rest, also gates the
-	//     plaintext-KEK warning at s3_sse_s3.go:862. Any non-empty string works.
+	//     plaintext-KEK warning in s3_sse/key_manager.go. Any non-empty string works.
 	if util.GetViper().GetString("s3.sse.kek.passphrase") == "" && os.Getenv("WEED_S3_SSE_KEK_PASSPHRASE") == "" {
 		if pp := loadOrCreateMiniHexSecret(filepath.Join(topDir, ".mini_kek_passphrase"), 32); pp != "" {
 			_ = os.Setenv("WEED_S3_SSE_KEK_PASSPHRASE", pp)

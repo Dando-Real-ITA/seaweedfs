@@ -600,9 +600,20 @@ func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
 
 type stampedEntryFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	storedTsNs int64
-	created    bool
-	deleted    bool
+	storedTsNs          int64
+	createTsNs          int64
+	created             bool
+	deleted             bool
+	unconditionalDelete bool
+	txns                []*filer_pb.ObjectTransactionRequest
+}
+
+func (f *stampedEntryFiler) storedEntry(name string) *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name:       name,
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
+		CommitTsNs: f.storedTsNs,
+	}
 }
 
 func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -612,38 +623,61 @@ func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_p
 	if !f.created {
 		return nil, filer_pb.ErrNotFound
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
-		Name:       req.Name,
-		Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
-		CommitTsNs: f.storedTsNs,
-	}}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: f.storedEntry(req.Name)}, nil
 }
 
 func (f *stampedEntryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.created = true
+	ts := f.createTsNs
+	if ts == 0 && f.storedTsNs != 0 {
+		ts = 100
+	}
 	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
-		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: req.Entry.Name, CommitTsNs: 100}},
+		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{
+			Name:       req.Entry.Name,
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
+			CommitTsNs: ts,
+		}},
 	}}, nil
 }
 
 func (f *stampedEntryFiler) DeleteEntry(_ context.Context, _ *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
-	f.deleted = true
+	f.unconditionalDelete = true
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
+func (f *stampedEntryFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.txns = append(f.txns, req)
+	if !f.created {
+		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	clauses := req.GetCondition().GetClauses()
+	if len(clauses) != 1 || clauses[0].GetKind() != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		return &filer_pb.ObjectTransactionResponse{Error: "missing IF_ENTRY_EQUAL"}, nil
+	}
+	if !proto.Equal(clauses[0].GetExpectedEntry(), f.storedEntry("f.txt")) {
+		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	f.deleted = true
+	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
 // A failed upload removes the entry its open created, but not a version
-// another writer stored over it before the first write.
+// another writer stored over it before the cleanup transaction runs.
 func TestWebDavFile_FailedUploadRemovesOnlyItsOwnEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		createTsNs int64
 		storedTsNs int64
+		wantTxns   int
 		wantDelete bool
 	}{
-		{"own entry", 100, true},
-		{"replaced by another writer", 200, false},
+		{"own entry", 100, 100, 1, true},
+		{"replaced by another writer", 100, 200, 1, false},
+		{"no commit stamp", 0, 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			filer := &stampedEntryFiler{storedTsNs: tc.storedTsNs}
+			filer := &stampedEntryFiler{createTsNs: tc.createTsNs, storedTsNs: tc.storedTsNs}
 			fs := &WebDavFileSystem{option: &WebDavOption{
 				Filer:          startFakeWebDavFiler(t, filer),
 				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -654,6 +688,19 @@ func TestWebDavFile_FailedUploadRemovesOnlyItsOwnEntry(t *testing.T) {
 			}
 			_, err = f.Write([]byte("data"))
 			assert.Error(t, err, "the fake filer assigns no volume")
+			assert.False(t, filer.unconditionalDelete, "cleanup must not send an unconditional DeleteEntry")
+			if assert.Len(t, filer.txns, tc.wantTxns) && tc.wantTxns == 1 {
+				txn := filer.txns[0]
+				assert.Equal(t, "/f.txt", txn.GetLockKey())
+				assert.Equal(t, s3_constants.ObjectWriteRouteKeyPrefix+"/f.txt", txn.GetRouteKey())
+				assert.Len(t, txn.GetCondition().GetClauses(), 1)
+				assert.Equal(t, filer_pb.WriteCondition_IF_ENTRY_EQUAL, txn.GetCondition().GetClauses()[0].GetKind())
+				if assert.Len(t, txn.GetMutations(), 1) {
+					assert.Equal(t, filer_pb.ObjectMutation_DELETE, txn.GetMutations()[0].GetType())
+					assert.Equal(t, "/", txn.GetMutations()[0].GetDirectory())
+					assert.Equal(t, "f.txt", txn.GetMutations()[0].GetName())
+				}
+			}
 			assert.Equal(t, tc.wantDelete, filer.deleted)
 		})
 	}
@@ -2150,15 +2197,19 @@ func TestPropfindDepth(t *testing.T) {
 // created, another writer stores the path at once.
 type racingPutFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	volume         string // host:port of the stand-in volume server
-	volumeGrpcPort uint32
-	failAt         int
-	deleteFails    bool // removing the PUT's entry fails, and no one stores the path
-	mu             sync.Mutex
-	stored         *filer_pb.Entry
-	stamp          int64
-	assigns        int
-	updates        int
+	volume              string // host:port of the stand-in volume server
+	volumeGrpcPort      uint32
+	failAt              int
+	deleteFails         bool // removing the PUT's entry fails, and no one stores the path
+	noEvent             bool // creates answer without the metadata event
+	unstamped           bool // creates answer with an entry without its commit stamp
+	mu                  sync.Mutex
+	stored              *filer_pb.Entry
+	stamp               int64
+	assigns             int
+	creates             int
+	updates             int
+	unconditionalDelete bool
 }
 
 func (f *racingPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -2177,18 +2228,38 @@ func (f *racingPutFiler) store(entry *filer_pb.Entry) *filer_pb.Entry {
 	f.stamp++
 	f.stored = proto.Clone(entry).(*filer_pb.Entry)
 	f.stored.CommitTsNs = f.stamp
+	// like the filer, an entry stored without an inode gets one derived from
+	// its path and Crtime
+	if a := f.stored.GetAttributes(); a != nil && a.Inode == 0 {
+		a.Inode = util.FullPath("/f.txt").AsInode(a.Crtime)
+	}
 	return f.stored
 }
 
 func (f *racingPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.creates++
 	if req.OExcl && f.stored != nil {
 		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
 	}
+	if f.stored.GetIsDirectory() && !req.Entry.IsDirectory {
+		return &filer_pb.CreateEntryResponse{Error: "existing entry is a directory", ErrorCode: filer_pb.FilerError_EXISTING_IS_DIRECTORY}, nil
+	}
+	var old *filer_pb.Entry
+	if f.stored != nil {
+		old = proto.Clone(f.stored).(*filer_pb.Entry)
+	}
 	stored := f.store(req.Entry)
+	if f.noEvent {
+		return &filer_pb.CreateEntryResponse{}, nil
+	}
+	created := proto.Clone(stored).(*filer_pb.Entry)
+	if f.unstamped {
+		created.CommitTsNs = 0
+	}
 	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
-		EventNotification: &filer_pb.EventNotification{NewEntry: proto.Clone(stored).(*filer_pb.Entry)},
+		EventNotification: &filer_pb.EventNotification{OldEntry: old, NewEntry: created},
 	}}, nil
 }
 
@@ -2199,6 +2270,11 @@ func (f *racingPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntr
 	if f.stored == nil {
 		return nil, status.Errorf(codes.NotFound, "not found /f.txt")
 	}
+	for _, c := range req.GetCondition().GetClauses() {
+		if c.GetKind() == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(c.GetExpectedEntry(), f.stored) {
+			return nil, status.Errorf(codes.FailedPrecondition, "/f.txt changed")
+		}
+	}
 	f.store(req.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
@@ -2206,13 +2282,27 @@ func (f *racingPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntr
 func (f *racingPutFiler) DeleteEntry(_ context.Context, _ *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.unconditionalDelete = true
+	return &filer_pb.DeleteEntryResponse{Error: "unexpected unconditional DeleteEntry"}, nil
+}
+
+func (f *racingPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.deleteFails {
-		return &filer_pb.DeleteEntryResponse{Error: "filer unavailable"}, nil
+		return &filer_pb.ObjectTransactionResponse{Error: "filer unavailable"}, nil
+	}
+	clauses := req.GetCondition().GetClauses()
+	if len(clauses) != 1 || clauses[0].GetKind() != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		return &filer_pb.ObjectTransactionResponse{Error: "missing IF_ENTRY_EQUAL"}, nil
+	}
+	if f.stored == nil || !proto.Equal(clauses[0].GetExpectedEntry(), f.stored) {
+		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 	}
 	f.stored = nil
 	// the other writer's PUT lands between this removal and the Close
 	f.store(&filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")})
-	return &filer_pb.DeleteEntryResponse{}, nil
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func (f *racingPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -2309,7 +2399,155 @@ func TestPutFailedUploadKeepsOtherWritersFile(t *testing.T) {
 			if got := string(filer.stored.GetContent()); !tc.deleteFails && got != "other" {
 				t.Errorf("stored /f.txt = %d chunks, %d bytes; want the other writer's file", len(filer.stored.GetChunks()), filer.stored.GetAttributes().GetFileSize())
 			}
+			assert.False(t, filer.unconditionalDelete, "cleanup must not send an unconditional DeleteEntry")
 			assert.ElementsMatch(t, tc.wantDeleted, volume.fileIds(), "chunks deleted")
+		})
+	}
+}
+
+type realFilerWithFailAssign struct {
+	*FilerServer
+	assignErr error
+}
+
+func (f *realFilerWithFailAssign) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return nil, f.assignErr
+}
+
+// Exercise placeholder cleanup against a real FilerServer so the entry
+// CreateEntry returns in its metadata event is verified to match FindEntry
+// under IF_ENTRY_EQUAL, and a concurrent replacement is preserved.
+func TestPutFailedUploadPlaceholderWithRealFiler(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		replace    bool
+		wantExists bool
+		wantData   string
+	}{
+		{"untouched placeholder removed", false, false, ""},
+		{"replaced file kept", true, true, "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store := newTxnTestServer(t, map[string]*filer.Entry{
+				"/": {Attr: filer.Attr{Mode: os.ModeDir | 0755}},
+			})
+			addr := startFakeWebDavFiler(t, &realFilerWithFailAssign{
+				FilerServer: server,
+				assignErr:   status.Error(codes.Unavailable, "volume down"),
+			})
+			fs := &WebDavFileSystem{option: &WebDavOption{
+				Filer:          addr,
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				MaxMB:          0,
+			}}
+			f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.replace {
+				resp, err := server.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+					Directory: "/",
+					Entry: &filer_pb.Entry{
+						Name:       "f.txt",
+						Content:    []byte("other"),
+						Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5},
+					},
+				})
+				if err != nil || resp.GetError() != "" {
+					t.Fatalf("concurrent create: %v %q", err, resp.GetError())
+				}
+			}
+			_, err = f.Write([]byte("data"))
+			assert.Error(t, err)
+
+			entry, findErr := store.FindEntry(context.Background(), "/f.txt")
+			if tc.wantExists {
+				if assert.NoError(t, findErr) {
+					assert.Equal(t, tc.wantData, string(entry.Content))
+				}
+			} else {
+				assert.ErrorIs(t, findErr, filer_pb.ErrNotFound)
+			}
+		})
+	}
+}
+
+// A file a PUT creates is written into the entry it created, and stored with
+// a create at Close, as a replace is. Another writer that stores the path
+// between the create and the first write must not have its chunks and size
+// mixed into this file: the last writer wins. A path removed meanwhile is
+// stored again; one that became a directory fails the PUT, and the chunks
+// it uploaded go.
+func TestPutCreatedFileIsWrittenIntoItsOwnEntry(t *testing.T) {
+	other := &filer_pb.Entry{
+		Name:       "f.txt",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "9,0123456789", Offset: 0, Size: 8}},
+	}
+	dir := &filer_pb.Entry{Name: "f.txt", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	var movedInode uint64
+	for _, tc := range []struct {
+		name        string
+		noEvent     bool
+		unstamped   bool
+		meanwhile   func(*racingPutFiler)
+		wantCode    int
+		wantFids    []string
+		wantSize    uint64
+		wantDeleted []string
+		cutShort    bool
+		wantCreates int  // the create at open and, unless cut short, the one at Close
+		newInode    bool // the file is stored at a path its placeholder left
+	}{
+		{name: "nothing in between", wantCode: http.StatusCreated, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 2},
+		{name: "another writer stores the path", meanwhile: func(f *racingPutFiler) { f.store(other) },
+			wantCode: http.StatusNoContent, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 2},
+		{name: "another writer removes the path", meanwhile: func(f *racingPutFiler) { movedInode = f.stored.GetAttributes().GetInode(); f.stored = nil },
+			wantCode: http.StatusCreated, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 2, newInode: true},
+		{name: "the path becomes a directory", meanwhile: func(f *racingPutFiler) { f.store(dir) },
+			wantCode: http.StatusMethodNotAllowed, wantDeleted: []string{uploadFid(1)}, wantCreates: 2},
+		// a body cut short is kept only over this PUT's own placeholder, by
+		// a conditional update
+		{name: "body cut short", cutShort: true, wantCode: http.StatusMethodNotAllowed, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 1},
+		{name: "body cut short after another writer stored the path", cutShort: true, meanwhile: func(f *racingPutFiler) { f.store(other) },
+			wantCode: http.StatusMethodNotAllowed, wantFids: []string{"9,0123456789"}, wantSize: 8, wantCreates: 1},
+		// without the stored entry the first write looks the path up, as before
+		{name: "create answers without its entry", noEvent: true, wantCode: http.StatusCreated, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 1},
+		{name: "create answers without a commit stamp", unstamped: true, wantCode: http.StatusCreated, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, filer, volume := newRacingPutFS(t, 0)
+			filer.noEvent = tc.noEvent
+			filer.unstamped = tc.unstamped
+			body := &cutBody{data: "AB", err: io.EOF}
+			if tc.cutShort {
+				body.err = io.ErrUnexpectedEOF
+			}
+			if tc.meanwhile != nil {
+				body.atStart = func() {
+					filer.mu.Lock()
+					defer filer.mu.Unlock()
+					tc.meanwhile(filer)
+				}
+			}
+			rec := httptest.NewRecorder()
+			davHandler(fs).ServeHTTP(rec, httptest.NewRequest("PUT", "/f.txt", body))
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			var fids []string
+			for _, c := range filer.stored.GetChunks() {
+				fids = append(fids, c.GetFileIdString())
+			}
+			assert.Equal(t, tc.wantFids, fids, "chunks of the stored file")
+			assert.Equal(t, tc.wantSize, filer.stored.GetAttributes().GetFileSize(), "size of the stored file")
+			assert.ElementsMatch(t, tc.wantDeleted, volume.fileIds(), "chunks deleted")
+			assert.Equal(t, tc.wantCreates, filer.creates, "creates")
+			if tc.newInode {
+				assert.NotZero(t, movedInode)
+				assert.NotEqual(t, movedInode, filer.stored.GetAttributes().GetInode(), "the moved placeholder keeps its inode to itself")
+			}
 		})
 	}
 }

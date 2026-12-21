@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -141,6 +142,9 @@ type PolicyContext struct {
 	TableName       string
 	TableBucketName string
 	IdentityActions []string
+	// ActionBoundary caps a restricted service account key, whatever its parent
+	// owns or is granted; empty means no cap.
+	ActionBoundary  []string
 	RequestTags     map[string]string
 	ResourceTags    map[string]string
 	TableBucketTags map[string]string
@@ -162,6 +166,9 @@ type PolicyContext struct {
 	// Subject is the caller's OIDC subject, matched against subject patterns
 	// written before issuer scoping once it is shown to hash to the principal.
 	Subject string
+	// IdentityPolicy judges an action on a resource under the IAM policies
+	// attached to the caller and its groups; nil when none can apply.
+	IdentityPolicy func(action, resource string, ctx *PolicyContext) (allowed, denied bool)
 }
 
 // CheckPermissionWithContext checks permission with optional resource and condition context.
@@ -192,7 +199,9 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 		return true
 	}
 	if matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
-		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) {
+		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) ||
+		identityPolicyDenies(operation, resourceARN, ctx) ||
+		identityPolicyDenies(operation, bucketARN, ctx) {
 		return false
 	}
 	// Each side fails closed when its owner is unknown, matching
@@ -353,16 +362,48 @@ func statementActions(spec interface{}) []string {
 // request. The admin account is exempt, matching CheckPermissionWithContext.
 func deniedByPolicy(operation, principal, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
 	return (principal != s3_constants.AccountAdminId || !adminCaller(operation, ctx)) &&
-		matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx)
+		(matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
+			identityPolicyDenies(operation, resourceARN, ctx))
+}
+
+// identityPolicy is the verdict of the caller's attached IAM policies on
+// operation against resourceARN.
+func identityPolicy(operation, resourceARN string, ctx *PolicyContext) (allowed, denied bool) {
+	if ctx == nil || ctx.IdentityPolicy == nil || resourceARN == "" {
+		return false, false
+	}
+	if !strings.Contains(operation, ":") {
+		operation = "s3tables:" + operation
+	}
+	return ctx.IdentityPolicy(operation, resourceARN, ctx)
+}
+
+func identityPolicyDenies(operation, resourceARN string, ctx *PolicyContext) bool {
+	_, denied := identityPolicy(operation, resourceARN, ctx)
+	return denied
 }
 
 // adminCaller reports whether the admin principal bypass applies. Trusted
 // transports carry no action list, while an identified caller always has one
 // — possibly empty — and holds the bypass only when the identity administers
 // the operation's service: a principal that merely normalizes to the admin
-// id does not bypass policy denies.
+// id does not bypass policy denies. A restricted key needs Admin itself in its
+// boundary; a service wildcard there only grants operations.
 func adminCaller(operation string, ctx *PolicyContext) bool {
-	return ctx == nil || ctx.IdentityActions == nil || hasAdminActionFor(operation, ctx.IdentityActions)
+	if ctx == nil {
+		return true
+	}
+	if len(ctx.ActionBoundary) > 0 && !slices.Contains(ctx.ActionBoundary, s3_constants.ACTION_ADMIN) {
+		return false
+	}
+	return ctx.IdentityActions == nil || hasAdminActionFor(operation, ctx.IdentityActions)
+}
+
+// withinActionBoundary reports whether the caller's ActionBoundary, read the
+// way identity actions are, covers operation.
+func withinActionBoundary(operation string, ctx *PolicyContext) bool {
+	return ctx == nil || len(ctx.ActionBoundary) == 0 ||
+		hasIdentityPermission(operation, &PolicyContext{IdentityActions: ctx.ActionBoundary, TableBucketName: ctx.TableBucketName})
 }
 
 // matchesDenyStatement reports whether the JSON policy carries a statement
@@ -402,10 +443,17 @@ func matchesDenyStatement(operation, principal, resourcePolicy, resourceARN stri
 }
 
 func checkPermission(operation, principal, owner, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
+	if !withinActionBoundary(operation, ctx) {
+		return false
+	}
 
 	// An explicit Deny in the resource policy vetoes owner and identity
 	// grants as well as allows within the same document.
 	if matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) {
+		return false
+	}
+	iamAllowed, iamDenied := identityPolicy(operation, resourceARN, ctx)
+	if iamDenied {
 		return false
 	}
 
@@ -414,7 +462,7 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 		return true
 	}
 
-	if hasIdentityPermission(operation, ctx) {
+	if iamAllowed || hasIdentityPermission(operation, ctx) {
 		return true
 	}
 

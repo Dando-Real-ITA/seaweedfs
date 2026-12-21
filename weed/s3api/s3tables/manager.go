@@ -57,6 +57,11 @@ func (m *Manager) SetTrustedIssuerSource(fn func(context.Context) []string) {
 	m.handler.SetTrustedIssuerSource(fn)
 }
 
+// SetIAMPolicyEvaluator sets the handler's attached IAM policy evaluator.
+func (m *Manager) SetIAMPolicyEvaluator(evaluator IAMPolicyEvaluator) {
+	m.handler.SetIAMPolicyEvaluator(evaluator)
+}
+
 // SetEncryptionChecker sets the handler's SSE-S3 availability predicate.
 func (m *Manager) SetEncryptionChecker(fn func() bool) {
 	m.handler.SetEncryptionChecker(fn)
@@ -79,7 +84,7 @@ func (m *Manager) PrincipalFor(r *http.Request) string {
 // trusted caller or no resolved identity. A non-empty bucket lets an identity
 // action scoped to that bucket apply, as the handlers do.
 func (m *Manager) PolicyContext(r *http.Request, bucket string) *PolicyContext {
-	ctx := &PolicyContext{IsLocalAccountID: m.handler.localAccountIDs, IdentityActions: getIdentityActions(r),
+	ctx := &PolicyContext{IsLocalAccountID: m.handler.localAccountIDs, IdentityActions: getIdentityActions(r), ActionBoundary: m.handler.actionBoundaryFor(r),
 		TrustedIssuers: m.handler.trustedIssuers(r), Subject: callerSubject(r), TableBucketName: bucket}
 	if m.handler.trusted || (m.handler.defaultAllow && s3_constants.GetIdentityNameFromContext(r) == "") {
 		ctx.DefaultAllow = true
@@ -106,6 +111,25 @@ type tableStagedAtKey struct{}
 // WithTableBucketCreatedAt.
 func WithTableStagedAt(ctx context.Context, stagedAt time.Time) context.Context {
 	return context.WithValue(ctx, tableStagedAtKey{}, stagedAt)
+}
+
+type namespaceCreatedAtKey struct{}
+
+// WithNamespaceCreatedAt binds a CreateTable or CreateView run through Execute
+// to the namespace created at createdAt. A delete of the namespace takes the
+// metadata file staged in it along, so the file is not registered in one
+// created again under its name. In-process only, like WithTableBucketCreatedAt.
+func WithNamespaceCreatedAt(ctx context.Context, createdAt time.Time) context.Context {
+	return context.WithValue(ctx, namespaceCreatedAtKey{}, createdAt)
+}
+
+// boundNamespace returns the creation time of the namespace ctx binds the
+// request to, or createdAt when it binds none.
+func boundNamespace(ctx context.Context, createdAt time.Time) time.Time {
+	if want, ok := ctx.Value(namespaceCreatedAtKey{}).(time.Time); ok {
+		return want
+	}
+	return createdAt
 }
 
 // boundTableBucket returns the bucket creation time ctx binds the request to.
@@ -139,32 +163,33 @@ func (m *Manager) Execute(ctx context.Context, filerClient FilerClient, operatio
 // AuthorizeCreateTable checks that identity may create the table the request
 // describes, without creating anything. A deferred create (Iceberg
 // stage-create) writes into the table bucket long before it registers the
-// table, so it passes this gate first.
-func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) error {
+// table, so it passes this gate first. It returns the creation time of the
+// namespace it checked, for WithNamespaceCreatedAt.
+func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) (time.Time, error) {
 	httpReq, err := newManagerRequest(ctx, "CreateTable", nil, identity)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	recorder := httptest.NewRecorder()
 	target, authErr := m.handler.authorizeCreateTable(recorder, httpReq, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, req.AllowMissingNamespace)
 	if authErr == nil {
 		if err := m.handler.checkVectorNamespaceWrite(ctx, filerClient, target.bucketName, req.Namespace); err != nil {
-			return err
+			return time.Time{}, err
 		}
 		if req.MetadataLocation == "" {
-			return nil
+			return target.namespaceCreatedAt, nil
 		}
 		tablePath := GetTablePath(target.bucketName, target.namespaceName, target.tableName)
 		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
 			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
 		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, tablePath, CatalogRecordRoot(target.bucketName, tablePath, req.MetadataLocation, "")); authErr == nil {
-			return nil
+			return target.namespaceCreatedAt, nil
 		}
 	}
 	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
-		return decoded
+		return time.Time{}, decoded
 	}
-	return authErr
+	return time.Time{}, authErr
 }
 
 // AuthorizeUpdateTable checks that identity may update the table the request
@@ -184,6 +209,30 @@ func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerCli
 		return decoded
 	}
 	return authErr
+}
+
+// AuthorizeCreateView checks that identity may create the view the request
+// describes at its metadata location, without creating anything. It returns the
+// creation time of the namespace it checked, for WithNamespaceCreatedAt.
+func (m *Manager) AuthorizeCreateView(ctx context.Context, filerClient FilerClient, req *CreateViewRequest, identity string) (time.Time, error) {
+	httpReq, err := newManagerRequest(ctx, "CreateView", nil, identity)
+	if err != nil {
+		return time.Time{}, err
+	}
+	recorder := httptest.NewRecorder()
+	target, authErr := m.handler.authorizeCreateView(recorder, httpReq, filerClient, req)
+	if authErr == nil {
+		viewPath := GetTablePath(target.bucketName, target.namespaceName, target.viewName)
+		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
+			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
+		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, viewPath, CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, "")); authErr == nil {
+			return target.namespaceCreatedAt, nil
+		}
+	}
+	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
+		return time.Time{}, decoded
+	}
+	return time.Time{}, authErr
 }
 
 // AuthorizeUpdateView checks that identity may update the view the request
@@ -234,10 +283,30 @@ func (m *Manager) GetTableBucketEntry(ctx context.Context, filerClient FilerClie
 	return nil, nil, getErr
 }
 
+type callerKey struct{}
+
+// WithCaller makes the requests a Manager builds under ctx carry r's client
+// address, TLS state and request headers that policy conditions read, so an
+// operation run for r is judged as r itself would be.
+func WithCaller(ctx context.Context, r *http.Request) context.Context {
+	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
+	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer"} {
+		if values := r.Header.Values(key); len(values) > 0 {
+			caller.Header[key] = values
+		}
+	}
+	return context.WithValue(ctx, callerKey{}, caller)
+}
+
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
+	}
+	if caller, ok := ctx.Value(callerKey{}).(*http.Request); ok {
+		httpReq.RemoteAddr = caller.RemoteAddr
+		httpReq.TLS = caller.TLS
+		httpReq.Header = caller.Header.Clone()
 	}
 	httpReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	httpReq.Header.Set("X-Amz-Target", "S3Tables."+operation)

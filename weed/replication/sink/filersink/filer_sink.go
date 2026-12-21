@@ -465,6 +465,20 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		}
 	}
 
+	var deletedChunks, newChunks []*filer_pb.FileChunk
+	if action == updateNormal {
+		// source-side chunks resolve via source filer; sink volume IDs may collide.
+		deletedChunks, newChunks, err = fs.compareChunks(context.Background(), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
+		if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
+			// The incoming entry can be copied without resolving old manifests
+			// that are only needed to compute the diff.
+			glog.Warningf("%s: a manifest to compare with is unavailable on the source: %v", key, err)
+			action = updateRepair
+		} else if err != nil {
+			return true, fmt.Errorf("replicate %s compare chunks error: %w", key, err)
+		}
+	}
+
 	switch action {
 	case updateSkip:
 		// a newer, complete version already landed (out-of-order); leave it
@@ -488,12 +502,6 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		existingEntry.Content = newEntry.Content
 		existingEntry.RemoteEntry = newEntry.RemoteEntry
 	default:
-		// source-side chunks resolve via source filer; sink volume IDs may collide.
-		deletedChunks, newChunks, err := compareChunks(context.Background(), filer.LookupFn(fs.filerSource), fs.filerSource.FilerJwt(), oldEntry, newEntry)
-		if err != nil {
-			return true, fmt.Errorf("replicate %s compare chunks error: %w", key, err)
-		}
-
 		// delete the chunks that are deleted from the source
 		if deleteIncludeChunks {
 			// remove the deleted chunks. Actual data deletion happens in filer UpdateEntry FindUnusedFileChunks
@@ -508,6 +516,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 			}
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
+		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = newEntry.Attributes
 		existingEntry.Extended = newEntry.Extended
@@ -535,14 +544,38 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	})
 
 }
-func compareChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, oldEntry, newEntry *filer_pb.Entry) (deletedChunks, newChunks []*filer_pb.FileChunk, err error) {
-	aData, aMeta, aErr := filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, oldEntry.GetChunks(), 0, math.MaxInt64, nil)
-	if aErr != nil {
+
+var errOldManifestVolumeNotFound = errors.New("old manifest volume not found")
+
+func (fs *FilerSink) compareChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, oldEntry, newEntry *filer_pb.Entry) (deletedChunks, newChunks []*filer_pb.FileChunk, err error) {
+	// A failed resolution returns no manifests, so a volume it located before
+	// the failure ends its wait here.
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		urls, err := lookupFileIdFn(ctx, fileId)
+		if err == nil {
+			fs.missingVolumes.Delete(filer.VolumeId(fileId))
+		}
+		return urls, err
+	}
+	resolve := func(entry *filer_pb.Entry) (data, manifests []*filer_pb.FileChunk, err error) {
+		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil)
+		for _, manifest := range manifests {
+			fs.sourceServed(manifest.GetFileIdString())
+		}
+		return
+	}
+	aData, aMeta, aErr := resolve(oldEntry)
+	if aErr != nil && !errors.Is(aErr, source.ErrVolumeNotFound) {
 		return nil, nil, aErr
 	}
-	bData, bMeta, bErr := filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, newEntry.GetChunks(), 0, math.MaxInt64, nil)
+	bData, bMeta, bErr := resolve(newEntry)
 	if bErr != nil {
 		return nil, nil, bErr
+	}
+	if aErr != nil {
+		// Only the old entry needs the missing volume. The two can share a
+		// manifest, so this is known only once the incoming one is resolved.
+		return nil, nil, fmt.Errorf("%w: %w", errOldManifestVolumeNotFound, aErr)
 	}
 
 	deletedChunks = append(deletedChunks, filer.DoMinusChunks(aData, bData)...)
@@ -551,7 +584,46 @@ func compareChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunc
 	newChunks = append(newChunks, filer.DoMinusChunks(bData, aData)...)
 	newChunks = append(newChunks, filer.DoMinusChunks(bMeta, aMeta)...)
 
+	// A truncate that goes through a manifest replaces it by the chunks it
+	// held. Both versions hold those, but the destination has them only in its
+	// copy of the deleted manifest.
+	unpacked := filer.DoMinusChunks(dataChunks(newEntry.GetChunks()), dataChunks(oldEntry.GetChunks()))
+	newChunks = append(newChunks, filer.DoMinusChunks(unpacked, newChunks)...)
+
 	return
+}
+
+func dataChunks(chunks []*filer_pb.FileChunk) (data []*filer_pb.FileChunk) {
+	for _, chunk := range chunks {
+		if !chunk.IsChunkManifest {
+			data = append(data, chunk)
+		}
+	}
+	return data
+}
+
+// takeSourceChunkSizes gives the destination's copies the sizes the source's
+// chunks have now. A truncate shortens a chunk and keeps its file id, so the
+// diff by file id does not see it, and the cut bytes stayed in the copy.
+// In two-way sync the destination may hold the original the source chunk was
+// copied from, so both ids are matched, as DoMinusChunksBySourceFileId does.
+func takeSourceChunkSizes(existing, sourceChunks []*filer_pb.FileChunk) {
+	sizes := make(map[string]uint64, 2*len(sourceChunks))
+	for _, chunk := range sourceChunks {
+		for _, id := range []string{chunk.GetFileIdString(), chunk.GetSourceFileIdString()} {
+			if id != "" {
+				sizes[filer.ChunkIdentity(id)] = chunk.Size
+			}
+		}
+	}
+	for _, chunk := range existing {
+		for _, id := range []string{chunk.GetSourceFileIdString(), chunk.GetFileIdString()} {
+			if size, found := sizes[filer.ChunkIdentity(id)]; id != "" && found {
+				chunk.Size = size
+				break
+			}
+		}
+	}
 }
 
 // getEntryMtimeNs returns the mtime at full nanosecond precision so versions
@@ -838,8 +910,8 @@ func destinationSatisfiesSource(existing, incoming *filer_pb.Entry) bool {
 			return false // a provably-older destination holds a superseded backup chunk
 		}
 	}
-	if filer.ETag(existing) == filer.ETag(incoming) {
-		return true // identical content
+	if filer.FileSize(existing) == filer.FileSize(incoming) && filer.ETag(existing) == filer.ETag(incoming) {
+		return true // identical content; a truncate alone leaves the chunk ETags as they were
 	}
 	return exNs >= inNs // equal mtime → keep (deferred); strictly older → re-replicate
 }

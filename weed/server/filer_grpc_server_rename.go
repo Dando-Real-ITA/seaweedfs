@@ -41,12 +41,13 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		newPath := util.FullPath(filepath.ToSlash(req.NewDirectory)).Child(req.NewName)
 		return fs.atomicRenameEntryUnderLock(ctx, req, oldPath, newPath)
 	}
-	return fs.atomicRenameEntry(ctx, req, true)
+	return fs.atomicRenameEntry(ctx, req, true, nil)
 }
 
 // atomicRenameEntry renames on this filer. A routed rename may be forwarded
-// to, or have been forwarded from, its source's write owner.
-func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool) (*filer_pb.AtomicRenameEntryResponse, error) {
+// to, or have been forwarded from, its source's write owner. check, if any, may
+// refuse the rename under its path locks; a forwarded rename does not run it.
+func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool, check func(ctx context.Context, oldEntry *filer.Entry) error) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
@@ -78,6 +79,11 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
+		}
+		if check != nil {
+			if err := check(ctx, oldEntry); err != nil {
+				return false, err
+			}
 		}
 		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
 			return false, err
@@ -748,8 +754,11 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 			Directory: string(oldParent),
 			EventNotification: &filer_pb.EventNotification{
+				// A client tracking a failed empty create needs the revision
+				// that actually moved, even if the old name was reused.
 				OldEntry: &filer_pb.Entry{
-					Name: entry.Name(),
+					Name:       entry.Name(),
+					CommitTsNs: sourceEntry.CommitTsNs,
 				},
 				NewEntry:           newEntry.ToProtoEntry(),
 				DeleteChunks:       false,

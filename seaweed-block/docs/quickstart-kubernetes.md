@@ -51,6 +51,14 @@ Run from a Linux host with access to your Kubernetes cluster:
 - `iscsiadm` available on nodes that will stage volumes.
 - the `sw-block` CLI and a checkout of the release tag (Step 0).
 
+**Disk for volume data.** Each volume keeps its WAL and local data on its node,
+under `/var/lib/sw-block/k8s/volumes` with the default values. For anything
+beyond a first look, put that directory on low-latency local storage (NVMe or
+equivalent): guest flush latency depends on its sync latency when writes need
+syncing. Mount that storage before the first volume is created: a disk mounted
+over the directory hides the volume data already in it. See
+[where to put the durable root](standalone-deployment.md#durable-root-storage).
+
 **kubectl access.** On k3s, `/etc/rancher/k3s/k3s.yaml` is readable only by root
 unless k3s was installed with `--write-kubeconfig-mode 0644`. Give your user its
 own copy:
@@ -91,7 +99,7 @@ Run everything from a checkout of the **release tag** you install, so the chart,
 the scripts and the images match. Set `TAG` to that release:
 
 ```bash
-TAG=v1.1.3                         # not v1.1.0, see above; for v1.1.1 see below
+TAG=v1.1.4                         # not v1.1.0, see above; for v1.1.1 see below
 git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 ```
 
@@ -189,6 +197,10 @@ echo $NODES                                   # your node names, for example nod
 bash scripts/k8s-alpha-certs.sh kube-system ~/.sw-block-alpha-tls $NODES
 ```
 
+The `awk` line reads only simple, unedited generated names. If you edited
+`blockNodes`, or set a `serverID`, list the server ids yourself: each entry's
+`serverID`, or its `name` when no `serverID` is set.
+
 It applies `sw-block-master-tls`, `sw-block-roles`, one Secret per in-cluster
 client (`sw-block-csi-controller-tls`, `sw-block-csi-node-tls`,
 `sw-block-operator-status-tls`, `sw-block-failback-executor-tls`, each with the
@@ -285,13 +297,14 @@ StorageClass. The volume itself may stay: in v1.1.x, deleting a provisioned
 volume's PVC can answer `delete pending`, and the PV then stays `Released` (a
 known limitation; see [Cleanup](#cleanup)).
 
-`inventory_status=unhealthy` is expected in Helm mode, also on the first run:
-the helper runs `sw-block ops inventory --namespace default` (the app's
-namespace), while a Helm install runs the generated blockvolume Deployments in
-the release namespace (`kube-system`). The inventory then lists, for a volume
-that is serving, `generated_deployment_missing` and `observed_replicas=0` in
-`$APP_DIR/status/inventory/volume-inventory-summary.txt`. The inventory takes
-one namespace, so no flag shows both today. The proof of this step is
+With v1.1.4 and earlier, `inventory_status=unhealthy` is expected in Helm mode,
+also on the first run. The helper runs `sw-block ops inventory --namespace
+default` (the app's namespace), and those versions look for the generated
+blockvolume Deployments only there, while a Helm install runs them in the
+release namespace (`kube-system`). For a volume that is serving, the inventory
+then lists `generated_deployment_missing` and `observed_replicas=0` in
+`$APP_DIR/status/inventory/volume-inventory-summary.txt`. Later versions look
+in the release namespace too (`--holder-namespace`). The proof of this step is
 `writer_verified=true` and `reader_verified=true`, and
 `kubectl -n kube-system get pods -o wide | grep sw-blockvolume`
 shows the volume's generated pod `Running`.
@@ -488,10 +501,60 @@ PV, the writer or reader pod, the generated blockvolume Deployment). Remove them
 before running the helper again or uninstalling:
 
 ```bash
-kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found
-kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found
-kubectl get pv,deploy -A | grep sw-block-example || echo "example resources gone"
+NS=default
+ID=$(kubectl -n "$NS" get pvc sw-block-example-pvc -o jsonpath='{.metadata.uid} {.spec.volumeName}') &&
+  read -r CLAIM_UID PV <<<"$ID" && [ -n "$CLAIM_UID" ] &&
+  echo "claim $NS/sw-block-example-pvc uid=$CLAIM_UID PV=${PV:-none recorded}" &&   # record before the delete
+  kubectl -n "$NS" delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found &&
+  kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found &&
+  echo 'example deleted'
 ```
+
+It deletes only after it recorded the claim's identity, and the PVC only after
+the pods were deleted. `PV=none recorded` means the PVC had not recorded a bound
+volume yet, not that none was provisioned: a PV can exist before the claim
+records it. If the first line fails, nothing was deleted: fix access and run it
+again. If the PVC is not found, its identity is unknown; see below.
+
+Then check by the recorded identity, and only from queries that succeeded.
+Neither the PV nor the generated Deployment (`sw-blockvolume-<volume id>-<replica>`
+in the release namespace) carries the example's name: both are named from the
+provisioned volume (`pvc-...`). Find every PV whose claim is this PVC (namespace,
+name and UID), so a PV the claim never recorded is found too:
+
+```bash
+out=$(kubectl get pv -o jsonpath='{range .items[*]}{.metadata.name} {.spec.claimRef.namespace} {.spec.claimRef.name} {.spec.claimRef.uid}{"\n"}{end}') &&
+  printf '%s\n' "$out" | awk -v ns="$NS" -v u="$CLAIM_UID" \
+    '$2 == ns && $3 == "sw-block-example-pvc" && $4 == u {print "PV still there: " $1; f=1} END {exit (f ? 1 : 0)}' &&
+  echo "no PV claims $NS/sw-block-example-pvc uid=$CLAIM_UID"
+```
+
+For each PV it lists, and for the recorded `PV`, check its generated Deployment
+(set `P` to the PV name):
+
+```bash
+if dep=$(kubectl get deploy -A -o name); then
+  printf '%s\n' "$dep" | grep -F -- "$P"
+  case $? in
+    0) echo "residue: a Deployment for $P is left" ;;
+    1) echo "no Deployment for $P" ;;
+    *) echo "STOP: grep failed; nothing shown" ;;
+  esac
+else
+  echo "STOP: the Deployment query failed; nothing shown"
+fi
+```
+
+**If the PVC was not found** at the first step, its UID is unknown. List the PVs
+whose claim names `default/sw-block-example-pvc` with the same query, matching
+namespace and name only. One such PV, `Released`, from this run: record it and
+check its Deployment as above. More than one, or one you cannot tie to this run
+(an older claim with the same name): stop and inspect them by hand; do not treat
+the result as clean.
+
+If a query fails, nothing is shown about absence: fix access and run it
+again. If a PV is listed, `kubectl describe pv <pv>` shows whether its delete
+is pending (below).
 
 The PV and the generated Deployment may stay: in v1.1.x a provisioned volume's
 PVC delete can answer `delete pending` (its generated blockvolume pod has
@@ -593,11 +656,25 @@ checks the same residue classes used by release QA, on that host; its
 Manual spot checks, on every node:
 
 ```bash
-kubectl get sc | grep sw-block || echo "no sw-block StorageClass"
-kubectl get deploy -A | grep sw-block || echo "no sw-block deployments"
-sudo iscsiadm -m session || true
-sudo iscsiadm -m node | grep io.seaweedfs || echo "no Seaweed Block iSCSI node records"
+for q in sc 'deploy -A'; do
+  if out=$(kubectl get $q -o name); then
+    printf '%s\n' "$out" | grep sw-block
+    case $? in 0) echo "residue: $q" ;; 1) echo "no sw-block $q" ;; *) echo "STOP: grep failed for $q" ;; esac
+  else
+    echo "STOP: kubectl get $q failed; nothing shown"
+  fi
+done
+sudo iscsiadm -m session; echo "rc=$?"
+sudo iscsiadm -m node; echo "rc=$?"
 ```
+
+A `no sw-block ...` line is shown only when its `kubectl` query succeeded and
+`grep` found nothing (exit 1); a failed query or `grep` prints `STOP`. For `iscsiadm`, `rc=21`
+(`No active sessions`, `No records found`) is the clean result; `rc=0` lists
+sessions or records, and any line naming `io.seaweedfs` is Seaweed Block
+residue; any other code is an error (permission, service or device) that shows
+nothing about absence. A PV whose delete is pending stays listed by
+`kubectl get pv` (see above).
 
 Expected clean state:
 
@@ -608,10 +685,12 @@ iscsi_residue_count=0
 multipath_residue_count=0
 process_residue_count=0
 hostpath_residue_count=0
-no sw-block StorageClass
-no sw-block deployments
+no sw-block sc
+no sw-block deploy -A
 iscsiadm: No active sessions.
-no Seaweed Block iSCSI node records
+rc=21
+iscsiadm: No records found
+rc=21
 ```
 
 and on every node, the removed volumes' state directories and lock files are gone.

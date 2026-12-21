@@ -125,6 +125,9 @@ service SeaweedFiler {
 message LookupDirectoryEntryRequest {
     string directory = 1;
     string name = 2;
+    // answer from the filer's own metadata: a miss under a remote mount does
+    // not ask the remote for the object
+    bool skip_remote_fetch = 3;
 }
 
 message LookupDirectoryEntryResponse {
@@ -789,7 +792,7 @@ message SubscribeMetadataRequest {
     repeated string path_prefixes = 6;
     int32 client_id = 7;
     int64 until_ns = 8;
-    int32 client_epoch = 9;
+    int64 client_epoch = 9;
     repeated string directories = 10;  // exact directory to watch
     bool client_supports_batching = 11; // client can unpack SubscribeMetadataResponse.events
     bool client_supports_metadata_chunks = 12; // client can read log file chunks from volume servers
@@ -818,7 +821,7 @@ message MetadataSubscriber {
     string address = 3;         // client peer address
     string path_prefix = 4;     // subscribed path prefix
     int32 client_id = 5;
-    int32 client_epoch = 6;
+    int64 client_epoch = 6;
     int64 connected_at_ns = 7;
     string filer_address = 8;   // the filer this subscriber is connected to
 }

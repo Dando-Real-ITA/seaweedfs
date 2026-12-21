@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -48,7 +49,7 @@ func (s *fakeDiscoveryServer) ListClusterNodes(context.Context, *master_pb.ListC
 	return resp, nil
 }
 
-func startFakeDiscoveryMaster(t *testing.T, srv *fakeDiscoveryServer) string {
+func startFakeDiscoveryMaster(t *testing.T, srv master_pb.SeaweedServer) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -59,6 +60,7 @@ func startFakeDiscoveryMaster(t *testing.T, srv *fakeDiscoveryServer) string {
 	go func() { _ = grpcServer.Serve(lis) }()
 	t.Cleanup(grpcServer.GracefulStop)
 
+	pb.InvalidateGrpcConnection(lis.Addr().String())
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
 	return fmt.Sprintf("127.0.0.1:0.%s", port)
 }

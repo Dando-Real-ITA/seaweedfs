@@ -58,7 +58,11 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 
 	glog.V(4).InfofCtx(ctx, "LookupDirectoryEntry %s", filepath.Join(req.Directory, req.Name))
 
-	entry, logTsNs, err := fs.fencedFindEntry(ctx, util.JoinPath(req.Directory, req.Name))
+	findCtx := ctx
+	if req.SkipRemoteFetch {
+		findCtx = filer.WithoutRemoteFetch(ctx)
+	}
+	entry, logTsNs, err := fs.fencedFindEntry(findCtx, util.JoinPath(req.Directory, req.Name))
 
 	if err == filer_pb.ErrNotFound {
 		fs.filer.RemoveExpiredLeftover(ctx, util.JoinPath(req.Directory, req.Name))
@@ -321,7 +325,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// The path lock is per filer, so two filers that both own the path while
 	// their rings disagree can both pass the check; a store that refuses
 	// conflicting commits decides between them in one transaction.
-	transactional := routed && fs.filer.RefusesConflictingCommits(fullpath)
+	transactional := routed && fs.filer.RefusesConflictingCommits(ctx, fullpath)
 
 	// Evaluate the optional precondition against the current entry while the
 	// path lock is held, so the check and the write are atomic on this filer.
@@ -404,7 +408,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var createErr error
 	if transactional {
-		createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
+		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
 	} else {
 		createErr = fs.filer.CreateEntry(ctx, newEntry, existing, req.OExcl, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, so.MaxFileNameLength)
 	}
@@ -433,7 +437,8 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 // instead of being overwritten. existing is the entry the caller checked; a
 // create that keeps its manifests or was scope-checked against it is taken
 // only over that same entry. Events and chunk deletion wait for the commit.
-func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) error {
+// On error, uncertain is true if the commit's outcome is unknown.
+func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) (uncertain bool, err error) {
 	keepsManifests := mayReuseManifests(existing, req.Entry) && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch
 	var observed *filer_pb.WriteCondition_Clause
 	if scopeKeepOnly(ctx) || keepsManifests {
@@ -497,7 +502,7 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		stamp = newEntry.CommitTsNs
 		return nil
 	}
-	uncertain, err := fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
+	uncertain, err = fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
 	var expired *filer.ExpiredEntryError
 	for expiries := 1; errors.As(err, &expired) && expiries < entryUpdateAttempts; expiries++ {
 		if _, findErr := fs.filer.FindEntry(ctx, expired.Path); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -516,17 +521,17 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			}
 			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(newEntry.GetChunks(), kept))
 		}
-		return err
+		return uncertain, err
 	}
 	if stamp == 0 { // CreateEntry leaves the root unwritten
-		return nil
+		return false, nil
 	}
 	for _, parent := range parents {
 		fs.filer.NotifyUpdateEvent(ctx, nil, parent, false, req.IsFromOtherCluster, nil)
 	}
 	fs.filer.NotifyUpdateEvent(ctx, replaced, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
-	return nil
+	return false, nil
 }
 
 // filerErrorCode maps a filer error to its proto code so a client can match it
@@ -658,6 +663,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}()
 
+	var checked *filer.Entry
 	if conditionIsSet(req.Condition) {
 		// The condition is evaluated against condition_key when set (e.g. a
 		// version entry whose WORM guards gate the delete), while the lock stays
@@ -717,6 +723,32 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			resp.ErrorCode = filer_pb.FilerError_PRECONDITION_FAILED
 			return resp, nil
 		}
+		checked = current
+	}
+
+	// The path lock is per filer, so two filers that both own lock_key while
+	// their rings disagree can both pass the check, or read the same entry to
+	// patch; a store that refuses conflicting commits decides between them in
+	// one transaction.
+	if m := fs.transactedMutation(req, checked); m != nil {
+		if txnCtx := filer.WithConflictsRefused(ctx); fs.filer.RefusesConflictingCommits(txnCtx, lockPath) {
+			var applied *filer_pb.ObjectTransactionResponse
+			var err error
+			switch m.Type {
+			case filer_pb.ObjectMutation_PUT:
+				applied, err = fs.putInTransaction(txnCtx, req, m)
+			case filer_pb.ObjectMutation_DELETE:
+				applied, err = fs.deleteInTransaction(txnCtx, req, m)
+			default:
+				applied, err = fs.patchInTransaction(txnCtx, req, m)
+			}
+			if err != nil {
+				record = false // nothing was decided; a retry must re-run, not replay
+				return nil, err
+			}
+			resp = applied
+			return resp, nil
+		}
 	}
 
 	for i, m := range req.Mutations {
@@ -744,10 +776,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
-			resp.Error = fmt.Sprintf("mutation %d: %v", i, err)
-			resp.ErrorCode = filerErrorCode(err)
-			failed := int32(i)
-			resp.FailedMutation = &failed
+			resp = failedMutation(i, err)
 			return resp, nil
 		}
 	}
@@ -756,6 +785,194 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	// the next writer of lock_key stamps its own.
 	resp.LogTsNs = fs.filer.LogFenceTsNs()
 	return resp, nil
+}
+
+// failedMutation answers a transaction whose mutation i failed with err.
+func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
+	failed := int32(i)
+	return &filer_pb.ObjectTransactionResponse{
+		Error:          fmt.Sprintf("mutation %d: %v", i, err),
+		ErrorCode:      filerErrorCode(err),
+		FailedMutation: &failed,
+	}
+}
+
+// transactedMutation returns the transaction's mutation when it is the only one
+// and writes lock_key, the entry the request's condition is checked on: a PUT
+// or DELETE under the request's condition, or a PATCH_EXTENDED with or without
+// one. It returns nil otherwise. checked is the entry the condition held on.
+// A delete of a directory lists or deletes its children, and one of a
+// remote-backed file or under a remote mount deletes the remote object, so those
+// keep their path, as does a patch under a remote mount, whose lookup imports
+// the remote entry.
+func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest, checked *filer.Entry) *filer_pb.ObjectMutation {
+	if req.ConditionAltKey != "" || len(req.Mutations) != 1 || (req.ConditionKey != "" && req.ConditionKey != req.LockKey) {
+		return nil
+	}
+	m := req.Mutations[0]
+	if conditionIsSet(m.Condition) {
+		return nil
+	}
+	lockPath := util.FullPath(req.LockKey)
+	switch m.Type {
+	case filer_pb.ObjectMutation_PUT:
+		if conditionIsSet(req.Condition) && m.Entry != nil && util.NewFullPath(m.Directory, m.Entry.Name) == lockPath {
+			return m
+		}
+	case filer_pb.ObjectMutation_DELETE:
+		if conditionIsSet(req.Condition) && util.NewFullPath(m.Directory, m.Name) == lockPath &&
+			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory() && checked.Remote == nil) &&
+			!fs.filer.IsUnderRemoteMount(lockPath) {
+			return m
+		}
+	case filer_pb.ObjectMutation_PATCH_EXTENDED:
+		if util.NewFullPath(m.Directory, m.Name) == lockPath && !fs.filer.IsUnderRemoteMount(lockPath) {
+			return m
+		}
+	}
+	return nil
+}
+
+// transactionAnswer answers a transaction whose only mutation ran in a store
+// transaction that returned err: a failed condition as the check before the
+// transaction does, and a failure that may have committed, or that the filer
+// reports with a code, as a failed mutation, so that a replay does not apply
+// it again. Any other error committed nothing and is returned.
+func (fs *FilerServer) transactionAnswer(ctx context.Context, req *filer_pb.ObjectTransactionRequest, uncertain bool, err error) (*filer_pb.ObjectTransactionResponse, error) {
+	switch {
+	case err == nil:
+		return &filer_pb.ObjectTransactionResponse{LogTsNs: fs.filer.LogFenceTsNs()}, nil
+	case errors.Is(err, filer_pb.ErrPreconditionFailed):
+		glog.V(3).InfofCtx(ctx, "ObjectTransaction %s: precondition failed in the transaction: %v", req.LockKey, err)
+		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	case uncertain || filerErrorCode(err) != filer_pb.FilerError_OK:
+		glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation 0 (%v): %v", req.LockKey, req.Mutations[0].Type, err)
+		return failedMutation(0, err), nil
+	}
+	return nil, fmt.Errorf("ObjectTransaction %s: %w", req.LockKey, err)
+}
+
+// putInTransaction applies the PUT of the entry the request's condition held
+// on as a routed create does: the condition is checked again in the store
+// transaction that writes the entry, so another filer's write committed since
+// the check fails the condition instead of being overwritten.
+func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, put *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
+	newEntry := filer.FromPbEntry(put.Directory, put.Entry)
+	so, err := fs.applyStorageDefaultsToEntry(ctx, newEntry)
+	if err != nil {
+		return failedMutation(0, err), nil
+	}
+	// Lookups inside the transaction read the store only, so remote parents
+	// are fetched first and get promoted rather than hidden by a directory.
+	fs.filer.FetchMissingRemoteParents(ctx, newEntry.FullPath)
+	create := &filer_pb.CreateEntryRequest{
+		Directory:          put.Directory,
+		Entry:              put.Entry,
+		Condition:          req.Condition,
+		IsFromOtherCluster: req.IsFromOtherCluster,
+		Signatures:         req.Signatures,
+	}
+	// Held to the condition alone: the caller prepared the chunks, so none of
+	// the checked entry's manifests are kept.
+	uncertain, err := fs.createEntryInTransaction(ctx, create, newEntry, nil, so.MaxFileNameLength)
+	return fs.transactionAnswer(ctx, req, uncertain, err)
+}
+
+// deleteInTransaction applies the DELETE of the file the request's condition
+// held on in one store transaction with the condition's check, retried while
+// the store refuses the commit for a concurrent write, so a file another filer
+// wrote or replaced since the check fails the condition instead of being
+// deleted. Nothing there is nothing to delete, as before. The event and the
+// chunk deletion wait for the commit.
+func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
+	fullpath := util.NewFullPath(m.Directory, m.Name)
+	if m.KeepRemoteObject {
+		ctx = filer.WithKeepRemoteObject(ctx)
+	}
+	var deleted *filer.Entry
+	uncertain, err := fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
+		deleted = nil
+		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			entry = nil
+		} else if err != nil {
+			return fmt.Errorf("find entry %s: %w", fullpath, err)
+		}
+		if entry != nil && writeConditionSatisfied(req.Condition, entry) {
+			if entry.IsDirectory() || entry.Remote != nil {
+				// Answered as an error that is not recorded: a retry finds the
+				// directory or the remote-backed file and takes its path.
+				return fmt.Errorf("%s became a directory or remote-backed after it was checked", fullpath)
+			}
+			// Its own lookup misses a file whose TTL ran out since the read
+			// above, which leaves nothing there for the condition.
+			err := fs.filer.DeleteEntryMetaAndData(filer.WithSuppressedMetadataEvents(ctx), fullpath, false, false, false, req.IsFromOtherCluster, req.Signatures, time.Time{})
+			if !errors.Is(err, filer_pb.ErrNotFound) {
+				if err == nil {
+					deleted = entry
+				}
+				return err
+			}
+			entry = nil
+		}
+		if !writeConditionSatisfied(req.Condition, entry) {
+			return fmt.Errorf("%s: %w", fullpath, filer_pb.ErrPreconditionFailed)
+		}
+		return nil
+	})
+	if err == nil && deleted != nil {
+		fs.filer.AnnounceDeletedEntry(ctx, deleted, m.IsDeleteData, req.IsFromOtherCluster, req.Signatures)
+	} else if err == nil {
+		// The transaction's lookup keeps an expired S3 entry; this one removes
+		// it, as the lookup of a delete outside a transaction does.
+		fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
+	}
+	return fs.transactionAnswer(ctx, req, uncertain, err)
+}
+
+// patchInTransaction applies a PATCH_EXTENDED of lock_key in one store
+// transaction with the read it merges into, retried while the store refuses
+// the commit for a concurrent write, so another filer's write committed since
+// the read is merged into instead of being reverted, and fails the request's
+// condition, if any, that no longer holds. Nothing there is nothing to patch,
+// as before. The event waits for the commit.
+func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, m *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
+	fullpath := util.NewFullPath(m.Directory, m.Name)
+	var oldEntry, newEntry *filer.Entry
+	var stamp int64
+	uncertain, err := fs.runEntryTransaction(ctx, fullpath, func(ctx context.Context) error {
+		fs.filer.ReleaseEntryCommitTsNs(stamp)
+		stamp, oldEntry, newEntry = 0, nil, nil
+		entry, err := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			entry = nil
+		} else if err != nil {
+			return fmt.Errorf("find entry %s: %w", fullpath, err)
+		}
+		if conditionIsSet(req.Condition) && !writeConditionSatisfied(req.Condition, entry) {
+			return fmt.Errorf("%s: %w", fullpath, filer_pb.ErrPreconditionFailed)
+		}
+		if entry == nil {
+			return nil
+		}
+		patched := patchedEntry(entry, m)
+		stamp = fs.filer.StampEntryCommitTsNs(patched)
+		if err := fs.filer.UpdateEntry(ctx, entry, patched, req.IsFromOtherCluster); err != nil {
+			return err
+		}
+		oldEntry, newEntry = entry, patched
+		return nil
+	})
+	if err != nil {
+		fs.filer.ReleaseEntryCommitTsNs(stamp)
+	} else if newEntry != nil {
+		fs.filer.NotifyUpdateEvent(ctx, oldEntry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
+	} else {
+		// The transaction's lookup keeps an expired S3 entry; this one removes
+		// it, as the lookup of a patch outside a transaction does.
+		fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
+	}
+	return fs.transactionAnswer(ctx, req, uncertain, err)
 }
 
 // checkMutationCondition evaluates a mutation's optional precondition under the
@@ -1119,30 +1336,7 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 		if err != nil {
 			return nil, err
 		}
-		// Patch a copy so oldEntry still reflects the pre-update state for the
-		// metadata notification's diff.
-		newEntry := oldEntry.ShallowClone()
-		newEntry.Extended = make(map[string][]byte, len(oldEntry.Extended))
-		for k, v := range oldEntry.Extended {
-			newEntry.Extended[k] = v
-		}
-		for k, v := range m.SetExtended {
-			newEntry.Extended[k] = v
-		}
-		for _, k := range m.DeleteExtended {
-			delete(newEntry.Extended, k)
-		}
-		if m.SetContent {
-			newEntry.Content = m.Content
-			// Keep FileSize consistent with content for files; some stores and
-			// tools read the attribute directly. Directories carry no file size.
-			if !newEntry.IsDirectory() {
-				newEntry.FileSize = uint64(len(m.Content))
-			}
-		}
-		if m.TouchMtime {
-			newEntry.Attr.Mtime = time.Now()
-		}
+		newEntry := patchedEntry(oldEntry, m)
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if err := fs.filer.UpdateEntry(ctx, oldEntry, newEntry, fromOtherCluster); err != nil {
 			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
@@ -1159,6 +1353,34 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 	default:
 		return nil, fmt.Errorf("unknown mutation type %v", m.Type)
 	}
+}
+
+// patchedEntry returns a copy of oldEntry with the PATCH_EXTENDED m applied,
+// leaving oldEntry as it was for the metadata notification's diff.
+func patchedEntry(oldEntry *filer.Entry, m *filer_pb.ObjectMutation) *filer.Entry {
+	newEntry := oldEntry.ShallowClone()
+	newEntry.Extended = make(map[string][]byte, len(oldEntry.Extended))
+	for k, v := range oldEntry.Extended {
+		newEntry.Extended[k] = v
+	}
+	for k, v := range m.SetExtended {
+		newEntry.Extended[k] = v
+	}
+	for _, k := range m.DeleteExtended {
+		delete(newEntry.Extended, k)
+	}
+	if m.SetContent {
+		newEntry.Content = m.Content
+		// Keep FileSize consistent with content for files; some stores and
+		// tools read the attribute directly. Directories carry no file size.
+		if !newEntry.IsDirectory() {
+			newEntry.FileSize = uint64(len(m.Content))
+		}
+	}
+	if m.TouchMtime {
+		newEntry.Attr.Mtime = time.Now()
+	}
+	return newEntry
 }
 
 // applyRecomputeLatest re-derives the pointer entry (m.Directory/m.Name) from the
@@ -1362,7 +1584,7 @@ func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	// but the acknowledged state still reflects everything at or below this.
 	logTsNs := fs.filer.LogFenceTsNs()
 
-	transactional := fs.filer.RefusesConflictingCommits(lockPath)
+	transactional := fs.filer.RefusesConflictingCommits(ctx, lockPath)
 	var entry *filer.Entry
 	var observed *filer_pb.WriteCondition_Clause
 	var refusal error
@@ -1507,7 +1729,7 @@ const entryUpdateAttempts = 5
 // attempt directly elsewhere. On error, uncertain is true if writes from
 // attempt may be visible, so the caller must retain chunks they could reference.
 func (fs *FilerServer) runEntryTransaction(ctx context.Context, path util.FullPath, attempt func(context.Context) error) (uncertain bool, err error) {
-	if !fs.filer.RefusesConflictingCommits(path) {
+	if !fs.filer.RefusesConflictingCommits(ctx, path) {
 		err := attempt(ctx)
 		return err != nil, err
 	}
@@ -1516,20 +1738,20 @@ func (fs *FilerServer) runEntryTransaction(ctx context.Context, path util.FullPa
 		if err != nil {
 			return false, err
 		}
-		if err := attempt(txCtx); err != nil {
-			fs.filer.RollbackTransaction(txCtx)
-			return false, err
-		}
-		commitErr := fs.filer.CommitTransaction(txCtx)
-		if commitErr == nil {
-			return false, nil
+		committedMaybe := false
+		if err = attempt(txCtx); err == nil {
+			if err = fs.filer.CommitTransaction(txCtx); err == nil {
+				return false, nil
+			}
+			committedMaybe = !errors.Is(err, filer.ErrTransactionConflict)
+			err = fmt.Errorf("%s commit error: %w", path, err)
 		}
 		fs.filer.RollbackTransaction(txCtx)
-		conflict := errors.Is(commitErr, filer.ErrTransactionConflict)
-		if !conflict || n == entryUpdateAttempts {
-			return !conflict, fmt.Errorf("%s commit error: %w", path, commitErr)
+		// A store may refuse a conflicting write as it is made, not at the commit.
+		if !errors.Is(err, filer.ErrTransactionConflict) || n == entryUpdateAttempts {
+			return committedMaybe, err
 		}
-		glog.V(0).InfofCtx(ctx, "update %s: running it again (%d of %d) after a concurrent write: %v", path, n+1, entryUpdateAttempts, commitErr)
+		glog.V(0).InfofCtx(ctx, "update %s: running it again (%d of %d) after a concurrent write: %v", path, n+1, entryUpdateAttempts, err)
 		time.Sleep(time.Duration(n) * 10 * time.Millisecond)
 	}
 }
@@ -1921,9 +2143,10 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	// The path lock is per filer, so two filers that both own the path while
 	// their rings disagree can both pass the check; a store that refuses
 	// conflicting commits decides between them in one transaction. A
-	// directory's delete lists or deletes its children, and one under a remote
-	// mount deletes the remote object, so those keep their path.
-	if checked != nil && !checked.IsDirectory() && fs.filer.RefusesConflictingCommits(fullpath) && !fs.filer.IsUnderRemoteMount(fullpath) {
+	// directory's delete lists or deletes its children, and one of a
+	// remote-backed file or under a remote mount deletes the remote object, so
+	// those keep their path.
+	if checked != nil && !checked.IsDirectory() && checked.Remote == nil && fs.filer.RefusesConflictingCommits(ctx, fullpath) && !fs.filer.IsUnderRemoteMount(fullpath) {
 		var refusal error
 		if refusal, err = fs.deleteEntryInTransaction(ctx, req, fullpath, cutoff); refusal != nil {
 			return &filer_pb.DeleteEntryResponse{}, refusal
@@ -1981,8 +2204,8 @@ func (fs *FilerServer) deleteEntryInTransaction(ctx context.Context, req *filer_
 		if refusal = validateUpdateEntryPreconditions(entry, req.ExpectedExtended); refusal != nil {
 			return refusal
 		}
-		if entry.IsDirectory() {
-			refusal = status.Errorf(codes.FailedPrecondition, "%s became a directory after it was checked", fullpath)
+		if entry.IsDirectory() || entry.Remote != nil {
+			refusal = status.Errorf(codes.FailedPrecondition, "%s became a directory or remote-backed after it was checked", fullpath)
 			return refusal
 		}
 		if !cutoff.IsZero() && entry.Attr.Mtime.After(cutoff) {

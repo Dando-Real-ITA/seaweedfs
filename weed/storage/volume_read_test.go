@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -823,5 +825,90 @@ func TestReadNeedleMetaOnlyVersion1(t *testing.T) {
 		if tc.option.IsMetaOnly || got.Cookie != tc.want.Cookie || !bytes.Equal(got.Data, tc.want.Data) {
 			t.Errorf("%s: IsMetaOnly %v, cookie %x, %d bytes of data", tc.name, tc.option.IsMetaOnly, got.Cookie, len(got.Data))
 		}
+	}
+}
+
+func TestReadVersion2NeedleWithOwnTtl(t *testing.T) {
+	dir := t.TempDir()
+	if err := volume_info.SaveVolumeInfo(filepath.Join(dir, "1.vif"), &volume_server_pb.VolumeInfo{Version: uint32(needle.Version2)}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version2, 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+
+	ttl, _ := needle.ReadTTL("1h")
+	write := func(id uint64, lastModified time.Time) {
+		n := newRandomNeedle(id)
+		n.Ttl = ttl
+		n.SetHasTtl()
+		n.LastModified = uint64(lastModified.Unix())
+		n.SetHasLastModifiedDate()
+		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
+		}
+	}
+	if v.Version() != needle.Version2 {
+		t.Fatalf("volume version = %d, want 2", v.Version())
+	}
+	write(1, time.Now())
+	write(2, time.Now().Add(-2*time.Hour))
+
+	if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+		t.Errorf("unexpired needle on a version 2 volume: %v", err)
+	}
+	if _, err := v.readNeedle(&needle.Needle{Id: 2}, nil, nil); !errors.Is(err, ErrorNotFound) {
+		t.Errorf("expired needle on a version 2 volume: err = %v, want not found", err)
+	}
+	if _, err := v.ReadNeedleHeader(1, false); err != nil {
+		t.Errorf("header of an unexpired needle on a version 2 volume: %v", err)
+	}
+	if _, err := v.ReadNeedleHeader(2, false); !errors.Is(err, ErrorNotFound) {
+		t.Errorf("header of an expired needle on a version 2 volume: err = %v, want not found", err)
+	}
+}
+
+type wrappedOffsetEIOBackend struct{ backend.BackendStorageFile }
+
+func (b wrappedOffsetEIOBackend) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(types.MaxPossibleVolumeSize) {
+		return 0, syscall.EIO
+	}
+	return b.BackendStorageFile.ReadAt(p, off)
+}
+
+func TestReadNeedleHeaderReportsTheWrappedReadError(t *testing.T) {
+	if types.OffsetSize != 4 {
+		t.Skip("offsets wrap only with 4-byte offsets")
+	}
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	small, large := newRandomNeedle(1), newRandomNeedle(2)
+	small.Data, large.Data = []byte("small"), bytes.Repeat([]byte("l"), 64)
+	for _, n := range []*needle.Needle{small, large} {
+		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", n.Id, err)
+		}
+	}
+	smallValue, _ := v.nm.Get(1)
+	largeValue, _ := v.nm.Get(2)
+	if err := v.nm.Put(1, largeValue.Offset, smallValue.Size); err != nil {
+		t.Fatal(err)
+	}
+	dataBackend := v.DataBackend
+	v.DataBackend = wrappedOffsetEIOBackend{dataBackend}
+	defer func() { v.DataBackend = dataBackend }()
+
+	if _, err := v.ReadNeedleHeader(1, false); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("err = %v, want the wrapped read's EIO", err)
+	}
+	if _, count, _ := v.getIoErrorState(); count != 1 {
+		t.Fatalf("EIO streak = %d, want 1", count)
 	}
 }

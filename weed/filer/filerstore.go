@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 
@@ -122,6 +123,13 @@ type EntryScanner interface {
 // entry is listed, when the store cannot list below dirPath in path order.
 var ErrUnsupportedRecursiveListing = errors.New("recursive listing not supported by this filer store")
 
+// ErrStoreCannotListRecursively is the ErrUnsupportedRecursiveListing of a
+// filer whose store configuration can list no subtree recursively at all: the
+// store lacks the capability (or its SQL dialect does), or path-specific stores
+// split the namespace. It holds for the life of the filer process, unlike a
+// decline for one subtree (a remote mount, a range spanning bucket tables).
+var ErrStoreCannotListRecursively = fmt.Errorf("%w: not for any directory", ErrUnsupportedRecursiveListing)
+
 // RecursiveLister is an optional FilerStore capability: list the entries below
 // dirPath, directories included, in byte order of their full paths. Only
 // paths after startPath that start with dirPath + "/" + prefix are listed;
@@ -165,6 +173,30 @@ type IsolatingTransactionStore interface {
 // conflict errors have been checked; having BeginTransaction alone is not enough.
 type ConflictRefusingStore interface {
 	RefusesConflictingCommits() bool
+}
+
+// ConflictRefusingOnRequestStore is implemented by a store whose transactions
+// protect a read-modify-write as ConflictRefusingStore describes only when
+// BeginTransaction is given a context from WithConflictsRefused. Such a
+// transaction may refuse a conflicting write as it is made instead of at the
+// commit, with ErrTransactionConflict either way, and then fails the rest of
+// it, the commit too, with ErrTransactionConflict. Its other transactions keep
+// the store's usual isolation. The PostgreSQL stores implement it.
+type ConflictRefusingOnRequestStore interface {
+	RefusesConflictsOnRequest() bool
+}
+
+type conflictsRefusedKey struct{}
+
+// WithConflictsRefused asks that a transaction begun under ctx refuse a
+// conflicting write, on a store that does so on request.
+func WithConflictsRefused(ctx context.Context) context.Context {
+	return context.WithValue(ctx, conflictsRefusedKey{}, true)
+}
+
+// ConflictsRefused reports whether ctx carries WithConflictsRefused.
+func ConflictsRefused(ctx context.Context) bool {
+	return ctx.Value(conflictsRefusedKey{}) != nil
 }
 
 // ExpiredLeftoverStore is implemented by a store whose rows expire on their

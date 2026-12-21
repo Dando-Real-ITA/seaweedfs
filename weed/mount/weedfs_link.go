@@ -164,6 +164,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	}
 
 	// CreateLink 1.2 : update new file to hardlink mode
+	// link(2) changes the file's ctime, not its mtime
 	linkNow := time.Now()
 	oldEntry.Attributes.Ctime = linkNow.Unix()
 	oldEntry.Attributes.CtimeNs = int32(linkNow.Nanosecond())

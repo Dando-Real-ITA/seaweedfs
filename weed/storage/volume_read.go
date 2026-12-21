@@ -134,7 +134,8 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 	return -1, ErrorNotFound
 }
 
-// isNeedleTtlExpired applies the needle's own TTL, counted from its append time.
+// isNeedleTtlExpired applies the needle's own TTL, counted from its append
+// time, or from its last-modified time on versions that do not record one.
 func isNeedleTtlExpired(n *needle.Needle, now time.Time) bool {
 	if !n.HasTtl() || n.Ttl == nil || !n.HasLastModifiedDate() {
 		return false
@@ -143,7 +144,14 @@ func isNeedleTtlExpired(n *needle.Needle, now time.Time) bool {
 	if ttlMinutes == 0 {
 		return false
 	}
-	return !now.Before(time.Unix(0, int64(n.AppendAtNs)).Add(time.Duration(ttlMinutes) * time.Minute))
+	writtenAt := time.Unix(0, int64(n.AppendAtNs))
+	if n.AppendAtNs == 0 {
+		if n.LastModified == 0 {
+			return false
+		}
+		writtenAt = time.Unix(int64(n.LastModified), 0)
+	}
+	return !now.Before(writtenAt.Add(time.Duration(ttlMinutes) * time.Minute))
 }
 
 // LookupNeedle returns the needle map size of id without reading its record,
@@ -165,11 +173,82 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 	return nv.Size, true, nil
 }
 
+// ReadNeedleHeader reads id's record without its payload, whatever the
+// needle's flags: the header, and from version 2 on the fields after the
+// payload, so a needle past its TTL is not found, as readNeedle reports it.
+// With readDeleted it reads a deleted needle's record, as readNeedle does.
+func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle, error) {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+
+	if err := v.UnavailableError(); err != nil {
+		return nil, err
+	}
+	if v.nm == nil {
+		return nil, ErrorNotFound
+	}
+	nv, ok := v.nm.Get(id)
+	if !ok || nv.Offset.IsZero() {
+		return nil, ErrorNotFound
+	}
+	size := nv.Size
+	if size.IsDeleted() {
+		if !readDeleted || size == TombstoneFileSize {
+			return nil, ErrorDeleted
+		}
+		size = -size
+	}
+	offset := nv.Offset.ToActualOffset()
+	n, err := v.readNeedleHeaderAt(offset, size)
+	if err == needle.ErrorSizeMismatch && OffsetSize == 4 {
+		n, err = v.readNeedleHeaderAt(offset+int64(MaxPossibleVolumeSize), size)
+	}
+	if err != nil {
+		v.checkReadWriteError(err)
+		return nil, err
+	}
+	if n.Id != id || isNeedleTtlExpired(n, time.Now()) {
+		return nil, ErrorNotFound
+	}
+	return n, nil
+}
+
+// A version 1 record has no fields after its data, and no TTL.
+func (v *Volume) readNeedleHeaderAt(offset int64, size Size) (*needle.Needle, error) {
+	if v.Version() != needle.Version1 {
+		n := new(needle.Needle)
+		return n, n.ReadNeedleMeta(v.DataBackend, offset, size, v.Version())
+	}
+	n, _, _, err := needle.ReadNeedleHeader(v.DataBackend, v.Version(), offset)
+	if err == nil && n.Size != size {
+		err = needle.ErrorSizeMismatch
+	}
+	return n, err
+}
+
 // NoteMetaOnlySuccess records a request that ended at the metadata read
 // (e.g. a HEAD or a cookie mismatch), so its success may reset the streak —
 // unlike a meta read that precedes a payload read.
 func (v *Volume) NoteMetaOnlySuccess() {
 	v.checkReadWriteError(nil)
+}
+
+// NoteClientRead records a client read of the volume. It runs on every read,
+// so within the same second it only loads; the time never moves backwards.
+func (v *Volume) NoteClientRead() {
+	now := time.Now().Unix()
+	for {
+		last := v.lastReadAtSecond.Load()
+		if last >= now || v.lastReadAtSecond.CompareAndSwap(last, now) {
+			return
+		}
+	}
+}
+
+// ReadStats returns the unix second of the last client read, 0 if none yet,
+// and the second counting started.
+func (v *Volume) ReadStats() (lastReadAtSecond, countedSinceSecond int64) {
+	return v.lastReadAtSecond.Load(), v.readsCountedSince.Load()
 }
 
 // read needle at a specific offset
