@@ -1,7 +1,9 @@
 package weed_server
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/sequence"
@@ -22,6 +24,21 @@ func digestTestCluster(t *testing.T) (*MasterServer, *topology.DataNode) {
 func digestTestVolumeMessage(id uint32) *master_pb.VolumeInformationMessage {
 	return &master_pb.VolumeInformationMessage{
 		Id: id, Size: 1024, Collection: "c", Version: 3,
+	}
+}
+
+func TestGetMasterConfigurationIncludesDeletionRetention(t *testing.T) {
+	const retention = 72 * time.Hour
+	ms := &MasterServer{
+		option: &MasterOption{DeletionRetention: retention},
+		Topo:   topology.NewTopology("test", sequence.NewMemorySequencer(), 32*1024, 5, false),
+	}
+	resp, err := ms.GetMasterConfiguration(context.Background(), &master_pb.GetMasterConfigurationRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(resp.GetDeletionRetentionNs()); got != retention {
+		t.Fatalf("master deletion retention = %s, want %s", got, retention)
 	}
 }
 

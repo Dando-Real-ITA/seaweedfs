@@ -78,10 +78,19 @@ func storeRetention(ctx context.Context, client filer_pb.SeaweedFilerClient, fc 
 	if minRetention <= 0 {
 		r.reason = "the log being written"
 	}
+	filerConfig, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+	if err != nil {
+		return r, fmt.Errorf("filer configuration: %w", err)
+	}
+	masterRetention := time.Duration(filerConfig.GetDeletionRetentionNs())
+	if masterRetention < 0 {
+		return r, fmt.Errorf("master deletion retention is negative: %s", masterRetention)
+	}
+	r.atLeast(masterRetention, "master deletion retention")
 	if ttl := maxPathTTL(fc); ttl > 0 {
 		r.atLeast(plusDay(ttl), "filer.conf TTL")
 	}
-	lifecycleTTL, err := maxLifecycleTTL(ctx, client)
+	lifecycleTTL, err := maxLifecycleTTL(ctx, client, filerConfig.GetDirBuckets())
 	if err != nil {
 		return r, err
 	}
@@ -124,12 +133,7 @@ func maxPathTTL(fc *filer.FilerConf) time.Duration {
 	return longest
 }
 
-func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient) (time.Duration, error) {
-	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
-	if err != nil {
-		return 0, fmt.Errorf("filer configuration: %w", err)
-	}
-	bucketsPath := conf.GetDirBuckets()
+func maxLifecycleTTL(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketsPath string) (time.Duration, error) {
 	if bucketsPath == "" {
 		bucketsPath = "/buckets"
 	}

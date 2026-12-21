@@ -1152,8 +1152,11 @@ func moveChunk(commandEnv *CommandEnv, entryPath util.FullPath, chunk *filer_pb.
 }
 
 func readUrl(fileUrl string, jwt string) (*http.Response, io.ReadCloser, error) {
+	return readUrlWithContext(context.Background(), fileUrl, jwt)
+}
 
-	req, err := http.NewRequest(http.MethodGet, fileUrl, nil)
+func readUrlWithContext(ctx context.Context, fileUrl string, jwt string) (*http.Response, io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileUrl, nil)
 	if err != nil {
 		return nil, nil, err
 	}

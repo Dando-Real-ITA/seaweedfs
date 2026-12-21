@@ -189,7 +189,8 @@ func (fs *SftpServer) readFile(r *sftp.Request) (io.ReaderAt, error) {
 	if entry.Attributes.GetSymlinkTarget() != "" {
 		return nil, fmt.Errorf("%s is a symlink: %w", r.Filepath, sftp.ErrSSHFxOpUnsupported)
 	}
-	return fs.newFileReaderAt(r.Context(), absPath, entry)
+	ra, _, err := fs.newFileReaderAt(r.Context(), absPath, entry)
+	return ra, err
 }
 
 func (fs *SftpServer) newFileWriter(r *sftp.Request) (io.WriterAt, error) {
@@ -625,12 +626,12 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		if resized {
 			// as truncate(2) and the mount's setattr do, so caches keyed on the
 			// mtime drop the old content; times the client sends win
-			entry.ClearContentDigest()
 			now := time.Now()
 			entry.Attributes.Ctime, entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
 			if !flags.Acmodtime {
 				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
 			}
+			filer.ResetResizedDigest(entry)
 		}
 		err = fs.updateEntry(dir, entry, read)
 		if !errors.Is(err, errEntryChanged) || attempt == setFileStatAttempts {

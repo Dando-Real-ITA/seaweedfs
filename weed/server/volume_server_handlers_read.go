@@ -252,7 +252,13 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 	var count int
 	var memoryCost types.Size
 	readOption.AttemptMetaOnly, readOption.MustMetaOnly, readOption.HasRange = shouldAttemptStreamWrite(hasVolume, ext, r)
+	reservation := downloadReservationOf(r.Context())
 	onReadSizeFn := func(size types.Size) {
+		if reservation != nil {
+			// handleGetRequest reserved this read's size before it started.
+			vs.chargeReservedRead(reservation, int64(size))
+			return
+		}
 		memoryCost = size
 		atomic.AddInt64(&vs.inFlightDownloadDataSize, int64(memoryCost))
 	}
@@ -300,6 +306,13 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		glog.V(0).Infof("request %s with cookie:%x expected:%x from %s agent %s", r.URL.Path, cookie, n.Cookie, r.RemoteAddr, r.UserAgent())
 		NotFound(w)
 		return
+	}
+	if hasVolume && r.Method == http.MethodGet {
+		// Looked up after the read, so a remount in between credits the
+		// volume that serves it now.
+		if v := vs.store.GetVolume(volumeId); v != nil {
+			v.NoteClientRead()
+		}
 	}
 	if n.LastModified != 0 {
 		w.Header().Set("Last-Modified", time.Unix(int64(n.LastModified), 0).UTC().Format(http.TimeFormat))
@@ -419,6 +432,13 @@ func (vs *VolumeServer) tryHandleChunkedFile(n *needle.Needle, fileName string, 
 	if e != nil {
 		glog.V(0).Infof("load chunked manifest (%s) error: %v", r.URL.Path, e)
 		return false
+	}
+	// The chunks are read with GETs that may come back to this server and
+	// reserve their own sizes. Were the manifest's reservation held while
+	// they wait for budget, a manifest could keep its own chunks waiting until
+	// they time out, so it is given back now that the manifest is read.
+	if reservation := downloadReservationOf(r.Context()); reservation != nil {
+		vs.releaseReservedRead(reservation)
 	}
 	if fileName == "" && chunkManifest.Name != "" {
 		fileName = chunkManifest.Name

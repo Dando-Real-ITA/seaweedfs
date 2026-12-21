@@ -116,7 +116,7 @@ func TestPurgeFilerLogsKeepsCommandEnvFiler(t *testing.T) {
 	// original one never.
 	commandEnv := &CommandEnv{option: &ShellOptions{FilerAddress: "filer-original:8888"}}
 
-	_ = purgeFilerLogs(commandEnv, "filer-other:8888", 0, false, false, &strings.Builder{})
+	_ = purgeFilerLogs(commandEnv, "filer-other:8888", 0, time.Now(), false, false, &strings.Builder{})
 
 	if got := commandEnv.option.FilerAddress; got != "filer-original:8888" {
 		t.Fatalf("command env filer changed to %q, want filer-original:8888", got)

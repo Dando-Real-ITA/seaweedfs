@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -63,9 +64,9 @@ func (fs *FilerServer) statisticsReplication(requested string) string {
 
 // isKnownPingTarget reports whether target is a peer the filer has learned
 // about from its master subscription (other filers, volume servers) or from
-// its own master list. Restricting Ping prevents the RPC from being used as
-// an arbitrary outbound dialer. All lookups are O(1) so the gate adds no
-// noticeable overhead even in large clusters.
+// its own master list, compared by gRPC endpoint since that is what Ping
+// dials. Restricting Ping prevents the RPC from being used as an arbitrary
+// outbound dialer.
 func (fs *FilerServer) isKnownPingTarget(ctx context.Context, target string, targetType string) bool {
 	addr := pb.ServerAddress(target)
 	switch targetType {
@@ -80,25 +81,17 @@ func (fs *FilerServer) isKnownPingTarget(ctx context.Context, target string, tar
 		}
 		return false
 	case cluster.MasterType:
-		key := addr.ToHttpAddress()
+		var masters []pb.ServerAddress
 		if fs.option != nil && fs.option.Masters != nil {
-			if _, ok := fs.option.Masters.GetInstancesAsMap()[string(addr)]; ok {
-				return true
-			}
-			// Fall back to a port-tolerant compare for callers that supply
-			// the http form when masters were registered with grpc suffix.
-			for _, master := range fs.option.Masters.GetInstances() {
-				if master.ToHttpAddress() == key {
-					return true
-				}
-			}
+			masters = fs.option.Masters.GetInstances()
 		}
 		if fs.filer != nil && fs.filer.MasterClient != nil {
-			if _, ok := fs.filer.MasterClient.ListMasterSet()[key]; ok {
-				return true
-			}
+			masters = append(masters, fs.filer.MasterClient.ListCachedMasters()...)
 		}
-		return false
+		grpcAddress := addr.ToGrpcAddress()
+		return slices.ContainsFunc(masters, func(master pb.ServerAddress) bool {
+			return master.ToGrpcAddress() == grpcAddress
+		})
 	}
 	return false
 }
@@ -151,21 +144,23 @@ func (fs *FilerServer) Ping(ctx context.Context, req *filer_pb.PingRequest) (res
 func (fs *FilerServer) GetFilerConfiguration(ctx context.Context, req *filer_pb.GetFilerConfigurationRequest) (resp *filer_pb.GetFilerConfigurationResponse, err error) {
 
 	t := &filer_pb.GetFilerConfigurationResponse{
-		Masters:            fs.option.Masters.GetInstancesAsStrings(),
-		Collection:         fs.option.Collection,
-		Replication:        fs.option.DefaultReplication,
-		MaxMb:              uint32(fs.option.MaxMB),
-		DirBuckets:         fs.filer.DirBucketsPath,
-		Cipher:             fs.filer.Cipher,
-		Signature:          fs.filer.Signature,
-		MetricsAddress:     fs.metricsAddress,
-		MetricsIntervalSec: int32(fs.metricsIntervalSec),
-		Version:            version.Version(),
-		FilerGroup:         fs.option.FilerGroup,
-		MajorVersion:       version.MAJOR_VERSION,
-		MinorVersion:       version.MINOR_VERSION,
-		Digest:             util.Digest(),
-		Capabilities:       []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityRenameNoReplace},
+		Masters:                fs.option.Masters.GetInstancesAsStrings(),
+		Collection:             fs.option.Collection,
+		Replication:            fs.option.DefaultReplication,
+		MaxMb:                  uint32(fs.option.MaxMB),
+		DirBuckets:             fs.filer.DirBucketsPath,
+		Cipher:                 fs.filer.Cipher,
+		Signature:              fs.filer.Signature,
+		MetricsAddress:         fs.metricsAddress,
+		MetricsIntervalSec:     int32(fs.metricsIntervalSec),
+		DeletionRetentionNs:    int64(fs.deletionRetention),
+		RecoveryHistoryStartNs: fs.recoveryHistoryStartNs,
+		Version:                version.Version(),
+		FilerGroup:             fs.option.FilerGroup,
+		MajorVersion:           version.MAJOR_VERSION,
+		MinorVersion:           version.MINOR_VERSION,
+		Digest:                 util.Digest(),
+		Capabilities:           []string{filer_pb.CapabilityLockRequiredMark, filer_pb.CapabilityAppendConditions, filer_pb.CapabilityRenameNoReplace, filer_pb.CapabilityStrictMetadataHistoryGaps},
 	}
 
 	glog.V(4).InfofCtx(ctx, "GetFilerConfiguration: %v", t)

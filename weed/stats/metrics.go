@@ -541,6 +541,16 @@ var (
 			Help:      "Counter of live needles dropped by vacuum because their data could not be read back intact.",
 		}, []string{"collection"})
 
+	VolumeServerVacuumingRetentionCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "vacuuming_deletion_retention",
+			Help: "Counter of deleted needles by what a committed vacuum did with them under deletion retention: kept, " +
+				"restamped (kept with the vacuum time as their unknown deletion time), expired, or dropped (unreadable). " +
+				"Outcome unsupported counts vacuums that ran without retention.",
+		}, []string{"collection", "outcome"})
+
 	VolumeServerBackgroundReadBytesCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -1362,6 +1372,7 @@ func init() {
 	Gather.MustRegister(VolumeServerVacuumingCommitCounter)
 	Gather.MustRegister(VolumeServerVacuumingHistogram)
 	Gather.MustRegister(VolumeServerVacuumingDroppedNeedlesCounter)
+	Gather.MustRegister(VolumeServerVacuumingRetentionCounter)
 	Gather.MustRegister(VolumeServerBackgroundReadBytesCounter)
 	Gather.MustRegister(VolumeServerBackgroundCacheDroppedBytesCounter)
 	Gather.MustRegister(VolumeServerDatLayoutFailuresCounter)

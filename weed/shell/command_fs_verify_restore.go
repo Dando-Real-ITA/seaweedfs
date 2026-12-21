@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
+	neturl "net/url"
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -371,15 +373,42 @@ func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest
 // the given stored form, and reads it back: the restore only counts when the
 // volume server holds exactly these bytes, gzipped exactly when asked.
 func (c *commandFsVerify) uploadRestoredBytes(target restoreTarget, data []byte, gzipped bool, mimeType string) (string, error) {
-	assign, err := c.assignRestored(target, len(data))
+	fileId, _, err := c.uploadRestoredBytesWithAuth(context.Background(), target, data, gzipped, mimeType)
+	return fileId, err
+}
+
+func (c *commandFsVerify) uploadRestoredBytesWithAuth(ctx context.Context, target restoreTarget, data []byte, gzipped bool, mimeType string) (string, string, error) {
+	return c.uploadRestoredBytesWithAuthAvoid(ctx, target, data, gzipped, mimeType, nil)
+}
+
+func (c *commandFsVerify) uploadRestoredBytesWithAuthAvoid(ctx context.Context, target restoreTarget, data []byte, gzipped bool, mimeType string, avoid map[string]struct{}) (string, string, error) {
+	return c.uploadRestoredBytesWithAuthAvoidFlags(ctx, target, data, gzipped, mimeType, false, avoid)
+}
+
+func (c *commandFsVerify) uploadRestoredVolumeManifestWithAuthAvoid(ctx context.Context, target restoreTarget, data []byte, gzipped bool, mimeType string, avoid map[string]struct{}) (string, string, error) {
+	return c.uploadRestoredBytesWithAuthAvoidFlags(ctx, target, data, gzipped, mimeType, true, avoid)
+}
+
+func (c *commandFsVerify) uploadRestoredBytesWithAuthAvoidFlags(ctx context.Context, target restoreTarget, data []byte, gzipped bool, mimeType string, volumeManifest bool, avoid map[string]struct{}) (string, string, error) {
+	assign, err := c.assignRestoredAvoidContext(ctx, target, len(data), avoid)
 	if err != nil {
-		return "", fmt.Errorf("assign volume: %w", err)
+		return "", "", fmt.Errorf("assign volume: %w", err)
 	}
 	uploader, err := operation.NewUploader()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	url := fmt.Sprintf("http://%s/%s", c.env.AdjustedUrl(assign.Location), assign.FileId)
+	if volumeManifest {
+		parsed, err := neturl.Parse(url)
+		if err != nil {
+			return "", "", fmt.Errorf("parse assigned volume URL: %w", err)
+		}
+		query := parsed.Query()
+		query.Set("cm", "true")
+		parsed.RawQuery = query.Encode()
+		url = parsed.String()
+	}
 	option := &operation.UploadOption{
 		UploadUrl:         url,
 		MimeType:          mimeType,
@@ -392,18 +421,21 @@ func (c *commandFsVerify) uploadRestoredBytes(target restoreTarget, data []byte,
 		option.IsReplication = true
 		option.ContentCrc32c = needle.ContentCrc32c(data)
 	}
-	result, err := uploader.UploadData(context.Background(), data, option)
+	result, err := uploader.UploadData(ctx, data, option)
 	if err == nil && result.Error != "" {
 		err = errors.New(result.Error)
 	}
 	if err == nil {
-		err = readBackRestored(url, assign.FileId, data, gzipped)
+		err = readBackRestoredContext(ctx, url, assign.FileId, data, gzipped, volumeManifest)
+	}
+	if err == nil && volumeManifest {
+		err = verifyRestoredVolumeManifestFlag(ctx, url, assign.FileId)
 	}
 	if err != nil {
 		deleteOrphanedNeedles(c.env, target.path, []orphanedNeedle{newOrphanedNeedle(assign.FileId)}, true)
-		return "", fmt.Errorf("upload %s: %w", assign.FileId, err)
+		return "", "", fmt.Errorf("upload %s: %w", assign.FileId, err)
 	}
-	return assign.FileId, nil
+	return assign.FileId, assign.Auth, nil
 }
 
 // shadowedAssignAttempts bounds how often an assignment on a shadowed volume
@@ -414,10 +446,18 @@ const shadowedAssignAttempts = 5
 // assignRestored assigns a file id for a repaired needle, never on a shadowed
 // volume, where it would share the risk it is moved away from.
 func (c *commandFsVerify) assignRestored(target restoreTarget, size int) (*filer_pb.AssignVolumeResponse, error) {
+	return c.assignRestoredContext(context.Background(), target, size)
+}
+
+func (c *commandFsVerify) assignRestoredContext(ctx context.Context, target restoreTarget, size int) (*filer_pb.AssignVolumeResponse, error) {
+	return c.assignRestoredAvoidContext(ctx, target, size, nil)
+}
+
+func (c *commandFsVerify) assignRestoredAvoidContext(ctx context.Context, target restoreTarget, size int, avoid map[string]struct{}) (*filer_pb.AssignVolumeResponse, error) {
 	for attempt := 1; ; attempt++ {
 		var assign *filer_pb.AssignVolumeResponse
 		err := c.env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.AssignVolume(context.Background(), &filer_pb.AssignVolumeRequest{
+			resp, err := client.AssignVolume(ctx, &filer_pb.AssignVolumeRequest{
 				Count:            1,
 				Collection:       target.collection,
 				TtlSec:           target.ttlSec,
@@ -443,6 +483,12 @@ func (c *commandFsVerify) assignRestored(target restoreTarget, size int) (*filer
 		if err != nil {
 			return nil, err
 		}
+		if _, isAvoided := avoid[assign.FileId]; isAvoided {
+			if attempt == shadowedAssignAttempts {
+				return nil, fmt.Errorf("%d assignments in a row reused a reserved file id", attempt)
+			}
+			continue
+		}
 		if _, shadowed := c.shadowed[fid.VolumeId]; !shadowed {
 			return assign, nil
 		}
@@ -453,11 +499,29 @@ func (c *commandFsVerify) assignRestored(target restoreTarget, size int) (*filer
 }
 
 func readBackRestored(url, fileId string, data []byte, gzipped bool) error {
-	resp, body, err := readUrl(url, filer.JwtForVolumeServer(fileId))
+	return readBackRestoredContext(context.Background(), url, fileId, data, gzipped, false)
+}
+
+func readBackRestoredContext(ctx context.Context, uploadURL, fileId string, data []byte, gzipped, volumeManifest bool) error {
+	readURL := uploadURL
+	if volumeManifest {
+		parsed, err := neturl.Parse(uploadURL)
+		if err != nil {
+			return fmt.Errorf("parse readback URL: %w", err)
+		}
+		query := parsed.Query()
+		query.Set("cm", "false")
+		parsed.RawQuery = query.Encode()
+		readURL = parsed.String()
+	}
+	resp, body, err := readUrlWithContext(ctx, readURL, filer.JwtForVolumeServer(fileId))
 	if err != nil {
 		return fmt.Errorf("read back: %w", err)
 	}
 	defer util_http.CloseResponse(resp)
+	if volumeManifest && resp.Header.Get("X-File-Store") == "chunked" {
+		return fmt.Errorf("read back: volume server assembled the chunk manifest instead of returning its raw bytes")
+	}
 	got, err := io.ReadAll(body)
 	if err != nil {
 		return fmt.Errorf("read back: %w", err)
@@ -467,6 +531,29 @@ func readBackRestored(url, fileId string, data []byte, gzipped bool) error {
 	}
 	if !bytes.Equal(got, data) {
 		return fmt.Errorf("read back %d bytes differ from the %d uploaded", len(got), len(data))
+	}
+	return nil
+}
+
+func verifyRestoredVolumeManifestFlag(ctx context.Context, uploadURL, fileId string) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, uploadURL, nil)
+	if err != nil {
+		return fmt.Errorf("create manifest flag verification request: %w", err)
+	}
+	request.Header.Set("Range", "bytes=0-0")
+	if jwt := filer.JwtForVolumeServer(fileId); jwt != "" {
+		request.Header.Set("Authorization", security.BearerPrefix+jwt)
+	}
+	response, err := util_http.GetGlobalHttpClient().Do(request)
+	if err != nil {
+		return fmt.Errorf("verify volume manifest flag: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode >= http.StatusBadRequest {
+		return fmt.Errorf("verify volume manifest flag: %s", response.Status)
+	}
+	if response.Header.Get("X-File-Store") != "chunked" {
+		return fmt.Errorf("verify volume manifest flag: volume server did not recognize the uploaded manifest")
 	}
 	return nil
 }

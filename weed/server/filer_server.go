@@ -113,6 +113,10 @@ type FilerOption struct {
 	// AllowUntrustedRemoteEndpoints lets a read of a remote-only entry dial a
 	// mounted endpoint that resolves to a loopback / private / metadata host.
 	AllowUntrustedRemoteEndpoints bool
+	// DisableRemoteLazyFetch stops a lookup that misses under a remote mount
+	// from asking the remote for the object, and a mount's lazy directory
+	// listing (-remoteLazyFetch=false).
+	DisableRemoteLazyFetch bool
 	// RemoteCacheEvictThreshold is the disk usage fraction at which the filer
 	// evicts remote-mounted cached chunks; 0 disables eviction.
 	RemoteCacheEvictThreshold float64
@@ -154,10 +158,13 @@ type FilerServer struct {
 	// metrics read from the master
 	metricsAddress     string
 	metricsIntervalSec int
+	deletionRetention  time.Duration
+	// Conservative local boundary for strict recovery coverage.
+	recoveryHistoryStartNs int64
 
 	// track known metadata listeners
 	knownListenersLock sync.Mutex
-	knownListeners     map[int32]int32
+	knownListeners     map[int32]int64
 	// live metadata subscribers (FUSE mounts, S3, peer filers, ...) keyed by
 	// clientId, guarded by knownListenersLock. Exposed via ListMetadataSubscribers.
 	subscribers map[int32]*metadataSubscriber
@@ -297,7 +304,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		grpcDialOptionMaster:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.master"),
 		grpcDialOptionVolume:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.volume"),
 		grpcDialOptionS3:      security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.s3"),
-		knownListeners:        make(map[int32]int32),
+		knownListeners:        make(map[int32]int64),
 		subscribers:           make(map[int32]*metadataSubscriber),
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		recentCopyRequests:    make(map[string]recentCopyRequest),
@@ -352,6 +359,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs.filer.DefaultDiskType = option.DiskType
 	fs.filer.BuildGuardedRemoteClient = BuildGuardedRemoteStorageClient
 	fs.filer.AllowUntrustedRemoteEndpoints = option.AllowUntrustedRemoteEndpoints
+	fs.filer.DisableRemoteLazyFetch = option.DisableRemoteLazyFetch
 	fs.filer.RemoteStorage.SetConfValidator(func(ctx context.Context, conf *remote_pb.RemoteConf) error {
 		return ValidateRemoteConfForLoad(ctx, conf, option.AllowUntrustedRemoteEndpoints)
 	})
@@ -535,6 +543,11 @@ func (fs *FilerServer) checkWithMaster() {
 					return fmt.Errorf("get master %s configuration: %w", master, err)
 				}
 				fs.metricsAddress, fs.metricsIntervalSec = resp.MetricsAddress, int(resp.MetricsIntervalSeconds)
+				fs.deletionRetention = time.Duration(resp.GetDeletionRetentionNs())
+				fs.recoveryHistoryStartNs = 0
+				if fs.deletionRetention > 0 {
+					fs.recoveryHistoryStartNs = time.Now().UnixNano()
+				}
 				fs.filer.SetVolumeSizeLimit(uint64(resp.VolumeSizeLimitMB) << 20)
 				return nil
 			})

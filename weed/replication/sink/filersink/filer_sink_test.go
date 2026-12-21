@@ -13,7 +13,7 @@ func TestRespelledSourceChunkIsNeitherCopiedNorLeftBehind(t *testing.T) {
 	suffix := &filer_pb.FileChunk{FileId: "3,0c00000003_1", Offset: 0, Size: 4}
 	structured := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 13, Cookie: 3}, Offset: 0, Size: 4}
 
-	deleted, added, err := compareChunks(context.Background(), nil, nil,
+	deleted, added, err := (&FilerSink{}).compareChunks(context.Background(), nil, nil,
 		&filer_pb.Entry{Chunks: []*filer_pb.FileChunk{suffix}},
 		&filer_pb.Entry{Chunks: []*filer_pb.FileChunk{structured}})
 	if err != nil {
@@ -284,6 +284,7 @@ func TestDestinationSatisfiesSource(t *testing.T) {
 		// regression: same attr.Md5 (equal filer.ETag) but fewer chunks must repair
 		{"md5-backed truncated -> replicate", entryMd5(200, 2, md5A), entryMd5(200, 4, md5A), false},
 		{"md5 equal and complete -> skip", entryMd5(200, 4, md5A), entryMd5(200, 4, md5A), true},
+		{"source truncated since, equal chunk etag -> replicate", ivEntry(200, [2]int64{0, 10}), ivEntry(300, [2]int64{0, 4}), false},
 		// complete but different content: keep newer, replace older
 		{"complete, dest newer -> skip", entryMd5(300, 4, md5A), entryMd5(200, 4, md5B), true},
 		{"complete, dest older -> replicate", entryMd5(200, 4, md5A), entryMd5(300, 4, md5B), false},

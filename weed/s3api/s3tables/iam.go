@@ -22,6 +22,34 @@ func (h *S3TablesHandler) SetIAMAuthorizer(authorizer IAMAuthorizer) {
 	h.iamAuthorizer = authorizer
 }
 
+// IAMPolicyEvaluator judges an action on a resource under the IAM policies
+// attached to the caller of r and to its groups.
+type IAMPolicyEvaluator interface {
+	EvaluateIAMPolicy(r *http.Request, action, resource string, policyContext *PolicyContext) (allowed, denied bool)
+}
+
+// SetIAMPolicyEvaluator injects the evaluator of the caller's attached IAM policies.
+func (h *S3TablesHandler) SetIAMPolicyEvaluator(evaluator IAMPolicyEvaluator) {
+	h.iamPolicy = evaluator
+}
+
+// identityPolicyFor binds the attached IAM policy evaluator to the caller of r,
+// or is nil when there is no evaluator or no authenticated identity.
+func (h *S3TablesHandler) identityPolicyFor(r *http.Request) func(action, resource string, ctx *PolicyContext) (bool, bool) {
+	if h.iamPolicy == nil || r == nil || s3_constants.GetIdentityFromContext(r) == nil {
+		return nil
+	}
+	return func(action, resource string, ctx *PolicyContext) (bool, bool) {
+		return h.iamPolicy.EvaluateIAMPolicy(r, action, resource, ctx)
+	}
+}
+
+// readsBucketTags reports whether checking r may read the table bucket's tags:
+// its policy or the caller's attached policies can be conditioned on them.
+func (h *S3TablesHandler) readsBucketTags(r *http.Request, bucketPolicy string) bool {
+	return bucketPolicy != "" || h.identityPolicyFor(r) != nil
+}
+
 func (h *S3TablesHandler) shouldUseIAM(r *http.Request, identityActions, identityPolicyNames []string) bool {
 	if h.iamAuthorizer == nil || r == nil {
 		return false
@@ -61,6 +89,9 @@ func (h *S3TablesHandler) iamGrantFor(r *http.Request) iamGrant {
 		return nil
 	}
 	return func(action, resource string, ctx *PolicyContext) bool {
+		if !withinActionBoundary(action, ctx) {
+			return false
+		}
 		allowed, err := h.authorizeIAMAction(r, policyNames, action, nil, ctx, resource)
 		return err == nil && allowed
 	}
@@ -80,6 +111,16 @@ func (h *S3TablesHandler) defaultAllowFor(r *http.Request) bool {
 	// The Manager path forwards only the identity name, so a name alone (no
 	// identity object) still counts as an authenticated principal.
 	return s3_constants.GetIdentityFromContext(r) == nil && s3_constants.GetIdentityNameFromContext(r) == ""
+}
+
+// actionBoundaryFor returns the actions a restricted service account key is
+// limited to, or nil when no limit applies: any other identity, and trusted
+// tooling acting after its caller was authorized.
+func (h *S3TablesHandler) actionBoundaryFor(r *http.Request) []string {
+	if h.trusted {
+		return nil
+	}
+	return identityActionList(r, "permissionBoundary")
 }
 
 func isAnonymousIdentity(r *http.Request) bool {

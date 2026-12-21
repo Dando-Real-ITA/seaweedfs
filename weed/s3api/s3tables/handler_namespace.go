@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,7 +25,13 @@ var errOwnerlessBucket = fmt.Errorf("table bucket has no owner metadata")
 // that state: the admin or a trusted internal handler. hasAdminAction also
 // answers s3tables:*, an operation grant, not administrator status.
 func (h *S3TablesHandler) mayRepairOwnerlessBucket(r *http.Request) bool {
-	if h.trusted || h.getAccountID(r) == s3_constants.AccountAdminId {
+	if h.trusted {
+		return true
+	}
+	if boundary := h.actionBoundaryFor(r); len(boundary) > 0 && !slices.Contains(boundary, s3_constants.ACTION_ADMIN) {
+		return false
+	}
+	if h.getAccountID(r) == s3_constants.AccountAdminId {
 		return true
 	}
 	for _, action := range getIdentityActions(r) {
@@ -156,6 +163,8 @@ func (h *S3TablesHandler) handleCreateNamespace(w http.ResponseWriter, r *http.R
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		glog.Infof("S3Tables: Permission denied for CreateNamespace - principal=%s, owner=%s", principal, bucketMetadata.OwnerAccountID)
@@ -378,6 +387,8 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", flattenNamespace(req.Namespace)))
@@ -468,6 +479,8 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", flattenNamespace(req.Namespace)))
@@ -635,6 +648,8 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
@@ -828,6 +843,8 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", flattenNamespace(req.Namespace)))

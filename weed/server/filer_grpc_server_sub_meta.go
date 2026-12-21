@@ -298,16 +298,17 @@ func (s *pipelinedSender) Close() error {
 // flush low-watermark frozen before the pass listed files) is proven and not
 // reported, so what remains is exactly what the settled-horizon escape
 // allowed past a stalled peer.
-func reportUnprovenAggregatedCrossing(cursorBeforeTsNs, cursorAfterTsNs, evictedTsNs, provenThroughTsNs int64, clientName, pathPrefix string) {
+func reportUnprovenAggregatedCrossing(cursorBeforeTsNs, cursorAfterTsNs, evictedTsNs, provenThroughTsNs int64, clientName, pathPrefix string) bool {
 	if evictedTsNs == 0 || cursorBeforeTsNs >= evictedTsNs || cursorAfterTsNs < evictedTsNs {
-		return
+		return false
 	}
 	if provenThroughTsNs >= evictedTsNs {
-		return
+		return false
 	}
 	stats.FilerSubscribeUnprovenGapCrossings.WithLabelValues("aggregated").Inc()
 	glog.Warningf("aggregated subscriber %s %s crossed an evicted range (%v..%v] on peer disk reads; a peer that flushes into it later will not be re-read",
 		clientName, pathPrefix, time.Unix(0, cursorBeforeTsNs), time.Unix(0, evictedTsNs))
+	return true
 }
 
 // diskReadAdvanced reports whether a persisted read moved the subscriber on.
@@ -638,10 +639,11 @@ type gapPass struct {
 type gapOutcome int
 
 const (
-	gapProceed  gapOutcome = iota // read memory
-	gapContinue                   // restart the pass
-	gapDone                       // the stream is over
-	gapUpgrade                    // remote peer arrived; end for reconnect
+	gapProceed    gapOutcome = iota // read memory
+	gapContinue                     // restart the pass
+	gapDone                         // the stream is over
+	gapUpgrade                      // remote peer arrived; end for reconnect
+	gapIncomplete                   // strict history request encountered a skipped gap
 )
 
 // resolve is the gap decision both loops run between the disk pass and the
@@ -703,6 +705,9 @@ func (p *gapPass) park(ctx context.Context, cursor *log_buffer.MessagePosition, 
 	if upgrade {
 		return gapUpgrade
 	}
+	if skip && p.req.RequireCompleteHistory {
+		return gapIncomplete
+	}
 	if skip {
 		*cursor = log_buffer.NewMessagePosition(skipTo, gapResumeCursorOffset)
 		*latch = nil
@@ -722,6 +727,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		defer cancel()
 		defer func() { err = scoped.endErr(err) }()
 		stream = &scopedSubscribeStream{SeaweedFiler_SubscribeMetadataServer: stream, scopedMetadataStream: scoped}
+	}
+	if err := validateStrictHistoryCoverageStart(req, fs.recoveryHistoryStartNs); err != nil {
+		return err
 	}
 	// A filer that has not learned remote peers yet serves the local log and
 	// upgrades when the first one appears. RemotePeerArrivedChan takes the
@@ -1041,7 +1049,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 			lastEvictedTsNs := fs.filer.MetaAggregator.MetaLogBuffer.GetLastEvictedOriginalTsNs()
 			if diskAdvanced {
 				gapStall.resumed()
-				reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, processedTsNs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix)
+				if unproven := reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, processedTsNs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix); unproven && req.RequireCompleteHistory {
+					return status.Error(codes.DataLoss, "metadata history is incomplete: aggregated subscription crossed an unproven log gap")
+				}
 				lastReadTime = log_buffer.NewMessagePosition(processedTsNs, gapResumeCursorOffset)
 				if processedTsNs > diskAnchorTsNs {
 					diskAnchorTsNs = processedTsNs
@@ -1060,7 +1070,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 					}
 					if found {
 						gapStall.resumed()
-						reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, nextDayTs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix)
+						if unproven := reportUnprovenAggregatedCrossing(cursorBeforeDiskTsNs, nextDayTs, lastEvictedTsNs, diskPassFlushLowTsNs, clientName, req.PathPrefix); unproven && req.RequireCompleteHistory {
+							return status.Error(codes.DataLoss, "metadata history is incomplete: aggregated subscription crossed an unproven log gap")
+						}
 						lastReadTime = position
 						if nextDayTs > diskAnchorTsNs {
 							diskAnchorTsNs = nextDayTs
@@ -1074,6 +1086,8 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		switch gaps.resolve(ctx, &lastReadTime, &readInMemoryLogErr, diskAdvanced) {
 		case gapDone:
 			return nil
+		case gapIncomplete:
+			return status.Error(codes.DataLoss, "metadata history is incomplete: subscription would skip an unproven log gap")
 		case gapContinue:
 			// A cursor move here is a give-up or proven-empty skip (original space);
 			// anchor it so a later eviction rewind cannot undo the decision.
@@ -1183,6 +1197,21 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 
 }
 
+func validateStrictHistoryCoverageStart(req *filer_pb.SubscribeMetadataRequest, recoveryHistoryStartNs int64) error {
+	if req == nil || !req.RequireCompleteHistory {
+		return nil
+	}
+	if recoveryHistoryStartNs <= 0 {
+		return status.Error(codes.DataLoss, "metadata history is incomplete: retention coverage start is unavailable")
+	}
+	// SinceNs is an exclusive cursor. Allow start-1 so a history scan can
+	// include an event stamped exactly at the process-start boundary.
+	if req.SinceNs < recoveryHistoryStartNs-1 {
+		return status.Error(codes.DataLoss, "metadata history is incomplete: requested range predates the local retention coverage start")
+	}
+	return nil
+}
+
 // StopSubscriptions ends every metadata subscription and any started later.
 // Shutdown calls it before gRPC GracefulStop, which waits on open streams;
 // subscribers living in this process - the filer's own MetaAggregator and an
@@ -1239,6 +1268,9 @@ func (fs *FilerServer) endOfSubscription(stream context.Context, err error) erro
 func (fs *FilerServer) SubscribeLocalMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) (err error) {
 	scope, err := fs.metadataSubscriptionScope(stream.Context(), security.MethodSubscribeLocalMetadata)
 	if err != nil {
+		return err
+	}
+	if err := validateStrictHistoryCoverageStart(req, fs.recoveryHistoryStartNs); err != nil {
 		return err
 	}
 	if scope != nil {
@@ -1417,6 +1449,8 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 		switch gaps.resolve(ctx, &lastReadTime, &readInMemoryLogErr, diskAdvanced) {
 		case gapDone:
 			return nil
+		case gapIncomplete:
+			return status.Error(codes.DataLoss, "metadata history is incomplete: subscription would skip an unproven log gap")
 		case gapUpgrade:
 			return errAggregationUpgrade
 		case gapContinue:
@@ -1889,7 +1923,7 @@ func (fs *FilerServer) eachEventNotificationFn(req *filer_pb.SubscribeMetadataRe
 	}
 }
 
-func (fs *FilerServer) addClient(scope string, clientType string, clientAddress string, pathPrefix string, clientId int32, clientEpoch int32) (isReplacing, alreadyKnown bool, clientName string) {
+func (fs *FilerServer) addClient(scope string, clientType string, clientAddress string, pathPrefix string, clientId int32, clientEpoch int64) (isReplacing, alreadyKnown bool, clientName string) {
 	clientName = clientType + "@" + clientAddress
 	glog.V(0).Infof("+ %v listener %v clientId %v clientEpoch %v", scope, clientName, clientId, clientEpoch)
 	if clientId != 0 {
@@ -1918,7 +1952,7 @@ func (fs *FilerServer) addClient(scope string, clientType string, clientAddress 
 	return
 }
 
-func (fs *FilerServer) deleteClient(scope string, clientName string, clientId int32, clientEpoch int32) {
+func (fs *FilerServer) deleteClient(scope string, clientName string, clientId int32, clientEpoch int64) {
 	glog.V(0).Infof("- %v listener %v clientId %v clientEpoch %v", scope, clientName, clientId, clientEpoch)
 	if clientId != 0 {
 		fs.knownListenersLock.Lock()
@@ -1931,7 +1965,7 @@ func (fs *FilerServer) deleteClient(scope string, clientName string, clientId in
 	}
 }
 
-func (fs *FilerServer) hasClient(clientId int32, clientEpoch int32) bool {
+func (fs *FilerServer) hasClient(clientId int32, clientEpoch int64) bool {
 	if clientId != 0 {
 		fs.knownListenersLock.Lock()
 		defer fs.knownListenersLock.Unlock()

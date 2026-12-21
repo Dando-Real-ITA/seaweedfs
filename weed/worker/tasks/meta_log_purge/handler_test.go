@@ -27,10 +27,11 @@ import (
 
 type fakeFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	mu        sync.Mutex
-	signature int32
-	dirs      map[string]map[string]*filer_pb.Entry
-	address   string
+	mu                  sync.Mutex
+	signature           int32
+	dirs                map[string]map[string]*filer_pb.Entry
+	address             string
+	deletionRetentionNs int64
 	// afterLookup runs once, after the next entry read and before its reply.
 	afterLookup func()
 }
@@ -96,7 +97,11 @@ func (f *fakeFiler) withClient(t *testing.T, fn func(filer_pb.SeaweedFilerClient
 }
 
 func (f *fakeFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{Signature: f.signature, DirBuckets: "/buckets"}, nil
+	return &filer_pb.GetFilerConfigurationResponse{
+		Signature:           f.signature,
+		DirBuckets:          "/buckets",
+		DeletionRetentionNs: f.deletionRetentionNs,
+	}, nil
 }
 
 func (f *fakeFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -187,6 +192,29 @@ func TestPurgeKeepsLongestLifecycleRule(t *testing.T) {
 		t.Fatalf("reason = %q", result.reason)
 	}
 	want := []string{dayName(runNow.Add(-32 * day)), dayName(runNow.Add(-33 * day)), dayName(runNow.Add(-40 * day))}
+	sort.Strings(result.purged)
+	sort.Strings(want)
+	if fmt.Sprint(result.purged) != fmt.Sprint(want) {
+		t.Fatalf("purged %v, want %v; left %v", result.purged, want, f.logDays())
+	}
+}
+
+func TestPurgeKeepsMasterDeletionRetention(t *testing.T) {
+	f := newFakeFiler(t)
+	f.deletionRetentionNs = int64(72 * time.Hour)
+	runNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for _, back := range []int{5, 4, 3, 2, 0} {
+		f.logDay(dayName(runNow.Add(-time.Duration(back) * day)))
+	}
+
+	result, err := purge(context.Background(), f.adminClient(), 24*time.Hour, runNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.reason != "master deletion retention" {
+		t.Fatalf("reason = %q, want master deletion retention", result.reason)
+	}
+	want := []string{dayName(runNow.Add(-5 * day)), dayName(runNow.Add(-4 * day))}
 	sort.Strings(result.purged)
 	sort.Strings(want)
 	if fmt.Sprint(result.purged) != fmt.Sprint(want) {
@@ -297,6 +325,19 @@ func TestShellLogPurgeKeepsLifecycleHorizon(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := runNow.Add(-31 * day); keep.After(want) || reason != "S3 lifecycle rules" {
+		t.Fatalf("keep from %v (%s), want at or before %v", keep, reason, want)
+	}
+}
+
+func TestShellLogPurgeKeepsMasterDeletionRetention(t *testing.T) {
+	f := newFakeFiler(t)
+	f.deletionRetentionNs = int64(72 * time.Hour)
+	runNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	keep, reason, err := shell.LogPurgeKeepFrom(context.Background(), f.adminClient(), f.adminClient(), runNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := runNow.Add(-72 * time.Hour); keep.After(want) || reason != "master deletion retention" {
 		t.Fatalf("keep from %v (%s), want at or before %v", keep, reason, want)
 	}
 }

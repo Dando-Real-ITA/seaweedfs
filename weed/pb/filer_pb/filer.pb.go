@@ -335,11 +335,14 @@ func (ObjectMutation_Type) EnumDescriptor() ([]byte, []int) {
 }
 
 type LookupDirectoryEntryRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Directory     string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Directory string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
+	Name      string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// answer from the filer's own metadata: a miss under a remote mount does
+	// not ask the remote for the object
+	SkipRemoteFetch bool `protobuf:"varint,3,opt,name=skip_remote_fetch,json=skipRemoteFetch,proto3" json:"skip_remote_fetch,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *LookupDirectoryEntryRequest) Reset() {
@@ -384,6 +387,13 @@ func (x *LookupDirectoryEntryRequest) GetName() string {
 		return x.Name
 	}
 	return ""
+}
+
+func (x *LookupDirectoryEntryRequest) GetSkipRemoteFetch() bool {
+	if x != nil {
+		return x.SkipRemoteFetch
+	}
+	return false
 }
 
 type LookupDirectoryEntryResponse struct {
@@ -4632,8 +4642,13 @@ type GetFilerConfigurationResponse struct {
 	MinorVersion       int32                  `protobuf:"varint,15,opt,name=minor_version,json=minorVersion,proto3" json:"minor_version,omitempty"`
 	Digest             string                 `protobuf:"bytes,16,opt,name=digest,proto3" json:"digest,omitempty"`             // "md5" or "sha256": the hash behind ETags and chunk digests
 	Capabilities       []string               `protobuf:"bytes,17,rep,name=capabilities,proto3" json:"capabilities,omitempty"` // guarantees a caller may require of the filer, such as "lock-required-mark"
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Fork-local fields are numbered from 10000 so upstream additions never collide.
+	DeletionRetentionNs int64 `protobuf:"varint,10000,opt,name=deletion_retention_ns,json=deletionRetentionNs,proto3" json:"deletion_retention_ns,omitempty"`
+	// Conservative start of this filer's recovery coverage, set after it observes
+	// a positive master deletion-retention policy.
+	RecoveryHistoryStartNs int64 `protobuf:"varint,10001,opt,name=recovery_history_start_ns,json=recoveryHistoryStartNs,proto3" json:"recovery_history_start_ns,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *GetFilerConfigurationResponse) Reset() {
@@ -4778,6 +4793,20 @@ func (x *GetFilerConfigurationResponse) GetCapabilities() []string {
 	return nil
 }
 
+func (x *GetFilerConfigurationResponse) GetDeletionRetentionNs() int64 {
+	if x != nil {
+		return x.DeletionRetentionNs
+	}
+	return 0
+}
+
+func (x *GetFilerConfigurationResponse) GetRecoveryHistoryStartNs() int64 {
+	if x != nil {
+		return x.RecoveryHistoryStartNs
+	}
+	return 0
+}
+
 type SubscribeMetadataRequest struct {
 	state                        protoimpl.MessageState `protogen:"open.v1"`
 	ClientName                   string                 `protobuf:"bytes,1,opt,name=client_name,json=clientName,proto3" json:"client_name,omitempty"`
@@ -4787,13 +4816,15 @@ type SubscribeMetadataRequest struct {
 	PathPrefixes                 []string               `protobuf:"bytes,6,rep,name=path_prefixes,json=pathPrefixes,proto3" json:"path_prefixes,omitempty"`
 	ClientId                     int32                  `protobuf:"varint,7,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
 	UntilNs                      int64                  `protobuf:"varint,8,opt,name=until_ns,json=untilNs,proto3" json:"until_ns,omitempty"`
-	ClientEpoch                  int32                  `protobuf:"varint,9,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
+	ClientEpoch                  int64                  `protobuf:"varint,9,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
 	Directories                  []string               `protobuf:"bytes,10,rep,name=directories,proto3" json:"directories,omitempty"`                                                                            // exact directory to watch
 	ClientSupportsBatching       bool                   `protobuf:"varint,11,opt,name=client_supports_batching,json=clientSupportsBatching,proto3" json:"client_supports_batching,omitempty"`                     // client can unpack SubscribeMetadataResponse.events
 	ClientSupportsMetadataChunks bool                   `protobuf:"varint,12,opt,name=client_supports_metadata_chunks,json=clientSupportsMetadataChunks,proto3" json:"client_supports_metadata_chunks,omitempty"` // client can read log file chunks from volume servers
 	ClientSupportsIdleHeartbeat  bool                   `protobuf:"varint,13,opt,name=client_supports_idle_heartbeat,json=clientSupportsIdleHeartbeat,proto3" json:"client_supports_idle_heartbeat,omitempty"`    // server may send empty responses carrying the current time while the client is caught up
-	unknownFields                protoimpl.UnknownFields
-	sizeCache                    protoimpl.SizeCache
+	// Fork-local recovery readers fail instead of skipping an unproven metadata-log gap.
+	RequireCompleteHistory bool `protobuf:"varint,10000,opt,name=require_complete_history,json=requireCompleteHistory,proto3" json:"require_complete_history,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *SubscribeMetadataRequest) Reset() {
@@ -4875,7 +4906,7 @@ func (x *SubscribeMetadataRequest) GetUntilNs() int64 {
 	return 0
 }
 
-func (x *SubscribeMetadataRequest) GetClientEpoch() int32 {
+func (x *SubscribeMetadataRequest) GetClientEpoch() int64 {
 	if x != nil {
 		return x.ClientEpoch
 	}
@@ -4906,6 +4937,13 @@ func (x *SubscribeMetadataRequest) GetClientSupportsMetadataChunks() bool {
 func (x *SubscribeMetadataRequest) GetClientSupportsIdleHeartbeat() bool {
 	if x != nil {
 		return x.ClientSupportsIdleHeartbeat
+	}
+	return false
+}
+
+func (x *SubscribeMetadataRequest) GetRequireCompleteHistory() bool {
+	if x != nil {
+		return x.RequireCompleteHistory
 	}
 	return false
 }
@@ -5097,7 +5135,7 @@ type MetadataSubscriber struct {
 	Address       string                 `protobuf:"bytes,3,opt,name=address,proto3" json:"address,omitempty"`                         // client peer address
 	PathPrefix    string                 `protobuf:"bytes,4,opt,name=path_prefix,json=pathPrefix,proto3" json:"path_prefix,omitempty"` // subscribed path prefix
 	ClientId      int32                  `protobuf:"varint,5,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	ClientEpoch   int32                  `protobuf:"varint,6,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
+	ClientEpoch   int64                  `protobuf:"varint,6,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
 	ConnectedAtNs int64                  `protobuf:"varint,7,opt,name=connected_at_ns,json=connectedAtNs,proto3" json:"connected_at_ns,omitempty"`
 	FilerAddress  string                 `protobuf:"bytes,8,opt,name=filer_address,json=filerAddress,proto3" json:"filer_address,omitempty"` // the filer this subscriber is connected to
 	unknownFields protoimpl.UnknownFields
@@ -5169,7 +5207,7 @@ func (x *MetadataSubscriber) GetClientId() int32 {
 	return 0
 }
 
-func (x *MetadataSubscriber) GetClientEpoch() int32 {
+func (x *MetadataSubscriber) GetClientEpoch() int64 {
 	if x != nil {
 		return x.ClientEpoch
 	}
@@ -7808,10 +7846,11 @@ var File_filer_proto protoreflect.FileDescriptor
 
 const file_filer_proto_rawDesc = "" +
 	"\n" +
-	"\vfiler.proto\x12\bfiler_pb\"O\n" +
+	"\vfiler.proto\x12\bfiler_pb\"{\n" +
 	"\x1bLookupDirectoryEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x86\x01\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12*\n" +
+	"\x11skip_remote_fetch\x18\x03 \x01(\bR\x0fskipRemoteFetch\"\x86\x01\n" +
 	"\x1cLookupDirectoryEntryResponse\x12%\n" +
 	"\x05entry\x18\x01 \x01(\v2\x0f.filer_pb.EntryR\x05entry\x12\x1a\n" +
 	"\tlog_ts_ns\x18\x02 \x01(\x03R\alogTsNs\x12#\n" +
@@ -8275,7 +8314,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0eremote_time_ns\x18\x02 \x01(\x03R\fremoteTimeNs\x12 \n" +
 	"\fstop_time_ns\x18\x03 \x01(\x03R\n" +
 	"stopTimeNs\"\x1e\n" +
-	"\x1cGetFilerConfigurationRequest\"\xa4\x04\n" +
+	"\x1cGetFilerConfigurationRequest\"\x95\x05\n" +
 	"\x1dGetFilerConfigurationResponse\x12\x18\n" +
 	"\amasters\x18\x01 \x03(\tR\amasters\x12 \n" +
 	"\vreplication\x18\x02 \x01(\tR\vreplication\x12\x1e\n" +
@@ -8298,7 +8337,9 @@ const file_filer_proto_rawDesc = "" +
 	"\rmajor_version\x18\x0e \x01(\x05R\fmajorVersion\x12#\n" +
 	"\rminor_version\x18\x0f \x01(\x05R\fminorVersion\x12\x16\n" +
 	"\x06digest\x18\x10 \x01(\tR\x06digest\x12\"\n" +
-	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\"\xfd\x03\n" +
+	"\fcapabilities\x18\x11 \x03(\tR\fcapabilities\x123\n" +
+	"\x15deletion_retention_ns\x18\x90N \x01(\x03R\x13deletionRetentionNs\x12:\n" +
+	"\x19recovery_history_start_ns\x18\x91N \x01(\x03R\x16recoveryHistoryStartNs\"\xb8\x04\n" +
 	"\x18SubscribeMetadataRequest\x12\x1f\n" +
 	"\vclient_name\x18\x01 \x01(\tR\n" +
 	"clientName\x12\x1f\n" +
@@ -8309,12 +8350,13 @@ const file_filer_proto_rawDesc = "" +
 	"\rpath_prefixes\x18\x06 \x03(\tR\fpathPrefixes\x12\x1b\n" +
 	"\tclient_id\x18\a \x01(\x05R\bclientId\x12\x19\n" +
 	"\buntil_ns\x18\b \x01(\x03R\auntilNs\x12!\n" +
-	"\fclient_epoch\x18\t \x01(\x05R\vclientEpoch\x12 \n" +
+	"\fclient_epoch\x18\t \x01(\x03R\vclientEpoch\x12 \n" +
 	"\vdirectories\x18\n" +
 	" \x03(\tR\vdirectories\x128\n" +
 	"\x18client_supports_batching\x18\v \x01(\bR\x16clientSupportsBatching\x12E\n" +
 	"\x1fclient_supports_metadata_chunks\x18\f \x01(\bR\x1cclientSupportsMetadataChunks\x12C\n" +
-	"\x1eclient_supports_idle_heartbeat\x18\r \x01(\bR\x1bclientSupportsIdleHeartbeat\"\xe0\x02\n" +
+	"\x1eclient_supports_idle_heartbeat\x18\r \x01(\bR\x1bclientSupportsIdleHeartbeat\x129\n" +
+	"\x18require_complete_history\x18\x90N \x01(\bR\x16requireCompleteHistory\"\xe0\x02\n" +
 	"\x19SubscribeMetadataResponse\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12J\n" +
 	"\x12event_notification\x18\x02 \x01(\v2\x1b.filer_pb.EventNotificationR\x11eventNotification\x12\x13\n" +
@@ -8336,7 +8378,7 @@ const file_filer_proto_rawDesc = "" +
 	"\vpath_prefix\x18\x04 \x01(\tR\n" +
 	"pathPrefix\x12\x1b\n" +
 	"\tclient_id\x18\x05 \x01(\x05R\bclientId\x12!\n" +
-	"\fclient_epoch\x18\x06 \x01(\x05R\vclientEpoch\x12&\n" +
+	"\fclient_epoch\x18\x06 \x01(\x03R\vclientEpoch\x12&\n" +
 	"\x0fconnected_at_ns\x18\a \x01(\x03R\rconnectedAtNs\x12#\n" +
 	"\rfiler_address\x18\b \x01(\tR\ffilerAddress\"w\n" +
 	"\x0fLogFileChunkRef\x12+\n" +

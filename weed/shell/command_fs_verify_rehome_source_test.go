@@ -112,6 +112,8 @@ func TestLiveNeedleSourceReadsRegularCopy(t *testing.T) {
 	v.write(1, 0x11, []byte("first"), false)
 	v.write(2, 0x22, []byte("overwritten"), false)
 	v.write(2, 0x23, []byte("overwrite"), false)
+	v.write(3, 0x33, []byte("retained after delete"), false)
+	v.delete(3)
 	v.close()
 
 	down := &liveSourceTestVolumeServer{vid: 7, unavailable: true}
@@ -130,6 +132,7 @@ func TestLiveNeedleSourceReadsRegularCopy(t *testing.T) {
 	}{
 		{1, 0x11, "first"},
 		{2, 0x23, "overwrite"},
+		{3, 0x33, "retained after delete"},
 	} {
 		n, err := source.readNeedle(7, types.NeedleId(c.key), types.Cookie(c.cookie))
 		if err != nil {
@@ -142,6 +145,13 @@ func TestLiveNeedleSourceReadsRegularCopy(t *testing.T) {
 	}
 	if live.idxCopies != 1 {
 		t.Errorf(".idx copied %d times, want once", live.idxCopies)
+	}
+	blobReads := live.blobReads
+	if _, err := source.readNeedleLimited(7, 3, 0x33, types.Size(3)); err == nil {
+		t.Fatal("over-limit indexed needle was read")
+	}
+	if live.blobReads != blobReads {
+		t.Fatal("over-limit indexed needle payload was fetched")
 	}
 
 	// the earlier record of key 2 carried another cookie

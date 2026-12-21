@@ -59,6 +59,10 @@ func (s *liveNeedleSource) collection(vid needle.VolumeId) string {
 // readNeedle reads the needle from the first regular copy that holds it
 // intact under the file id's cookie.
 func (s *liveNeedleSource) readNeedle(vid needle.VolumeId, key types.NeedleId, cookie types.Cookie) (*needle.Needle, error) {
+	return s.readNeedleLimited(vid, key, cookie, 0)
+}
+
+func (s *liveNeedleSource) readNeedleLimited(vid needle.VolumeId, key types.NeedleId, cookie types.Cookie, maxSize types.Size) (*needle.Needle, error) {
 	v, found := s.volumes[vid]
 	if !found || len(v.copies) == 0 {
 		return nil, errNotInRestoreSource
@@ -66,17 +70,17 @@ func (s *liveNeedleSource) readNeedle(vid needle.VolumeId, key types.NeedleId, c
 	var err error
 	for _, c := range v.copies {
 		var n *needle.Needle
-		if n, err = s.readCopyNeedle(vid, c, key, cookie); err == nil {
+		if n, err = s.readCopyNeedleLimited(vid, c, key, cookie, maxSize); err == nil {
 			return n, nil
 		}
 	}
 	return nil, err
 }
 
-// readCopyNeedle reads through the copy's cached .idx, read again once when
+// readCopyNeedleLimited reads through the cached .idx and rereads it once when
 // the copy was compacted or written to since: the volume keeps taking writes.
-func (s *liveNeedleSource) readCopyNeedle(vid needle.VolumeId, c *liveVolumeCopy, key types.NeedleId, cookie types.Cookie) (*needle.Needle, error) {
-	n, err := s.readIndexedNeedle(vid, c, key, cookie)
+func (s *liveNeedleSource) readCopyNeedleLimited(vid needle.VolumeId, c *liveVolumeCopy, key types.NeedleId, cookie types.Cookie, maxSize types.Size) (*needle.Needle, error) {
+	n, err := s.readIndexedNeedleLimited(vid, c, key, cookie, maxSize)
 	if err == nil || c.indexErr != nil {
 		return n, err
 	}
@@ -88,10 +92,10 @@ func (s *liveNeedleSource) readCopyNeedle(vid needle.VolumeId, c *liveVolumeCopy
 		return nil, restoreSourceMayHoldError{fmt.Errorf("volume %d on %s changed, re-read its .idx: %w", vid, c.server, loadErr)}
 	}
 	*c = *fresh
-	return s.readIndexedNeedle(vid, c, key, cookie)
+	return s.readIndexedNeedleLimited(vid, c, key, cookie, maxSize)
 }
 
-func (s *liveNeedleSource) readIndexedNeedle(vid needle.VolumeId, c *liveVolumeCopy, key types.NeedleId, cookie types.Cookie) (*needle.Needle, error) {
+func (s *liveNeedleSource) readIndexedNeedleLimited(vid needle.VolumeId, c *liveVolumeCopy, key types.NeedleId, cookie types.Cookie, maxSize types.Size) (*needle.Needle, error) {
 	if c.needles == nil && c.indexErr == nil {
 		c.indexErr = s.loadCopyIndex(vid, c)
 	}
@@ -101,6 +105,9 @@ func (s *liveNeedleSource) readIndexedNeedle(vid needle.VolumeId, c *liveVolumeC
 	loc, found := c.needles[key]
 	if !found {
 		return nil, errNotInRestoreSource
+	}
+	if maxSize > 0 && loc.size > maxSize {
+		return nil, fmt.Errorf("needle %s has %d bytes, over the %d-byte read limit", key, loc.size, maxSize)
 	}
 	n, err := s.readCopyBlob(vid, c, loc)
 	if err != nil {

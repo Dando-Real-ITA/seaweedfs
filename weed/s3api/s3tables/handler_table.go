@@ -586,6 +586,8 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 			TableBucketTags:  bucketTags,
 			ResourceTags:     tableTags,
 			IdentityActions:  identityActions,
+			ActionBoundary:   h.actionBoundaryFor(r),
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 
@@ -729,6 +731,8 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 					TableBucketTags:  bucketTags,
 					ResourceTags:     bucketTags,
 					IdentityActions:  identityActions,
+					ActionBoundary:   h.actionBoundaryFor(r),
+					IdentityPolicy:   h.identityPolicyFor(r),
 					DefaultAllow:     h.defaultAllowFor(r),
 				}) {
 				return ErrAccessDenied
@@ -782,6 +786,8 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				TableBucketTags:  bucketTags,
 				ResourceTags:     bucketTags,
 				IdentityActions:  identityActions,
+				ActionBoundary:   h.actionBoundaryFor(r),
+				IdentityPolicy:   h.identityPolicyFor(r),
 				DefaultAllow:     h.defaultAllowFor(r),
 			}) {
 				return ErrAccessDenied
@@ -1129,6 +1135,8 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 			TableBucketTags:  bucketTags,
 			ResourceTags:     tableTags,
 			IdentityActions:  identityActions,
+			ActionBoundary:   h.actionBoundaryFor(r),
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 	if !allowed {
@@ -1555,6 +1563,8 @@ func (h *S3TablesHandler) canReadEntry(readOp, principal, tableOwner, bucketOwne
 		TableBucketTags:  bucketTags,
 		ResourceTags:     tableTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	return CheckTableOrBucketPermission(readOp, principal,
@@ -1757,6 +1767,8 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			TableBucketTags:  bucketTags,
 			ResourceTags:     tableTags,
 			IdentityActions:  identityActions,
+			ActionBoundary:   h.actionBoundaryFor(r),
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 	if !allowed {
@@ -1826,6 +1838,8 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 			TableBucketTags:  bucketTags,
 			ResourceTags:     bucketTags,
 			IdentityActions:  identityActions,
+			ActionBoundary:   h.actionBoundaryFor(r),
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", destNamespace))
@@ -2247,6 +2261,8 @@ func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Re
 			TableBucketTags:  bucketTags,
 			ResourceTags:     tableTags,
 			IdentityActions:  identityActions,
+			ActionBoundary:   h.actionBoundaryFor(r),
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		})
 
@@ -2537,6 +2553,8 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if !CheckTableOrBucketPermission("CreateTable", accountID,
@@ -2554,8 +2572,9 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		return nil, namespaceErr
 	}
 
+	namespaceCreatedAt := boundNamespace(r.Context(), nsMetadata.CreatedAt)
 	if namespaceExists {
-		if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespaceCreatedAt(nsMetadata.CreatedAt)); err != nil {
+		if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespaceCreatedAt(namespaceCreatedAt)); err != nil {
 			return nil, err
 		}
 	}
@@ -2566,7 +2585,7 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		tableName:          tableName,
 		bucketFormat:       bucketMetadata.Format,
 		ownerAccountID:     nsMetadata.OwnerAccountID,
-		namespaceCreatedAt: nsMetadata.CreatedAt,
+		namespaceCreatedAt: namespaceCreatedAt,
 	}, nil
 }
 

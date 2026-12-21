@@ -81,6 +81,20 @@ func TestRetentionTakesLongest(t *testing.T) {
 	}
 }
 
+func TestStoreRetentionIncludesMasterDeletionRetention(t *testing.T) {
+	f := newFakeFiler(t)
+	f.deletionRetentionNs = int64(30 * day)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		got, err := storeRetention(context.Background(), client, filer.NewFilerConf(), 7*day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.duration != 30*day || got.reason != "master deletion retention" {
+			t.Fatalf("storeRetention = %+v, want 30 days from master deletion retention", got)
+		}
+	})
+}
+
 func TestFailingRegisteredFloorStopsRun(t *testing.T) {
 	saved := retentionFloors
 	t.Cleanup(func() { retentionFloors = saved })

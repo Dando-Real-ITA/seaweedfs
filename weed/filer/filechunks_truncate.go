@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -13,11 +15,11 @@ const maxTruncateManifestDepth = 4
 // TruncateChunks returns chunks as they are once the file is cut to size:
 // manifests the cut goes through are replaced by the chunks they hold
 // (ExpandManifestsAt), chunks past size are dropped and a chunk the cut goes
-// through is shortened in place, as the mount's setattr does. Without this, a
-// file shrunk by its size alone keeps the cut bytes: reads that go by the
-// chunks still serve them, and they return as data when the file grows again.
-// resolve reads the chunks one manifest holds and must return fresh chunks,
-// as filer.ResolveOneChunkManifest does: the cut shortens them in place.
+// through is replaced by a shortened copy, as the mount's setattr does.
+// Without this, a file shrunk by its size alone keeps the cut bytes: reads
+// that go by the chunks still serve them, and they return as data when the
+// file grows again. resolve reads the chunks one manifest holds; like the
+// chunks given, they keep their sizes.
 func TruncateChunks(chunks []*filer_pb.FileChunk, size int64, resolve func(manifest *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error)) ([]*filer_pb.FileChunk, error) {
 	cut, _, err := ExpandManifestsAt(chunks, size, resolve)
 	if err != nil {
@@ -26,10 +28,11 @@ func TruncateChunks(chunks []*filer_pb.FileChunk, size int64, resolve func(manif
 	return CutChunksAt(cut, size), nil
 }
 
-// CutChunksAt drops the chunks that start at or past size and shortens, in
-// place, a chunk that runs past it: chunks must be the caller's own, not
-// shared with a cache. Manifests the cut goes through must have been expanded
-// first.
+// CutChunksAt drops the chunks that start at or past size and replaces a chunk
+// that runs past it by a shortened copy, leaving the one given at its size: a
+// mount handle shares its entry's chunks with its ChunkGroup, where an upload
+// attaching its chunk reads them under the group's locks, not the entry's.
+// Manifests the cut goes through must have been expanded first.
 func CutChunksAt(chunks []*filer_pb.FileChunk, size int64) []*filer_pb.FileChunk {
 	var kept []*filer_pb.FileChunk
 	for _, chunk := range chunks {
@@ -37,11 +40,36 @@ func CutChunksAt(chunks []*filer_pb.FileChunk, size int64) []*filer_pb.FileChunk
 			if chunk.Offset >= size {
 				continue
 			}
+			chunk = proto.Clone(chunk).(*filer_pb.FileChunk)
 			chunk.Size = uint64(size - chunk.Offset)
 		}
 		kept = append(kept, chunk)
 	}
 	return kept
+}
+
+// ResetResizedDigest replaces the stored digests of an entry whose size was
+// just changed without writing its bytes. A cut chunk keeps the digest of its
+// whole needle, and one followed by a hole that of its own bytes, so an ETag
+// derived from the chunks (ETagChunks) would still be the MD5 of the content
+// before. The entry gets an S3 ETag of its own instead, in the multipart form
+// that clients do not take for an MD5; the next write drops it. Call it once
+// the new chunks, size and mtime are set: the mtime tells apart contents whose
+// pending writes are not in the chunks yet.
+func ResetResizedDigest(entry *filer_pb.Entry) {
+	entry.ClearContentDigest()
+	if _, ok := ETagOfInlineContent(entry); ok {
+		return
+	}
+	h := util.NewMd5()
+	fmt.Fprintf(h, "%d,%d,%d;", FileSize(entry), entry.Attributes.Mtime, entry.Attributes.MtimeNs)
+	for _, chunk := range entry.GetChunks() {
+		fmt.Fprintf(h, "%s,%d,%d;", chunk.ETag, chunk.Offset, chunk.Size)
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	entry.Extended[s3_constants.ExtETagKey] = fmt.Appendf(nil, "%x-%d", h.Sum(nil), max(1, int64(len(entry.GetChunks()))))
 }
 
 // ExpandManifestsAt returns chunks with every manifest that a cut at size goes

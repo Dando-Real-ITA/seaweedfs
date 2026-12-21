@@ -11,6 +11,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // TestResolveGapResume pins the one decision both subscribe paths share: a gap
@@ -272,7 +274,7 @@ func TestInclusiveDiskCursorOnWatermarkStillAdvances(t *testing.T) {
 // exits must run before the reporter marks the stream parked, or a healthy
 // completion leaves a phantom "still behind" trace.
 func TestParkOnGapExits(t *testing.T) {
-	fs := &FilerServer{knownListeners: map[int32]int32{7: 3}}
+	fs := &FilerServer{knownListeners: map[int32]int64{7: 3}}
 	req := &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3}
 	cursorTs := time.Now().UnixNano()
 	cursor := log_buffer.NewMessagePosition(cursorTs, -2)
@@ -451,7 +453,9 @@ func TestReportUnprovenAggregatedCrossing(t *testing.T) {
 
 	// From below the watermark to above it, flush watermark short of the
 	// boundary: unproven.
-	reportUnprovenAggregatedCrossing(before, after, evicted, evicted-1, "c", "/")
+	if !reportUnprovenAggregatedCrossing(before, after, evicted, evicted-1, "c", "/") {
+		t.Fatal("an unproven crossing was not reported")
+	}
 	if got := crossings(); got != start+1 {
 		t.Fatalf("counter = %v, want %v after one unproven crossing", got, start+1)
 	}
@@ -465,7 +469,7 @@ func TestReportUnprovenAggregatedCrossing(t *testing.T) {
 // the unproven-crossing counter records the loss. A stall with nothing evicted
 // past the cursor has nothing to skip and keeps waiting on a fresh cycle.
 func TestParkOnGapStallOutcomes(t *testing.T) {
-	fs := &FilerServer{knownListeners: map[int32]int32{7: 3}}
+	fs := &FilerServer{knownListeners: map[int32]int64{7: 3}}
 	req := &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3}
 
 	lb := log_buffer.NewLogBuffer("park-stall", time.Minute, nil, nil, nil)
@@ -673,6 +677,80 @@ func TestRingServesCursor(t *testing.T) {
 	}
 }
 
+func TestGapPassStrictHistoryRefusesToSkipGap(t *testing.T) {
+	fs := &FilerServer{knownListeners: map[int32]int64{7: 3}}
+	lb := log_buffer.NewLogBuffer("strict-history-gap", time.Minute, nil, nil, nil)
+	defer lb.ShutdownLogBuffer()
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for i := 0; i < log_buffer.PreviousBufferCount+2; i++ {
+		if err := lb.AddLogEntryToBuffer(&filer_pb.LogEntry{
+			TsNs: base.Add(time.Duration(i) * 2 * time.Minute).UnixNano(), Data: []byte("x"), Key: []byte("k"),
+		}); err != nil {
+			t.Fatalf("add %d: %v", i, err)
+		}
+	}
+	evicted := lb.GetLastEvictedTsNs()
+	if evicted == 0 {
+		t.Fatal("precondition: the ring evicted nothing")
+	}
+
+	cursor := log_buffer.NewMessagePosition(evicted-int64(time.Minute), gapResumeCursorOffset)
+	gapStall := &gapStallReporter{scope: "aggregated", clientName: "history", pathPrefix: "/"}
+	gapStall.park(cursor.Time, "test gap")
+	gapStall.since = time.Now().Add(-maxGapStall)
+	req := &filer_pb.SubscribeMetadataRequest{
+		ClientId: 7, ClientEpoch: 3, UntilNs: evicted + int64(time.Second), RequireCompleteHistory: true,
+	}
+	pass := &gapPass{fs: fs, req: req, gapStall: gapStall, evicted: lb.GetLastEvictedTsNs}
+	latch := error(log_buffer.ResumeFromDiskError)
+	if got := pass.park(context.Background(), &cursor, &latch, nil, "test gap"); got != gapIncomplete {
+		t.Fatalf("gap outcome = %v, want gapIncomplete", got)
+	}
+	if got := cursor.Time.UnixNano(); got != evicted-int64(time.Minute) {
+		t.Fatalf("strict history advanced cursor to %d, want unchanged %d", got, evicted-int64(time.Minute))
+	}
+}
+
+func TestStrictHistoryRejectsRangesBeforeCoverageStart(t *testing.T) {
+	const coverageStartNs = int64(1000)
+	tests := []struct {
+		name         string
+		req          *filer_pb.SubscribeMetadataRequest
+		startNs      int64
+		wantDataLoss bool
+	}{
+		{
+			name:         "strict range before start",
+			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: coverageStartNs - 2},
+			startNs:      coverageStartNs,
+			wantDataLoss: true,
+		},
+		{
+			name:    "strict exclusive cursor includes exact start",
+			req:     &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: coverageStartNs - 1},
+			startNs: coverageStartNs,
+		},
+		{
+			name:    "ordinary subscriber unchanged",
+			req:     &filer_pb.SubscribeMetadataRequest{SinceNs: 1},
+			startNs: coverageStartNs,
+		},
+		{
+			name:         "unknown coverage start",
+			req:          &filer_pb.SubscribeMetadataRequest{RequireCompleteHistory: true, SinceNs: coverageStartNs},
+			wantDataLoss: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateStrictHistoryCoverageStart(tt.req, tt.startNs)
+			if got := status.Code(err) == codes.DataLoss; got != tt.wantDataLoss {
+				t.Fatalf("DataLoss = %v, want %v (err: %v)", got, tt.wantDataLoss, err)
+			}
+		})
+	}
+}
+
 // TestGapPassEndsTheStallWhenMemoryServesTheCursor: a subscriber that parked
 // for entries the ring did not have yet, and then went on reading the ring,
 // is no longer stalled. Left running, its stall clock makes the first real gap
@@ -696,7 +774,7 @@ func TestGapPassEndsTheStallWhenMemoryServesTheCursor(t *testing.T) {
 	var earliest time.Time // the ring is empty
 	var evicted, flushed int64
 	p := &gapPass{
-		fs:        &FilerServer{knownListeners: map[int32]int32{7: 3}},
+		fs:        &FilerServer{knownListeners: map[int32]int64{7: 3}},
 		req:       &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3},
 		gapStall:  &gapStallReporter{scope: "aggregated", clientName: "c", pathPrefix: "/"},
 		earliest:  func() time.Time { return earliest },

@@ -92,6 +92,7 @@ type Filer struct {
 	RemoteStorage                 *FilerRemoteStorage
 	BuildGuardedRemoteClient      RemoteStorageClientBuilder
 	AllowUntrustedRemoteEndpoints bool
+	DisableRemoteLazyFetch        bool // nothing is imported from a remote on access: no stat on a lookup that misses, no lazy listing
 	webhooks                      managedWebhooks
 	lazyFetchGroup                singleflight.Group
 	lazyListGroup                 singleflight.Group
@@ -560,13 +561,14 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 	return ok && fsw.transactionCovers(paths...)
 }
 
-// RefusesConflictingCommits reports whether a store transaction that reads the
-// entry at path and writes it is refused when another writer commits that
-// entry meanwhile: the default store says that its commits are, and it holds
-// the entry.
-func (f *Filer) RefusesConflictingCommits(path util.FullPath) bool {
+// RefusesConflictingCommits reports whether a store transaction begun under ctx
+// that reads the entry at path and writes it is refused when another writer
+// commits that entry meanwhile: the default store holds the entry and says
+// that its commits are, or that they are on request and ctx asks for it
+// (WithConflictsRefused).
+func (f *Filer) RefusesConflictingCommits(ctx context.Context, path util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
-	return ok && fsw.refusesConflictingCommits(path)
+	return ok && fsw.refusesConflictingCommits(ctx, path)
 }
 
 // DefaultStoreHolds reports whether the entry at path, and everything under
@@ -714,7 +716,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 		if err := insert(ctx, entry); err != nil {
 			glog.ErrorfCtx(ctx, "insert entry %s: %v", entry.FullPath, err)
-			return fmt.Errorf("insert entry %s: %v", entry.FullPath, err)
+			return fmt.Errorf("insert entry %s: %w", entry.FullPath, err)
 		}
 		unlockDirectory()
 
@@ -952,7 +954,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
 			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
-				return fmt.Errorf("mkdir %s: %v", dirPath, mkdirErr)
+				return fmt.Errorf("mkdir %s: %w", dirPath, mkdirErr)
 			}
 		} else if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
 			f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
@@ -985,7 +987,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		f.stampEntryCommitTsNs(dirEntry)
 		if updateErr := f.Store.UpdateEntry(ctx, dirEntry); updateErr != nil {
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			return fmt.Errorf("promote %s to directory: %v", dirPath, updateErr)
+			return fmt.Errorf("promote %s to directory: %w", dirPath, updateErr)
 		}
 		if metadataEventsSuppressed(ctx) {
 			if !recordCreatedParent(ctx, dirEntry) {
@@ -1171,6 +1173,12 @@ func WithoutLookupWrites(ctx context.Context) context.Context {
 	return context.WithValue(ctx, lookupWritesContextKey{}, true)
 }
 
+// WithoutRemoteFetch makes FindEntry leave a missing entry absent instead of
+// looking for it on a remote mount.
+func WithoutRemoteFetch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lazyFetchContextKey{}, true)
+}
+
 // FindEntry looks up the entry at p, serving a path the store does not hold
 // from a remote mount when one covers it.
 func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, err error) {
@@ -1222,10 +1230,10 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 	}
 
 	if entry == nil && (err == nil || errors.Is(err, filer_pb.ErrNotFound)) {
-		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); errors.Is(lazyErr, ErrLookupNeedsWrite) {
-			return nil, false, lazyErr
+		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); errors.Is(lazyErr, errLazyImportLost) {
+			return nil, false, filer_pb.ErrNotFound
 		} else if lazyErr != nil {
-			glog.V(1).InfofCtx(ctx, "FindEntry lazy fetch %s: %v", p, lazyErr)
+			return nil, false, lazyErr // a failed read, not a miss
 		} else if lazy != nil {
 			return lazy, false, nil
 		}
@@ -1237,7 +1245,7 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 // FindEntryWithoutRemoteFetch applies the usual expiry checks but leaves a
 // missing filer entry absent, even when its remote object still exists.
 func (f *Filer) FindEntryWithoutRemoteFetch(ctx context.Context, p util.FullPath) (*Entry, error) {
-	return f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), p)
+	return f.FindEntry(WithoutRemoteFetch(ctx), p)
 }
 
 // FindEntryForOverwrite also returns an expired S3 entry retained inside a
@@ -1274,7 +1282,12 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 			}
 			// Track that we found at least one valid (non-expired) entry
 			hasValidEntries = true
-			return eachEntryFunc(entry)
+			more, eachErr := eachEntryFunc(entry)
+			if !more {
+				// Stop refilling the page, but still clean up expiredEntries below.
+				expiredCount = 0
+			}
+			return more, eachErr
 		}
 	})
 	if err != nil {

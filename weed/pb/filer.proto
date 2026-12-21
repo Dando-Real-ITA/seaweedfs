@@ -125,6 +125,9 @@ service SeaweedFiler {
 message LookupDirectoryEntryRequest {
     string directory = 1;
     string name = 2;
+    // answer from the filer's own metadata: a miss under a remote mount does
+    // not ask the remote for the object
+    bool skip_remote_fetch = 3;
 }
 
 message LookupDirectoryEntryResponse {
@@ -774,6 +777,11 @@ message GetFilerConfigurationResponse {
     int32 minor_version = 15;
     string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
     repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
+    // Fork-local fields are numbered from 10000 so upstream additions never collide.
+    int64 deletion_retention_ns = 10000;
+    // Conservative start of this filer's recovery coverage, set after it observes
+    // a positive master deletion-retention policy.
+    int64 recovery_history_start_ns = 10001;
 }
 
 message SubscribeMetadataRequest {
@@ -784,11 +792,13 @@ message SubscribeMetadataRequest {
     repeated string path_prefixes = 6;
     int32 client_id = 7;
     int64 until_ns = 8;
-    int32 client_epoch = 9;
+    int64 client_epoch = 9;
     repeated string directories = 10;  // exact directory to watch
     bool client_supports_batching = 11; // client can unpack SubscribeMetadataResponse.events
     bool client_supports_metadata_chunks = 12; // client can read log file chunks from volume servers
     bool client_supports_idle_heartbeat = 13; // server may send empty responses carrying the current time while the client is caught up
+    // Fork-local recovery readers fail instead of skipping an unproven metadata-log gap.
+    bool require_complete_history = 10000;
 }
 message SubscribeMetadataResponse {
     string directory = 1;
@@ -811,7 +821,7 @@ message MetadataSubscriber {
     string address = 3;         // client peer address
     string path_prefix = 4;     // subscribed path prefix
     int32 client_id = 5;
-    int32 client_epoch = 6;
+    int64 client_epoch = 6;
     int64 connected_at_ns = 7;
     string filer_address = 8;   // the filer this subscriber is connected to
 }

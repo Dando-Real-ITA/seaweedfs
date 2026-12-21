@@ -61,7 +61,7 @@ type SyncOptions struct {
 	aSecurity        *string
 	bSecurity        *string
 	clientId         int32
-	clientEpoch      atomic.Int32
+	clientEpoch      atomic.Int64
 	debug            *bool
 	debugPort        *int
 }
@@ -361,7 +361,7 @@ func initOffsetFromTsMs(grpcDialOption grpc.DialOption, targetFiler pb.ServerAdd
 	return nil
 }
 
-func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourcePath string, sourceExcludePaths []string, sourceReadChunkFromFiler bool, targetGrpcDialOption grpc.DialOption, targetFiler pb.ServerAddress, targetPath string,
+func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourcePath string, sourceExcludePaths []string, sourceReadChunkFromFiler bool, targetGrpcDialOption grpc.DialOption, targetFiler pb.ServerAddress, targetPath string,
 	replicationStr, collection string, ttlSec int, sinkWriteChunkByFiler bool, diskType string, debug bool, concurrency int, chunkConcurrency int, doDeleteFiles bool, sourceFilerSignature int32, targetFilerSignature int32, statePtr *atomic.Pointer[syncState],
 	sourceHttpClient *util_http_client.HTTPClient, sinkHttpClient *util_http_client.HTTPClient,
 	sourceJwtProvider security.FilerJwtProvider, sinkJwtProvider security.FilerJwtProvider,
@@ -833,7 +833,7 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 						}
 						// no native move: create the new entry first, then delete the
 						// old, so a crash between the two leaves the entry visible.
-						if err := dataSink.CreateEntry(newKey, message.NewEntry, message.Signatures); err != nil {
+						if err := sink.CreateRenameTarget(dataSink, newKey, sourceNewKey, message.NewEntry, message.Signatures); err != nil {
 							return fmt.Errorf("create entry2 : %w", err)
 						}
 						if err := sink.DeleteEntryVersion(dataSink, oldKey, message.OldEntry, mutationTsNs, false, false, message.Signatures); err != nil {
