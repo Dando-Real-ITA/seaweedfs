@@ -3,6 +3,7 @@ package treewalk
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,22 @@ func TestReadRecoveryHistoryRequiresProvableCoverage(t *testing.T) {
 			logTime.UnixNano(), now.Add(-time.Hour).UnixNano(), 10)
 		if !errors.Is(err, ErrIncompleteRecoveryHistory) {
 			t.Fatalf("error = %v, want incomplete history", err)
+		}
+	})
+	t.Run("metadata log TTL shorter than retention", func(t *testing.T) {
+		f := treewalktest.NewFiler()
+		now := time.Now()
+		f.DeletionRetentionNs = int64(72 * time.Hour)
+		f.RecoveryHistoryStartNs = now.Add(-time.Hour).UnixNano()
+		logTime := now.Add(-10 * time.Minute)
+		logPath := util.FullPath(filer.SystemLogDir + "/" + logTime.Format("2006-01-02") + "/" + logTime.Format("15-04") + ".00000001")
+		f.PutTTL(logPath, 1, now, time.Hour)
+		f.Put("/data/file", 1, 0)
+		client := treewalktest.Serve(t, f)
+		_, err := ReadRecoveryHistory(context.Background(), client, "recovery-test", "/data",
+			now.Add(-time.Minute).UnixNano(), now.UnixNano(), 10)
+		if !errors.Is(err, ErrIncompleteRecoveryHistory) || !strings.Contains(err.Error(), "metadata log TTL") {
+			t.Fatalf("error = %v, want incomplete history due to short metadata-log TTL", err)
 		}
 	})
 	t.Run("range invalid", func(t *testing.T) {

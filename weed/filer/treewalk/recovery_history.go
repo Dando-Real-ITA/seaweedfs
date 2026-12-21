@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"sort"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -52,6 +54,14 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 	activeSinceNs, retention, err := recoveryHistoryStart(ctx, client)
 	if err != nil {
 		return nil, err
+	}
+	logTTLSeconds, err := recoveryLogTTLSeconds(ctx, client)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read metadata log TTL: %w", ErrIncompleteRecoveryHistory, err)
+	}
+	if logTTLSeconds > 0 && time.Duration(logTTLSeconds)*time.Second < retention {
+		return nil, fmt.Errorf("%w: metadata log TTL %s is shorter than deletion retention %s",
+			ErrIncompleteRecoveryHistory, time.Duration(logTTLSeconds)*time.Second, retention)
 	}
 	logStartNs, err := recoveryLogStart(ctx, client)
 	if err != nil {
@@ -183,6 +193,55 @@ func recoveryLogStart(ctx context.Context, client filer_pb.FilerClient) (int64, 
 		return err
 	})
 	return start, err
+}
+
+// recoveryLogTTLSeconds reads the latest metadata-log minute and returns its
+// shortest positive entry TTL. A shorter TTL than the configured deletion
+// retention cannot prove complete history for the retention window.
+func recoveryLogTTLSeconds(ctx context.Context, client filer_pb.FilerClient) (int32, error) {
+	var ttlSeconds int32
+	err := client.WithFilerClient(false, func(c filer_pb.SeaweedFilerClient) error {
+		days, err := names(ctx, c, filer.SystemLogDir, func(name string) bool {
+			_, err := time.Parse("2006-01-02", name)
+			return err == nil
+		})
+		if err != nil {
+			return err
+		}
+		sort.Sort(sort.Reverse(sort.StringSlice(days)))
+		for _, day := range days {
+			dir := filer.SystemLogDir + "/" + day
+			minutes, err := names(ctx, c, dir, func(name string) bool {
+				if len(name) < 5 {
+					return false
+				}
+				_, err := time.Parse("15-04", name[:5])
+				return err == nil
+			})
+			if err != nil {
+				return err
+			}
+			sort.Sort(sort.Reverse(sort.StringSlice(minutes)))
+			for _, minute := range minutes {
+				var latestTTL int32
+				err := filer_pb.SeaweedList(ctx, c, dir, "", func(entry *filer_pb.Entry, _ bool) error {
+					if len(entry.GetName()) >= 5 && entry.GetName()[:5] == minute[:5] {
+						if ttl := entry.GetAttributes().GetTtlSec(); ttl > 0 && (latestTTL == 0 || ttl < latestTTL) {
+							latestTTL = ttl
+						}
+					}
+					return nil
+				}, "", false, math.MaxInt32)
+				if err != nil {
+					return err
+				}
+				ttlSeconds = latestTTL
+				return nil
+			}
+		}
+		return nil
+	})
+	return ttlSeconds, err
 }
 
 func recoverySnapshot(ctx context.Context, client filer_pb.FilerClient) (int64, error) {

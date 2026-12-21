@@ -175,6 +175,51 @@ func TestDeletedFileRecoveryDisposableCluster(t *testing.T) {
 	assertPitrStatus(t, cluster, eligiblePath, http.StatusNotFound)
 }
 
+func TestRecoveryHistoryFailsClosedAfterForcedLogPurge(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping disposable-cluster integration test in short mode")
+	}
+	weed := findWeedBinary()
+	if weed == "" {
+		t.Skip("weed binary not found; set WEED_BINARY to a built binary to run this integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	cluster, err := startPitrIntegrationCluster(ctx, weed, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cluster.stop()
+
+	env, shellCancel := newPitrShellEnv(t, ctx, cluster)
+	defer shellCancel()
+	runPitrShellCommand(t, env, "volume.vacuum.disable")
+	runPitrShellCommand(t, env, "fs.mkdir", "/data")
+	runPitrShellCommand(t, env, "fs.mkdir", "/recovery")
+	putPitrFile(t, cluster, "/data/purged-history.txt", []byte("live tree remains unchanged"))
+	putPitrFile(t, cluster, "/data/live-control.txt", []byte("unmodified live file"))
+	since := time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+	deletePitrFile(t, cluster, "/data/purged-history.txt")
+	until := time.Now().UTC().Format(time.RFC3339Nano)
+
+	select {
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for periodic metadata-log flush")
+	case <-time.After(filer.LogFlushInterval + 5*time.Second):
+	}
+	runPitrShellCommand(t, env, "fs.log.purge", "-daysAgo=0", "-force", "-v",
+		"-filer="+cluster.address(cluster.filerPort))
+	if output, err := runPitrShellCommandResult(env, "fs.recovery.list",
+		"-path", "/data", "-since", since, "-until", until); err == nil ||
+		!strings.Contains(strings.ToLower(err.Error()), "incomplete") {
+		t.Fatalf("recovery history after forced purge returned output=%s error=%v, want fail-closed incomplete history", output, err)
+	}
+	assertPitrStatus(t, cluster, "/data/purged-history.txt", http.StatusNotFound)
+	assertPitrStatus(t, cluster, "/recovery/purged-history.txt", http.StatusNotFound)
+	assertPitrFile(t, cluster, "/data/live-control.txt", "unmodified live file")
+}
+
 type recoveryIntegrationList struct {
 	Coverage struct {
 		Scope    string `json:"scope"`
