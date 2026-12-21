@@ -224,29 +224,35 @@ func waitForRecoveryChunksDeleted(t *testing.T, ctx context.Context, cluster *pi
 	defer cancel()
 	for _, entry := range entries {
 		for _, chunk := range entry.GetChunks() {
-			url := "http://" + cluster.address(cluster.volumePort) + "/" + chunk.GetFileIdString()
-			for {
-				req, err := http.NewRequestWithContext(deadline, http.MethodGet, url, nil)
-				if err != nil {
-					t.Fatalf("create chunk read: %v", err)
-				}
-				resp, err := http.DefaultClient.Do(req)
-				if err != nil {
-					t.Fatalf("read old chunk %s: %v", chunk.GetFileIdString(), err)
-				}
-				resp.Body.Close()
-				if resp.StatusCode == http.StatusNotFound {
-					break
-				}
-				if resp.StatusCode != http.StatusOK {
-					t.Fatalf("read old chunk %s returned %d", chunk.GetFileIdString(), resp.StatusCode)
-				}
-				select {
-				case <-deadline.Done():
-					t.Fatalf("old chunk %s was not deleted: %v", chunk.GetFileIdString(), deadline.Err())
-				case <-time.After(200 * time.Millisecond):
-				}
+			for _, volume := range cluster.volumes {
+				waitForRecoveryChunkDeleted(t, deadline, "http://"+cluster.address(volume.port)+"/"+chunk.GetFileIdString())
 			}
+		}
+	}
+}
+
+func waitForRecoveryChunkDeleted(t *testing.T, deadline context.Context, url string) {
+	t.Helper()
+	for {
+		req, err := http.NewRequestWithContext(deadline, http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatalf("create chunk read: %v", err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("read old chunk %s: %v", url, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("read old chunk %s returned %d", url, resp.StatusCode)
+		}
+		select {
+		case <-deadline.Done():
+			t.Fatalf("old chunk %s was not deleted: %v", url, deadline.Err())
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
@@ -267,7 +273,7 @@ func recoveryCompactionRevisions(t *testing.T, cluster *pitrIntegrationCluster, 
 			if _, ok := revisions[vid]; ok {
 				continue
 			}
-			volumeDir := filepath.Join(cluster.root, "volume")
+			volumeDir := cluster.volumeDir(cluster.volumes[0])
 			matches, err := filepath.Glob(filepath.Join(volumeDir, fmt.Sprintf("*_%d.dat", vid)))
 			unnamed := filepath.Join(volumeDir, fmt.Sprintf("%d.dat", vid))
 			if _, statErr := os.Stat(unnamed); statErr == nil {

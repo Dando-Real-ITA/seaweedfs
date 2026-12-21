@@ -29,12 +29,26 @@ type pitrIntegrationCluster struct {
 	ctx        context.Context
 	weed       string
 	root       string
+	retention  string
 	masterPort int
-	volumePort int
+	volumes    []*pitrVolumeServer
 	filerPort  int
 	masterCmd  *exec.Cmd
-	volumeCmd  *exec.Cmd
 	filerCmd   *exec.Cmd
+}
+
+type pitrVolumeServer struct {
+	name  string
+	index string
+	port  int
+	cmd   *exec.Cmd
+}
+
+// pitrClusterOptions shapes a disposable cluster: the master's deletion
+// retention and one volume server per needle-map index type.
+type pitrClusterOptions struct {
+	retention string
+	indexes   []string
 }
 
 func TestPITRDisposableCluster(t *testing.T) {
@@ -251,6 +265,10 @@ func TestPITRDisposableCluster(t *testing.T) {
 }
 
 func startPitrIntegrationCluster(ctx context.Context, weed, root string) (*pitrIntegrationCluster, error) {
+	return startPitrIntegrationClusterWith(ctx, weed, root, pitrClusterOptions{retention: "1h", indexes: []string{"memory"}})
+}
+
+func startPitrIntegrationClusterWith(ctx context.Context, weed, root string, options pitrClusterOptions) (*pitrIntegrationCluster, error) {
 	if err := os.WriteFile(filepath.Join(root, "security.toml"), []byte("# integration test\n"), 0600); err != nil {
 		return nil, fmt.Errorf("write test security config: %w", err)
 	}
@@ -259,9 +277,17 @@ func startPitrIntegrationCluster(ctx context.Context, weed, root string) (*pitrI
 	if err != nil {
 		return nil, err
 	}
-	volumePort, err := pitrFreeHttpGrpcPort(reserved)
-	if err != nil {
-		return nil, err
+	var volumes []*pitrVolumeServer
+	for i, index := range options.indexes {
+		port, err := pitrFreeHttpGrpcPort(reserved)
+		if err != nil {
+			return nil, err
+		}
+		name := "volume"
+		if i > 0 {
+			name = fmt.Sprintf("volume%d", i)
+		}
+		volumes = append(volumes, &pitrVolumeServer{name: name, index: index, port: port})
 	}
 	filerPort, err := pitrFreeHttpGrpcPort(reserved)
 	if err != nil {
@@ -271,17 +297,20 @@ func startPitrIntegrationCluster(ctx context.Context, weed, root string) (*pitrI
 		ctx:        ctx,
 		weed:       weed,
 		root:       root,
+		retention:  options.retention,
 		masterPort: masterPort,
-		volumePort: volumePort,
+		volumes:    volumes,
 		filerPort:  filerPort,
 	}
 	if err := cluster.startMaster(); err != nil {
 		cluster.stop()
 		return nil, err
 	}
-	if err := cluster.startVolume(); err != nil {
-		cluster.stop()
-		return nil, err
+	for _, volume := range cluster.volumes {
+		if err := cluster.startVolume(volume); err != nil {
+			cluster.stop()
+			return nil, err
+		}
 	}
 	if err := cluster.startFiler(); err != nil {
 		cluster.stop()
@@ -305,7 +334,7 @@ func (c *pitrIntegrationCluster) startMaster() error {
 		"-mdir", masterDir,
 		"-ip", "127.0.0.1",
 		"-volumeSizeLimitMB", "32",
-		"-deletionRetention", "1h",
+		"-deletionRetention", c.retention,
 		"-garbageThreshold", "0",
 	}
 	cmd, err := c.startProcess("master", args)
@@ -316,25 +345,30 @@ func (c *pitrIntegrationCluster) startMaster() error {
 	return c.waitForService("master", c.masterPort)
 }
 
-func (c *pitrIntegrationCluster) startVolume() error {
-	volumeDir := filepath.Join(c.root, "volume")
+func (c *pitrIntegrationCluster) volumeDir(volume *pitrVolumeServer) string {
+	return filepath.Join(c.root, volume.name)
+}
+
+func (c *pitrIntegrationCluster) startVolume(volume *pitrVolumeServer) error {
+	volumeDir := c.volumeDir(volume)
 	if err := os.MkdirAll(volumeDir, 0700); err != nil {
 		return err
 	}
 	args := []string{
 		"volume",
-		"-port", strconv.Itoa(c.volumePort),
+		"-port", strconv.Itoa(volume.port),
 		"-dir", volumeDir,
+		"-index", volume.index,
 		"-max", "50",
 		"-master", c.address(c.masterPort),
 		"-ip", "127.0.0.1",
 	}
-	cmd, err := c.startProcess("volume", args)
+	cmd, err := c.startProcess(volume.name, args)
 	if err != nil {
 		return err
 	}
-	c.volumeCmd = cmd
-	if err := c.waitForService("volume", c.volumePort); err != nil {
+	volume.cmd = cmd
+	if err := c.waitForService(volume.name, volume.port); err != nil {
 		return err
 	}
 	time.Sleep(500 * time.Millisecond)
@@ -390,19 +424,28 @@ func (c *pitrIntegrationCluster) waitForService(name string, port int) error {
 	return nil
 }
 
+// restartVolume restarts every volume server.
 func (c *pitrIntegrationCluster) restartVolume() error {
-	stopPitrProcess(c.volumeCmd)
-	c.volumeCmd = nil
-	if err := c.startVolume(); err != nil {
-		log, _ := os.ReadFile(filepath.Join(c.root, "volume.log"))
-		return fmt.Errorf("%w\n%s", err, log)
+	for _, volume := range c.volumes {
+		c.stopVolume(volume)
+		if err := c.startVolume(volume); err != nil {
+			log, _ := os.ReadFile(filepath.Join(c.root, volume.name+".log"))
+			return fmt.Errorf("%w\n%s", err, log)
+		}
 	}
 	return nil
 }
 
+func (c *pitrIntegrationCluster) stopVolume(volume *pitrVolumeServer) {
+	stopPitrProcess(volume.cmd)
+	volume.cmd = nil
+}
+
 func (c *pitrIntegrationCluster) stop() {
 	stopPitrProcess(c.filerCmd)
-	stopPitrProcess(c.volumeCmd)
+	for _, volume := range c.volumes {
+		stopPitrProcess(volume.cmd)
+	}
 	stopPitrProcess(c.masterCmd)
 }
 
