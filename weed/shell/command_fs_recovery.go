@@ -39,6 +39,8 @@ func (c *commandFsRecoveryList) Help() string {
 
 	Prints one JSON document containing matching candidates and stable event IDs.
 	Payload availability is not verified by this command.
+	Without -until, the scan ends at the filer's safe snapshot watermark, which
+	may lag behind the current time. Explicit bounds must already be covered.
 	Versioned, suspended, Object-Lock, and unknown-versioning S3 buckets are
 	excluded. Coverage is conservative and is not yet proven cluster-wide.
 `
@@ -97,6 +99,12 @@ func (c *commandFsRecoveryList) Do(args []string, commandEnv *CommandEnv, writer
 		}
 	}
 
+	if *untilFlag == "" {
+		until, err = recoveryDefaultUntil(ctx, commandEnv, since, until)
+		if err != nil {
+			return err
+		}
+	}
 	history, err := treewalk.ReadRecoveryHistory(ctx, commandEnv, "weed-shell-recovery-list", *pathFlag,
 		since.UnixNano(), until.UnixNano(), *maxEvents)
 	if err != nil {
@@ -179,6 +187,23 @@ func (c *commandFsRecoveryList) Do(args []string, commandEnv *CommandEnv, writer
 		})
 	}
 	return json.NewEncoder(writer).Encode(document)
+}
+
+func recoveryDefaultUntil(ctx context.Context, commandEnv *CommandEnv, since, until time.Time) (time.Time, error) {
+	watermark, err := treewalk.SnapshotTsNs(ctx, commandEnv, util.FullPath("/"))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read recovery snapshot watermark: %w", err)
+	}
+	if watermark <= 0 {
+		return time.Time{}, fmt.Errorf("%w: filer returned no recovery snapshot watermark", treewalk.ErrIncompleteRecoveryHistory)
+	}
+	if until.UnixNano() > watermark {
+		until = time.Unix(0, watermark)
+	}
+	if !until.After(since) {
+		return time.Time{}, fmt.Errorf("%w: requested since is not before the recovery snapshot watermark", treewalk.ErrIncompleteRecoveryHistory)
+	}
+	return until, nil
 }
 
 func recoveryBucketsRoot(ctx context.Context, commandEnv *CommandEnv) (string, error) {

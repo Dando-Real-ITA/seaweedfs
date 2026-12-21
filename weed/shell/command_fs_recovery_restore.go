@@ -55,6 +55,8 @@ func (c *commandFsRecoveryRestore) Help() string {
 	fs.recovery.restore -event <id> -path /data -since <RFC3339-time> -to /recovery/file [-until <RFC3339-time>] [-max-events=10000]
 
 	Use the same -path, -since, and -until history scope used to list the event.
+	Without -until, the scan ends at the filer's safe snapshot watermark, which
+	may lag behind the current time. Explicit bounds must already be covered.
 	The destination must not exist. Source and destination S3 buckets are
 	rechecked and versioned, suspended, Object-Lock, or unknown buckets are
 	refused. Encrypted data, TTL files, remote entries, and chunks larger than
@@ -95,6 +97,12 @@ func (c *commandFsRecoveryRestore) Do(args []string, commandEnv *CommandEnv, wri
 	bucketsRoot, err := recoveryBucketsRoot(ctx, commandEnv)
 	if err != nil {
 		return err
+	}
+	if *flags.untilInput == "" {
+		flags.until, err = recoveryDefaultUntil(ctx, commandEnv, flags.since, flags.until)
+		if err != nil {
+			return err
+		}
 	}
 	history, err := treewalk.ReadRecoveryHistory(ctx, commandEnv, "weed-shell-recovery-restore",
 		flags.path, flags.since.UnixNano(), flags.until.UnixNano(), flags.maxEvents)

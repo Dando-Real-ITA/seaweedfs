@@ -54,28 +54,8 @@ func TestPITRDisposableCluster(t *testing.T) {
 	}
 	defer cluster.stop()
 
-	masters := cluster.address(cluster.masterPort)
-	filerGroup := ""
-	env := shell.NewCommandEnv(&shell.ShellOptions{
-		Masters:        &masters,
-		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		FilerAddress:   pb.ServerAddress(cluster.address(cluster.filerPort)),
-		FilerGroup:     &filerGroup,
-		Directory:      "/",
-		ConnectTimeout: 10 * time.Second,
-	})
-	env.SetNoLock(true)
-	shellCtx, shellCancel := context.WithCancel(ctx)
+	env, shellCancel := newPitrShellEnv(t, ctx, cluster)
 	defer shellCancel()
-	go env.MasterClient.KeepConnectedToMaster(shellCtx)
-	connectCtx, connectCancel := context.WithTimeout(ctx, 20*time.Second)
-	env.MasterClient.WaitUntilConnected(connectCtx)
-	if env.MasterClient.GetMaster(connectCtx) == "" {
-		connectCancel()
-		t.Fatal("shell did not connect to the disposable master")
-	}
-	connectCancel()
-	waitForPitrHistoryActivation(t, ctx, env)
 
 	for _, directory := range []string{"/data", "/data/subtree", "/data/outside", "/recovery"} {
 		runPitrShellCommand(t, env, "fs.mkdir", directory)
@@ -501,6 +481,33 @@ func findWeedBinary() string {
 		return path
 	}
 	return ""
+}
+
+func newPitrShellEnv(t *testing.T, ctx context.Context, cluster *pitrIntegrationCluster) (*shell.CommandEnv, context.CancelFunc) {
+	t.Helper()
+	masters := cluster.address(cluster.masterPort)
+	filerGroup := ""
+	env := shell.NewCommandEnv(&shell.ShellOptions{
+		Masters:        &masters,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		FilerAddress:   pb.ServerAddress(cluster.address(cluster.filerPort)),
+		FilerGroup:     &filerGroup,
+		Directory:      "/",
+		ConnectTimeout: 10 * time.Second,
+	})
+	env.SetNoLock(true)
+	shellCtx, shellCancel := context.WithCancel(ctx)
+	go env.MasterClient.KeepConnectedToMaster(shellCtx)
+	connectCtx, connectCancel := context.WithTimeout(ctx, 20*time.Second)
+	env.MasterClient.WaitUntilConnected(connectCtx)
+	if env.MasterClient.GetMaster(connectCtx) == "" {
+		connectCancel()
+		shellCancel()
+		t.Fatal("shell did not connect to the disposable master")
+	}
+	connectCancel()
+	waitForPitrHistoryActivation(t, ctx, env)
+	return env, shellCancel
 }
 
 func runPitrShellCommand(t *testing.T, env *shell.CommandEnv, name string, args ...string) []byte {
