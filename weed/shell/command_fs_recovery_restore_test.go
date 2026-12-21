@@ -232,37 +232,52 @@ func TestRecoveryRewriteVolumeManifestRejectsInvalidStructure(t *testing.T) {
 }
 
 func TestRestoreRecoveryEntryCleansVolumeManifestChildrenWhenChildIsMissing(t *testing.T) {
-	fixture := newRecoveryRestoreTestFixture()
-	manifestID := needle.NewFileId(7, 20, 0x20202020).String()
-	childID := needle.NewFileId(7, 21, 0x21212121).String()
-	missingID := needle.NewFileId(7, 22, 0x22222222).String()
-	childData := []byte("first")
-	manifestData, err := json.Marshal(&operation.ChunkManifest{
-		Size: int64(len(childData) + 4),
-		Chunks: operation.ChunkList{
-			{Fid: childID, Offset: 0, Size: int64(len(childData))},
-			{Fid: missingID, Offset: int64(len(childData)), Size: 4},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture.payloads[manifestID] = recoveryRestoreTestPayload{data: manifestData, volumeManifest: true}
-	fixture.payloads[childID] = recoveryRestoreTestPayload{data: childData}
-	entry := recoveryTestEntry([]*filer_pb.FileChunk{
-		recoveryTestChunk(manifestID, uint64(len(childData)+4), 0, "", false),
-	}, uint64(len(childData)+4))
+	for _, test := range []struct {
+		name        string
+		missing     bool
+		corruptData []byte
+	}{
+		{name: "missing child", missing: true},
+		{name: "corrupt child", corruptData: []byte("bad")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newRecoveryRestoreTestFixture()
+			manifestID := needle.NewFileId(7, 20, 0x20202020).String()
+			childID := needle.NewFileId(7, 21, 0x21212121).String()
+			failingID := needle.NewFileId(7, 22, 0x22222222).String()
+			childData := []byte("first")
+			failingData := []byte("second")
+			manifestData, err := json.Marshal(&operation.ChunkManifest{
+				Size: int64(len(childData) + len(failingData)),
+				Chunks: operation.ChunkList{
+					{Fid: childID, Offset: 0, Size: int64(len(childData))},
+					{Fid: failingID, Offset: int64(len(childData)), Size: int64(len(failingData))},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixture.payloads[manifestID] = recoveryRestoreTestPayload{data: manifestData, volumeManifest: true}
+			fixture.payloads[childID] = recoveryRestoreTestPayload{data: childData}
+			if !test.missing {
+				fixture.payloads[failingID] = recoveryRestoreTestPayload{data: test.corruptData}
+			}
+			entry := recoveryTestEntry([]*filer_pb.FileChunk{
+				recoveryTestChunk(manifestID, uint64(len(childData)+len(failingData)), 0, "", false),
+			}, uint64(len(childData)+len(failingData)))
 
-	if _, err := restoreRecoveryEntry(context.Background(), &filer_pb.SubscribeMetadataResponse{
-		EventNotification: &filer_pb.EventNotification{OldEntry: entry},
-	}, "/data/old-name", "/recovery/file", fixture.ops()); err == nil {
-		t.Fatal("expected a missing historical volume chunk error")
-	}
-	if fixture.createRequest != nil {
-		t.Fatal("CreateEntry ran after an incomplete volume manifest copy")
-	}
-	if len(fixture.uploads) != 1 || len(fixture.cleanupUploads) != 1 {
-		t.Fatalf("uploads=%d cleanup=%d, want the uploaded child cleaned up", len(fixture.uploads), len(fixture.cleanupUploads))
+			if _, err := restoreRecoveryEntry(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				EventNotification: &filer_pb.EventNotification{OldEntry: entry},
+			}, "/data/old-name", "/recovery/file", fixture.ops()); err == nil {
+				t.Fatal("expected an incomplete historical volume manifest error")
+			}
+			if fixture.createRequest != nil {
+				t.Fatal("CreateEntry ran after an incomplete volume manifest copy")
+			}
+			if len(fixture.uploads) != 1 || len(fixture.cleanupUploads) != 1 {
+				t.Fatalf("uploads=%d cleanup=%d, want the successfully uploaded child cleaned up", len(fixture.uploads), len(fixture.cleanupUploads))
+			}
+		})
 	}
 }
 
