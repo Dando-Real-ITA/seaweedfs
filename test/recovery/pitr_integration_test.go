@@ -80,12 +80,20 @@ func TestPITRDisposableCluster(t *testing.T) {
 	for _, directory := range []string{"/data", "/data/subtree", "/data/outside", "/recovery"} {
 		runPitrShellCommand(t, env, "fs.mkdir", directory)
 	}
+	runPitrShellCommand(t, env, "s3.bucket.create", "-name", "pitr-versioned")
+	runPitrShellCommand(t, env, "s3.bucket.create", "-name", "pitr-eligible")
+	bucketsRoot := pitrBucketsRoot(t, env)
+	versionedObject := bucketsRoot + "/pitr-versioned/object.txt"
+	eligibleObject := bucketsRoot + "/pitr-eligible/object.txt"
 
 	putPitrFile(t, cluster, "/data/subtree/overwritten.txt", []byte("target-overwrite"))
 	putPitrFile(t, cluster, "/data/subtree/deleted.txt", []byte("target-deleted"))
 	putPitrFile(t, cluster, "/data/subtree/move-out.txt", []byte("target-moved-out"))
 	putPitrFile(t, cluster, "/data/subtree/unchanged.txt", []byte("unchanged"))
+	createPitrSymlink(t, env, "/data/unsupported-link")
 	putPitrFile(t, cluster, "/data/outside/move-in.txt", []byte("target-outside"))
+	putPitrFile(t, cluster, versionedObject, []byte("target-versioned"))
+	putPitrFile(t, cluster, eligibleObject, []byte("target-eligible"))
 	targetAttributes := lookupPitrEntry(t, env, "/data/subtree/overwritten.txt").Attributes
 
 	time.Sleep(500 * time.Millisecond)
@@ -97,6 +105,10 @@ func TestPITRDisposableCluster(t *testing.T) {
 	runPitrShellCommand(t, env, "fs.mv", "/data/subtree/move-out.txt", "/data/outside/moved-out.txt")
 	runPitrShellCommand(t, env, "fs.mv", "/data/outside/move-in.txt", "/data/subtree/move-in.txt")
 	putPitrFile(t, cluster, "/data/subtree/created-after.txt", []byte("post-target"))
+	runPitrShellCommand(t, env, "fs.rm", "/data/unsupported-link")
+	putPitrFile(t, cluster, "/data/unsupported-link", []byte("current-regular-file"))
+	putPitrFile(t, cluster, versionedObject, []byte("live-versioned"))
+	putPitrFile(t, cluster, eligibleObject, []byte("live-eligible"))
 
 	// Persisted metadata logs are flushed on the filer's periodic interval.
 	select {
@@ -110,6 +122,63 @@ func TestPITRDisposableCluster(t *testing.T) {
 	}
 
 	target := targetTime.Format(time.RFC3339Nano)
+	linkPlanOutput := runPitrShellCommand(t, env, "fs.pitr.plan", "-path", "/data/unsupported-link", "-at", target)
+	var linkPlan struct {
+		CanApply bool `json:"can_apply"`
+		Blockers []struct {
+			Reason string `json:"reason"`
+		} `json:"blockers"`
+	}
+	if err := json.Unmarshal(linkPlanOutput, &linkPlan); err != nil {
+		t.Fatalf("decode unsupported-layout PITR plan: %v\n%s", err, linkPlanOutput)
+	}
+	if linkPlan.CanApply || len(linkPlan.Blockers) == 0 {
+		t.Fatalf("PITR plan did not block a historical symlink: %s", linkPlanOutput)
+	}
+
+	versionedPlanOutput := runPitrShellCommand(t, env, "fs.pitr.plan", "-path", versionedObject, "-at", target)
+	versionedPlanFile := filepath.Join(cluster.root, "pitr-versioned-plan.json")
+	if err := os.WriteFile(versionedPlanFile, versionedPlanOutput, 0600); err != nil {
+		t.Fatalf("save unversioned-bucket PITR plan: %v", err)
+	}
+	eligiblePlanOutput := runPitrShellCommand(t, env, "fs.pitr.plan", "-path", eligibleObject, "-at", target)
+	eligiblePlanFile := filepath.Join(cluster.root, "pitr-eligible-plan.json")
+	if err := os.WriteFile(eligiblePlanFile, eligiblePlanOutput, 0600); err != nil {
+		t.Fatalf("save eligible-bucket PITR plan: %v", err)
+	}
+	runPitrShellCommand(t, env, "s3.bucket.versioning", "-name", "pitr-versioned", "-enable")
+	if _, err := runPitrShellCommandResult(env, "fs.pitr.plan", "-path", versionedObject, "-at", target); err == nil {
+		t.Fatal("PITR planner accepted a direct request for a versioning-enabled bucket")
+	}
+	if _, err := runPitrShellCommandResult(env, "fs.pitr.apply", "-plan", versionedPlanFile, "-to", "/recovery/versioned"); err == nil {
+		t.Fatal("PITR apply accepted a plan made before its source bucket enabled versioning")
+	}
+	if _, err := runPitrShellCommandResult(env, "fs.pitr.apply", "-plan", eligiblePlanFile,
+		"-to", bucketsRoot+"/pitr-versioned/recovered"); err == nil {
+		t.Fatal("PITR apply accepted a versioning-enabled destination bucket")
+	}
+	mixedBucketPlanOutput := runPitrShellCommand(t, env, "fs.pitr.plan", "-path", bucketsRoot, "-at", target)
+	var mixedBucketPlan struct {
+		CanApply bool `json:"can_apply"`
+		Paths    []struct {
+			Path        string `json:"path"`
+			TargetState string `json:"target_state"`
+		} `json:"paths"`
+		SkippedBuckets []struct {
+			Bucket string `json:"bucket"`
+			Reason string `json:"reason"`
+		} `json:"skipped_buckets"`
+	}
+	if err := json.Unmarshal(mixedBucketPlanOutput, &mixedBucketPlan); err != nil {
+		t.Fatalf("decode mixed-bucket PITR plan: %v\n%s", err, mixedBucketPlanOutput)
+	}
+	if !mixedBucketPlan.CanApply ||
+		!pitrPlanContainsPath(mixedBucketPlan.Paths, eligibleObject) ||
+		pitrPlanContainsPath(mixedBucketPlan.Paths, versionedObject) ||
+		!pitrHasSkippedBucket(mixedBucketPlan.SkippedBuckets, "pitr-versioned") {
+		t.Fatalf("PITR did not skip only the versioned bucket in a mixed-scope plan: %s", mixedBucketPlanOutput)
+	}
+
 	planOutput := runPitrShellCommand(t, env, "fs.pitr.plan", "-path", "/data/subtree", "-at", target)
 	var plan struct {
 		CanApply bool `json:"can_apply"`
@@ -276,7 +345,7 @@ func (c *pitrIntegrationCluster) startVolume() error {
 		"volume",
 		"-port", strconv.Itoa(c.volumePort),
 		"-dir", volumeDir,
-		"-max", "10",
+		"-max", "50",
 		"-master", c.address(c.masterPort),
 		"-ip", "127.0.0.1",
 	}
@@ -538,6 +607,50 @@ func lookupPitrEntry(t *testing.T, env *shell.CommandEnv, fullPath string) *file
 	return entry
 }
 
+func pitrBucketsRoot(t *testing.T, env *shell.CommandEnv) string {
+	t.Helper()
+	var root string
+	err := env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		config, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+		if err != nil {
+			return err
+		}
+		root = config.GetDirBuckets()
+		if root == "" {
+			root = "/buckets"
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read S3 bucket root: %v", err)
+	}
+	return root
+}
+
+func createPitrSymlink(t *testing.T, env *shell.CommandEnv, fullPath string) {
+	t.Helper()
+	directory, name := util.FullPath(fullPath).DirAndName()
+	err := env.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := client.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+			Directory: directory,
+			OExcl:     true,
+			Entry: &filer_pb.Entry{
+				Name: name,
+				Attributes: &filer_pb.FuseAttributes{
+					Mtime:         time.Now().Unix(),
+					Crtime:        time.Now().Unix(),
+					FileMode:      uint32(0777 | os.ModeSymlink),
+					SymlinkTarget: "/target",
+				},
+			},
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("create historical symlink %s: %v", fullPath, err)
+	}
+}
+
 func waitForPitrHistoryActivation(t *testing.T, ctx context.Context, env *shell.CommandEnv) {
 	t.Helper()
 	deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -568,6 +681,18 @@ func pitrPlanContainsPath(paths []struct {
 }, expected string) bool {
 	for _, item := range paths {
 		if item.Path == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func pitrHasSkippedBucket(buckets []struct {
+	Bucket string `json:"bucket"`
+	Reason string `json:"reason"`
+}, expected string) bool {
+	for _, bucket := range buckets {
+		if bucket.Bucket == expected {
 			return true
 		}
 	}
