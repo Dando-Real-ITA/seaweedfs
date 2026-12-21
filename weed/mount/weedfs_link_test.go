@@ -167,6 +167,39 @@ func cachedLink(t *testing.T, wfs *WFS, path util.FullPath) *filer.Entry {
 	return entry
 }
 
+func TestLinkPreservesModificationTime(t *testing.T) {
+	wfs, server := newCreateTestWFS(t)
+	sourcePath, sourceInode := linkTestSource(t, wfs, "source.txt", 0)
+	source := cachedLink(t, wfs, sourcePath)
+	source.Attr.Mtime = time.Unix(1234567890, 123456789)
+	source.Attr.Ctime = time.Unix(1, 0)
+	if err := wfs.metaCache.UpdateEntry(context.Background(), source, 0); err != nil {
+		t.Fatalf("update source: %v", err)
+	}
+
+	for _, name := range []string{"link-1.txt", "link-2.txt"} {
+		out := doLink(t, wfs, sourceInode, name)
+		if out.Attr.Mtime != 1234567890 || out.Attr.Mtimensec != 123456789 {
+			t.Errorf("%s reply mtime = %d.%09d", name, out.Attr.Mtime, out.Attr.Mtimensec)
+		}
+		server.mu.Lock()
+		created := proto.Clone(server.lastEntry).(*filer_pb.Entry)
+		server.mu.Unlock()
+		if created.Attributes.Mtime != 1234567890 || created.Attributes.MtimeNs != 123456789 {
+			t.Errorf("%s filer mtime = %d.%09d", name, created.Attributes.Mtime, created.Attributes.MtimeNs)
+		}
+		for _, path := range wfs.inodeToPath.GetAllPaths(sourceInode) {
+			entry := cachedLink(t, wfs, path)
+			if !entry.Attr.Mtime.Equal(source.Attr.Mtime) {
+				t.Errorf("%s cached mtime = %v, want %v", path, entry.Attr.Mtime, source.Attr.Mtime)
+			}
+			if !entry.Attr.Ctime.After(source.Attr.Ctime) {
+				t.Errorf("%s ctime = %v, want after %v", path, entry.Attr.Ctime, source.Attr.Ctime)
+			}
+		}
+	}
+}
+
 // A third link is the first case that reaches the body of
 // syncHardLinkSiblings: with two links the source alias and the name just
 // created are both in skipPaths, so the loop iterates over nothing. Three
@@ -380,7 +413,7 @@ func testFirstLinkTakesTheLinkId(t *testing.T, wfs *WFS, server *createEntryTest
 	server.lookupEntry = func(req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
 			Name:            req.GetName(),
-			Attributes:      &filer_pb.FuseAttributes{FileMode: 0o600, FileSize: 12, Crtime: 1, Mtime: 1, Uid: 99, Gid: 100},
+			Attributes:      &filer_pb.FuseAttributes{FileMode: 0o600, FileSize: 12, Crtime: 1, Mtime: 2, MtimeNs: 123456789, Uid: 99, Gid: 100},
 			Chunks:          []*filer_pb.FileChunk{{FileId: "3,0c03", Size: 12}},
 			Content:         []byte("inline"),
 			RemoteEntry:     &filer_pb.RemoteEntry{StorageName: "s3", RemoteETag: "etag"},
@@ -405,6 +438,9 @@ func testFirstLinkTakesTheLinkId(t *testing.T, wfs *WFS, server *createEntryTest
 	if !bytes.Equal(updates[1].GetHardLinkId(), theirs) || updates[1].GetHardLinkCounter() != 3 {
 		t.Fatalf("second update carried link id %x count %d, want the file's %x and 3", updates[1].GetHardLinkId(), updates[1].GetHardLinkCounter(), theirs)
 	}
+	if attrs := updates[1].GetAttributes(); attrs.GetMtime() != 2 || attrs.GetMtimeNs() != 123456789 {
+		t.Errorf("second update mtime = %d.%09d, want 2.123456789", attrs.GetMtime(), attrs.GetMtimeNs())
+	}
 	if updates[1].GetAttributes().GetFileMode() != 0o600 || len(updates[1].GetChunks()) != 1 || string(updates[1].GetContent()) != "inline" {
 		t.Fatalf("second update carried mode %o, %d chunks and content %q, want the stored 600, 1 and \"inline\"", updates[1].GetAttributes().GetFileMode(), len(updates[1].GetChunks()), updates[1].GetContent())
 	}
@@ -413,6 +449,9 @@ func testFirstLinkTakesTheLinkId(t *testing.T, wfs *WFS, server *createEntryTest
 	server.mu.Unlock()
 	if created.GetName() != "mine.txt" || !bytes.Equal(created.GetHardLinkId(), theirs) {
 		t.Fatalf("new name %q was made under link id %x, want %x", created.GetName(), created.GetHardLinkId(), theirs)
+	}
+	if attrs := created.GetAttributes(); attrs.GetMtime() != 2 || attrs.GetMtimeNs() != 123456789 {
+		t.Errorf("new name mtime = %d.%09d, want 2.123456789", attrs.GetMtime(), attrs.GetMtimeNs())
 	}
 	if created.GetAttributes().GetFileMode() != 0o600 || len(created.GetChunks()) != 1 || string(created.GetContent()) != "inline" {
 		t.Fatalf("new name has mode %o, %d chunks and content %q, want the stored 600, 1 and \"inline\"", created.GetAttributes().GetFileMode(), len(created.GetChunks()), created.GetContent())
