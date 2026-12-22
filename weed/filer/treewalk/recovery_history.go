@@ -144,8 +144,9 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 		}
 	})
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DataLoss {
-			return nil, fmt.Errorf("%w: %v", ErrIncompleteRecoveryHistory, err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			status.Code(err) == codes.DataLoss || status.Code(err) == codes.Unavailable {
+			return nil, fmt.Errorf("%w: read metadata history: %w", ErrIncompleteRecoveryHistory, err)
 		}
 		return nil, err
 	}

@@ -45,6 +45,8 @@ type Filer struct {
 	Listed     func(dir string, name string)
 	// Fail, if set, can refuse a listing of dir with an error.
 	Fail func(dir string) error
+	// FailSubscribe, if set, can interrupt a metadata-history stream.
+	FailSubscribe error
 	// Skew is how far the filer's clock runs ahead of the test's.
 	Skew time.Duration
 
@@ -376,6 +378,9 @@ func (f *Filer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.Se
 }
 
 func (f *Filer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	if f.FailSubscribe != nil {
+		return f.FailSubscribe
+	}
 	cursor := req.SinceNs
 	for {
 		f.mu.Lock()

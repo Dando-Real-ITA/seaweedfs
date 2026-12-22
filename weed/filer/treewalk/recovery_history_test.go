@@ -10,6 +10,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk/treewalktest"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestReadRecoveryHistorySeparatesMutationAndDeliveryTimeAndTracksRenameSides(t *testing.T) {
@@ -97,4 +99,23 @@ func TestReadRecoveryHistoryRequiresProvableCoverage(t *testing.T) {
 			t.Fatalf("invalid range error = %v, want argument error", err)
 		}
 	})
+}
+
+func TestReadRecoveryHistoryTreatsPeerInterruptionAsIncomplete(t *testing.T) {
+	f := treewalktest.NewFiler()
+	now := time.Now()
+	f.DeletionRetentionNs = int64(72 * time.Hour)
+	f.RecoveryHistoryStartNs = now.Add(-time.Hour).UnixNano()
+	f.Put(util.FullPath(filer.SystemLogDir+"/"+now.Format("2006-01-02")+"/"+now.Format("15-04")+".00000001"), 1, 0)
+	f.Put("/data/file", 1, 0)
+	f.FailSubscribe = status.Error(codes.Unavailable, "remote filer restarted")
+	client := treewalktest.Serve(t, f)
+	sinceNs := now.Truncate(time.Minute).UnixNano()
+	untilNs := f.LastTs()
+
+	_, err := ReadRecoveryHistory(context.Background(), client, "recovery-test", "/data",
+		sinceNs, untilNs, 10)
+	if !errors.Is(err, ErrIncompleteRecoveryHistory) || status.Code(err) != codes.Unavailable {
+		t.Fatalf("error = %v, want incomplete history wrapping unavailable peer error", err)
+	}
 }
