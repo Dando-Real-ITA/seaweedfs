@@ -66,18 +66,22 @@ func TestRecoveryVolumeChunkedManifestDisposableCluster(t *testing.T) {
 	runPitrShellCommand(t, env, "volume.vacuum.disable")
 	runPitrShellCommand(t, env, "fs.mkdir", "/data")
 	runPitrShellCommand(t, env, "fs.mkdir", "/recovery")
+	runPitrShellCommand(t, env, "fs.mkdir", "/recovery/regular")
+	runPitrShellCommand(t, env, "fs.mkdir", "/recovery/sorted")
 
 	layouts := []*recoveryVolumeManifestLayout{
-		{collection: "regular", source: "/data/manifest.txt", destination: "/recovery/manifest.txt"},
+		{collection: "regular", source: "/data/regular/manifest.txt", destination: "/recovery/regular/manifest.txt"},
+		{collection: "sorted", source: "/data/sorted/manifest.txt", destination: "/recovery/sorted/manifest.txt"},
 	}
 	var assignedVolumeIDs []uint32
 	for _, layout := range layouts {
+		runPitrShellCommand(t, env, "fs.mkdir", "/data/"+layout.collection)
 		layout.first = []byte("first volume-manifest child\n")
 		layout.second = []byte("second child with distinct bytes\n")
 		layout.content = append(bytes.Clone(layout.first), layout.second...)
 		var firstVolumeID, secondVolumeID, manifestVolumeID uint32
-		layout.firstID, firstVolumeID = uploadRecoveryManifestNeedle(t, ctx, cluster, "first-child", layout.first, false)
-		layout.secondID, secondVolumeID = uploadRecoveryManifestNeedle(t, ctx, cluster, "second-child", layout.second, false)
+		layout.firstID, firstVolumeID = uploadRecoveryManifestNeedle(t, ctx, cluster, layout.collection, "first-child", layout.first, false)
+		layout.secondID, secondVolumeID = uploadRecoveryManifestNeedle(t, ctx, cluster, layout.collection, "second-child", layout.second, false)
 		manifestData, err := (&operation.ChunkManifest{
 			Name: filepath.Base(layout.source),
 			Mime: "text/plain",
@@ -91,7 +95,7 @@ func TestRecoveryVolumeChunkedManifestDisposableCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 		layout.manifest = manifestData
-		layout.manifestID, manifestVolumeID = uploadRecoveryManifestNeedle(t, ctx, cluster, filepath.Base(layout.source), manifestData, true)
+		layout.manifestID, manifestVolumeID = uploadRecoveryManifestNeedle(t, ctx, cluster, layout.collection, filepath.Base(layout.source), manifestData, true)
 		layout.volumeIDs = []uint32{firstVolumeID, secondVolumeID, manifestVolumeID}
 		assignedVolumeIDs = append(assignedVolumeIDs, layout.volumeIDs...)
 		createRecoveryManifestEntry(t, env, layout.source, layout.manifestID, uint64(len(layout.content)))
@@ -117,6 +121,7 @@ func TestRecoveryVolumeChunkedManifestDisposableCluster(t *testing.T) {
 			waitForRecoveryChunkDeleted(t, ctx, "http://"+cluster.address(cluster.volumes[0].port)+"/"+fileID)
 		}
 	}
+	runPitrShellCommand(t, env, "volume.mark", "-collection", "sorted", "-readonly")
 
 	select {
 	case <-ctx.Done():
@@ -133,6 +138,18 @@ func TestRecoveryVolumeChunkedManifestDisposableCluster(t *testing.T) {
 	if err := cluster.restartVolume(); err != nil {
 		t.Fatalf("restart volume server before vacuum: %v", err)
 	}
+	for _, layout := range layouts {
+		for _, volumeID := range layout.volumeIDs {
+			extension := ".idx"
+			if layout.collection == "sorted" {
+				extension = ".sdx"
+			}
+			indexPath := filepath.Join(cluster.volumeDir(cluster.volumes[0]), fmt.Sprintf("%s_%d%s", layout.collection, volumeID, extension))
+			if _, err := os.Stat(indexPath); err != nil {
+				t.Fatalf("%s volume %d did not load its %s index: %v", layout.collection, volumeID, extension, err)
+			}
+		}
+	}
 	beforeVacuum := recoveryCompactionRevisions(t, cluster, retainedNeedles)
 	runPitrShellCommand(t, env, "volume.vacuum", "-garbageThreshold=0", "-volumeId", volumeIDs)
 	for volumeID, revision := range recoveryCompactionRevisions(t, cluster, retainedNeedles) {
@@ -147,8 +164,11 @@ func TestRecoveryVolumeChunkedManifestDisposableCluster(t *testing.T) {
 		t.Fatalf("restart volume server after vacuum: %v", err)
 	}
 	for _, layout := range layouts {
-		assertRecoveryVolumeManifestRetained(t, cluster, layout.manifestID, layout.manifest,
-			layout.firstID, layout.first, layout.secondID, layout.second)
+		// Sorted indexes omit tombstones from .sdx; recovery below must exercise the .idx fallback.
+		if layout.collection != "sorted" {
+			assertRecoveryVolumeManifestRetained(t, cluster, layout.manifestID, layout.manifest,
+				layout.firstID, layout.first, layout.secondID, layout.second)
+		}
 	}
 
 	list := listRecoveryEvents(t, env, "/data", since, until)
@@ -199,7 +219,7 @@ func TestRecoveryVolumeChunkedManifestDisposableCluster(t *testing.T) {
 	}
 	runPitrShellCommand(t, env, "fs.pitr.apply", "-plan", planFile, "-to", "/recovery/pitr")
 	for _, layout := range layouts {
-		assertPitrFile(t, cluster, "/recovery/pitr/"+filepath.Base(layout.source), string(layout.content))
+		assertPitrFile(t, cluster, "/recovery/pitr"+strings.TrimPrefix(layout.source, "/data"), string(layout.content))
 	}
 
 	select {
@@ -232,11 +252,11 @@ func TestRecoveryVolumeChunkedManifestDisposableCluster(t *testing.T) {
 	}
 }
 
-func uploadRecoveryManifestNeedle(t *testing.T, ctx context.Context, cluster *pitrIntegrationCluster, name string, data []byte, volumeManifest bool) (string, uint32) {
+func uploadRecoveryManifestNeedle(t *testing.T, ctx context.Context, cluster *pitrIntegrationCluster, collection, name string, data []byte, volumeManifest bool) (string, uint32) {
 	t.Helper()
 	assign, err := operation.Assign(ctx, func(context.Context) pb.ServerAddress {
 		return pb.ServerAddress(cluster.address(cluster.masterPort))
-	}, grpc.WithTransportCredentials(insecure.NewCredentials()), &operation.VolumeAssignRequest{Count: 1})
+	}, grpc.WithTransportCredentials(insecure.NewCredentials()), &operation.VolumeAssignRequest{Count: 1, Collection: collection})
 	if err != nil {
 		t.Fatalf("assign volume for %s: %v", name, err)
 	}

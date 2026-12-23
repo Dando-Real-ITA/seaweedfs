@@ -399,13 +399,19 @@ func (c *commandFsVerify) uploadRestoredBytesWithAuthAvoidFlags(ctx context.Cont
 		return "", "", err
 	}
 	url := fmt.Sprintf("http://%s/%s", c.env.AdjustedUrl(assign.Location), assign.FileId)
-	if volumeManifest {
+	if volumeManifest || !gzipped {
 		parsed, err := neturl.Parse(url)
 		if err != nil {
 			return "", "", fmt.Errorf("parse assigned volume URL: %w", err)
 		}
 		query := parsed.Query()
-		query.Set("cm", "true")
+		if volumeManifest {
+			query.Set("cm", "true")
+		}
+		if !gzipped {
+			// The volume server otherwise may auto-compress this plain payload by MIME type.
+			query.Set("type", "replicate")
+		}
 		parsed.RawQuery = query.Encode()
 		url = parsed.String()
 	}
