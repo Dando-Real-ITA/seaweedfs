@@ -30,7 +30,11 @@ func (wfs *WFS) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFile
 // stopped following are final whatever their message says, and the path or
 // cause they name can contain "transport".
 func isRetryableFilerCall(err error) bool {
-	return !filer_pb.IsFilerVerdict(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+	return !isFilerCallVerdict(err) && !endsFollowAttempt(err) && util.IsTransientError(err)
+}
+
+func isFilerCallVerdict(err error) bool {
+	return filer_pb.IsFilerVerdict(err) || status.Code(err) == codes.FailedPrecondition
 }
 
 // endsFollowAttempt reports a metadata follow its consumer ended, for good or
@@ -87,7 +91,7 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 				// later filer's transport error cannot replace it and turn it
 				// into a retry. A consumer that stopped following, or asked to
 				// resubscribe, is done with this attempt on every filer.
-				if filer_pb.IsFilerVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) || endsFollowAttempt(err) {
+				if isFilerCallVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) || endsFollowAttempt(err) {
 					atomic.StoreInt32(&wfs.option.filerIndex, answered)
 					return err
 				}

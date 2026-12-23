@@ -254,6 +254,8 @@ func TestIsRetryableFilerCall(t *testing.T) {
 			Error:     "assign volume: read only: /buckets/b/ (e.g. bucket over quota)",
 			ErrorCode: filer_pb.FilerError_READ_ONLY,
 		})), false},
+		{"failed precondition with transient-looking path", status.Error(codes.FailedPrecondition, "precondition failed: /vendor/InternalErrorEnum/InternalError.php"), false},
+		{"wrapped failed precondition", fmt.Errorf("update: %w", status.Error(codes.FailedPrecondition, "precondition failed: /transport/f")), false},
 		{"filer unavailable", status.Error(codes.Unavailable, "connection refused"), true},
 		{"transport failure text", errors.New("assign volume: transport is closing"), true},
 		{"not transient", errors.New("mismatching cookie"), false},

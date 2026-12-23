@@ -67,7 +67,7 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 	}
 	if clauses := req.GetCondition().GetClauses(); len(clauses) > 0 && !proto.Equal(clauses[0].GetExpectedEntry(), s.entry) {
 		s.conflicts++
-		return nil, status.Error(codes.FailedPrecondition, "entry changed")
+		return nil, status.Errorf(codes.FailedPrecondition, "precondition failed: %s/%s", req.Directory, req.Entry.Name)
 	}
 	s.entry = proto.Clone(req.Entry).(*filer_pb.Entry)
 	if s.afterCommit != nil {
@@ -82,6 +82,40 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 		return nil, status.Error(codes.Unavailable, "answer lost")
 	}
 	return &filer_pb.UpdateEntryResponse{LogTsNs: 2000}, nil
+}
+
+func TestChownHardLinkReplaysConflictWithInternalErrorInPath(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	cached := attributeAppendEntry(1)
+	cached.Name = "InternalError.php"
+	cached.HardLinkId = []byte("shared")
+	cached.HardLinkCounter = 5
+	stored := proto.Clone(cached).(*filer_pb.Entry)
+	stored.Attributes.FileMode = 0600
+	fake := &attributeCASFiler{entry: stored}
+	startFakeFiler(t, wfs, fake)
+	path := util.FullPath("/dir/InternalError.php")
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	wfs.inodeToPath.Lookup(path, 1, false, true, 42, true)
+	wfs.inodeToPath.Lookup("/other/InternalError.php", 1, false, true, 42, true)
+	wfs.inodeToPath.MarkChildrenCached("/dir")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", cached), 1); err != nil {
+		t.Fatal(err)
+	}
+	in := &fuse.SetAttrIn{}
+	in.NodeId = 42
+	in.Valid, in.Owner.Uid, in.Owner.Gid = fuse.FATTR_UID|fuse.FATTR_GID, 0, 0
+	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("chown: %v", code)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.updates != 2 || fake.conflicts != 1 {
+		t.Fatalf("updates=%d conflicts=%d, want 2 and 1", fake.updates, fake.conflicts)
+	}
+	if fake.entry.Attributes.Uid != 0 || fake.entry.Attributes.Gid != 0 || fake.entry.Attributes.FileMode != 0600 || fake.entry.HardLinkCounter != 5 {
+		t.Fatalf("unexpected stored entry: %v", fake.entry)
+	}
 }
 
 func TestAttributeOnlyConflictOutcomes(t *testing.T) {
@@ -860,6 +894,7 @@ func TestAttributeRetryReadsOwnerFiler(t *testing.T) {
 	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", stale), 1); err != nil {
 		t.Fatal(err)
 	}
+
 	in := &fuse.SetAttrIn{}
 	in.NodeId = 42
 	in.Valid, in.Mode = fuse.FATTR_MODE, 0600
