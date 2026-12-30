@@ -45,14 +45,17 @@ func TestDeletedFileRecoveryDisposableCluster(t *testing.T) {
 		runPitrShellCommand(t, env, "fs.mkdir", directory)
 	}
 	runPitrShellCommand(t, env, "s3.bucket.create", "-name", "recovery-versioned")
+	runPitrShellCommand(t, env, "s3.bucket.create", "-name", "recovery-suspended")
 	runPitrShellCommand(t, env, "s3.bucket.create", "-name", "recovery-eligible")
 	bucketsRoot := pitrBucketsRoot(t, env)
 	versionedPath := bucketsRoot + "/recovery-versioned/object.txt"
+	suspendedPath := bucketsRoot + "/recovery-suspended/object.txt"
 	eligiblePath := bucketsRoot + "/recovery-eligible/object.txt"
 
 	putPitrFile(t, cluster, "/data/deleted.txt", []byte("deleted original"))
 	putPitrFile(t, cluster, "/data/overwritten.txt", []byte("overwritten original"))
 	putPitrFile(t, cluster, versionedPath, []byte("versioned original"))
+	putPitrFile(t, cluster, suspendedPath, []byte("suspended original"))
 	putPitrFile(t, cluster, eligiblePath, []byte("eligible original"))
 	deletedEntry := lookupPitrEntry(t, env, "/data/deleted.txt")
 	overwrittenEntry := lookupPitrEntry(t, env, "/data/overwritten.txt")
@@ -64,6 +67,7 @@ func TestDeletedFileRecoveryDisposableCluster(t *testing.T) {
 	deletePitrFile(t, cluster, "/data/deleted.txt")
 	putPitrFile(t, cluster, "/data/overwritten.txt", []byte("live replacement"))
 	deletePitrFile(t, cluster, versionedPath)
+	deletePitrFile(t, cluster, suspendedPath)
 	deletePitrFile(t, cluster, eligiblePath)
 	until := time.Now().UTC().Format(time.RFC3339Nano)
 
@@ -140,34 +144,48 @@ func TestDeletedFileRecoveryDisposableCluster(t *testing.T) {
 
 	bucketList := listRecoveryEvents(t, env, bucketsRoot, since, until)
 	versionedEvent := recoveryEventFor(t, bucketList, versionedPath, "delete")
+	suspendedEvent := recoveryEventFor(t, bucketList, suspendedPath, "delete")
 	eligibleEvent := recoveryEventFor(t, bucketList, eligiblePath, "delete")
 	runPitrShellCommand(t, env, "s3.bucket.versioning", "-name", "recovery-versioned", "-enable")
-	if output, err := runPitrShellCommandResult(env, "fs.recovery.list",
-		"-path", versionedPath, "-since", since, "-until", until); err == nil || !strings.Contains(err.Error(), "versioning is enabled") {
-		t.Fatalf("recovery list did not refuse the versioned bucket: %v\n%s", err, output)
-	}
-	for _, tc := range []struct {
-		event, destination, role string
+	// Suspended is only reachable after versioning has been enabled at least once.
+	runPitrShellCommand(t, env, "s3.bucket.versioning", "-name", "recovery-suspended", "-enable")
+	runPitrShellCommand(t, env, "s3.bucket.versioning", "-name", "recovery-suspended", "-suspend")
+	excluded := []struct {
+		bucket, path, event, reason string
 	}{
-		{versionedEvent, "/recovery/versioned.txt", "source"},
-		{eligibleEvent, bucketsRoot + "/recovery-versioned/restored.txt", "destination"},
-	} {
-		if output, err := runPitrShellCommandResult(env, "fs.recovery.restore",
-			"-path", bucketsRoot, "-since", since, "-until", until, "-event", tc.event, "-to", tc.destination); err == nil ||
-			!strings.Contains(err.Error(), "recovery "+tc.role+" bucket") || !strings.Contains(err.Error(), "versioning is enabled") {
-			t.Fatalf("recovery restore did not refuse a versioned %s: %v\n%s", tc.role, err, output)
+		{"recovery-versioned", versionedPath, versionedEvent, "versioning is enabled"},
+		{"recovery-suspended", suspendedPath, suspendedEvent, "versioning is suspended"},
+	}
+	for _, bucket := range excluded {
+		if output, err := runPitrShellCommandResult(env, "fs.recovery.list",
+			"-path", bucket.path, "-since", since, "-until", until); err == nil || !strings.Contains(err.Error(), bucket.reason) {
+			t.Fatalf("recovery list did not refuse bucket %s: %v\n%s", bucket.bucket, err, output)
 		}
-		assertPitrStatus(t, cluster, tc.destination, http.StatusNotFound)
+		for _, tc := range []struct {
+			event, destination, role string
+		}{
+			{bucket.event, "/recovery/" + bucket.bucket + ".txt", "source"},
+			{eligibleEvent, bucketsRoot + "/" + bucket.bucket + "/restored.txt", "destination"},
+		} {
+			if output, err := runPitrShellCommandResult(env, "fs.recovery.restore",
+				"-path", bucketsRoot, "-since", since, "-until", until, "-event", tc.event, "-to", tc.destination); err == nil ||
+				!strings.Contains(err.Error(), "recovery "+tc.role+" bucket") || !strings.Contains(err.Error(), bucket.reason) {
+				t.Fatalf("recovery restore did not refuse %s %s: %v\n%s", bucket.bucket, tc.role, err, output)
+			}
+			assertPitrStatus(t, cluster, tc.destination, http.StatusNotFound)
+		}
 	}
 	mixed := listRecoveryEvents(t, env, bucketsRoot, since, until)
 	recoveryEventFor(t, mixed, eligiblePath, "delete")
-	for _, event := range mixed.Events {
-		if event.Source == versionedPath {
-			t.Fatalf("mixed-scope recovery list included versioned object: %+v", event)
+	for _, bucket := range excluded {
+		for _, event := range mixed.Events {
+			if event.Source == bucket.path {
+				t.Fatalf("mixed-scope recovery list included excluded object: %+v", event)
+			}
 		}
-	}
-	if !pitrHasSkippedBucket(mixed.SkippedBuckets, "recovery-versioned") {
-		t.Fatalf("mixed-scope recovery list did not report excluded bucket: %+v", mixed.SkippedBuckets)
+		if !pitrHasSkippedBucket(mixed.SkippedBuckets, bucket.bucket) {
+			t.Fatalf("mixed-scope recovery list did not report excluded bucket %s: %+v", bucket.bucket, mixed.SkippedBuckets)
+		}
 	}
 	runPitrShellCommand(t, env, "fs.recovery.restore",
 		"-path", bucketsRoot, "-since", since, "-until", until, "-event", eligibleEvent, "-to", "/recovery/eligible.txt")
