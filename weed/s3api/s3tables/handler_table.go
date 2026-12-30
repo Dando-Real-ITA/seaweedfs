@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -107,6 +108,11 @@ func (h *S3TablesHandler) handleCreateTable(w http.ResponseWriter, r *http.Reque
 		}
 		// only a caller who may read the existing table gets it back
 		readable, readErr := h.mayReadTable(r, filerClient, existing, bucketName, namespaceName, tableName, existingMetadata.OwnerAccountID)
+		if errors.Is(readErr, filer_pb.ErrNotFound) {
+			// the namespace went with its bucket since the caller was authorized
+			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchNamespace, fmt.Sprintf("namespace %s not found", namespaceName))
+			return readErr
+		}
 		if readErr != nil {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to check table")
 			return readErr
@@ -539,7 +545,7 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 		// Fetch bucket metadata to use correct owner for bucket policy evaluation
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket metadata: %v", err)
+			return fmt.Errorf("failed to fetch bucket metadata: %w", err)
 		}
 		if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
 			if err := json.Unmarshal(data, &bucketMetadata); err != nil {
@@ -566,6 +572,11 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 		return nil
 	})
 
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		// the table went with its bucket between the two reads
+		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, fmt.Sprintf("table %s not found", tableName))
+		return nil, err
+	}
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to fetch policies: %v", err))
 		return nil, err
@@ -579,6 +590,7 @@ func (h *S3TablesHandler) getTable(w http.ResponseWriter, r *http.Request, filer
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        namespace,
@@ -725,6 +737,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 				bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 					TrustedIssuers:   h.trustedIssuers(r),
 					Subject:          callerSubject(r),
+					PrincipalArn:     callerPrincipalArn(r),
 					IsLocalAccountID: h.localAccountIDs,
 					TableBucketName:  bucketName,
 					Namespace:        namespaceName,
@@ -781,6 +794,7 @@ func (h *S3TablesHandler) handleListTables(w http.ResponseWriter, r *http.Reques
 			if !CheckPermissionWithContext("ListTables", accountID, bucketMeta.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 				TrustedIssuers:   h.trustedIssuers(r),
 				Subject:          callerSubject(r),
+				PrincipalArn:     callerPrincipalArn(r),
 				IsLocalAccountID: h.localAccountIDs,
 				TableBucketName:  bucketName,
 				TableBucketTags:  bucketTags,
@@ -1128,6 +1142,7 @@ func (h *S3TablesHandler) deleteTable(w http.ResponseWriter, r *http.Request, fi
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        namespaceName,
@@ -1556,6 +1571,7 @@ func (h *S3TablesHandler) canReadEntry(readOp, principal, tableOwner, bucketOwne
 	ctx := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespace,
@@ -1760,6 +1776,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        srcNamespace,
@@ -1831,6 +1848,7 @@ func (h *S3TablesHandler) renameCatalogEntry(w http.ResponseWriter, r *http.Requ
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        destNamespace,
@@ -2155,7 +2173,7 @@ type updateTableTarget struct {
 // and the policies governing it, and checks the caller may update it, writing
 // the error response itself. Credential vending asks the same question without
 // updating anything, so it runs this gate through Manager.AuthorizeUpdateTable.
-func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, req *UpdateTableRequest) (*updateTableTarget, error) {
+func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, req *UpdateTableRequest, operation string) (*updateTableTarget, error) {
 	if req.TableBucketARN == "" || len(req.Namespace) == 0 || req.Name == "" {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "tableBucketARN, namespace, and name are required")
 		return nil, fmt.Errorf("missing required parameters")
@@ -2249,11 +2267,12 @@ func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Re
 	principal := h.getAccountID(r)
 	identityActions := getIdentityActions(r)
 
-	allowed := CheckTableOrBucketPermission("UpdateTable", principal,
+	allowed := CheckTableOrBucketPermission(operation, principal,
 		metadata.OwnerAccountID, tablePolicy, tableARN,
 		bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 			TrustedIssuers:   h.trustedIssuers(r),
 			Subject:          callerSubject(r),
+			PrincipalArn:     callerPrincipalArn(r),
 			IsLocalAccountID: h.localAccountIDs,
 			TableBucketName:  bucketName,
 			Namespace:        namespaceName,
@@ -2272,7 +2291,7 @@ func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Re
 		} else {
 			h.writeError(w, http.StatusNotFound, ErrCodeNoSuchTable, "table not found")
 		}
-		return nil, NewAuthError("UpdateTable", principal, "not authorized to update table")
+		return nil, NewAuthError(operation, principal, "not authorized to update table")
 	}
 
 	// After authorization, so a caller who may not update the table learns
@@ -2293,22 +2312,34 @@ func (h *S3TablesHandler) authorizeUpdateTable(w http.ResponseWriter, r *http.Re
 	}, nil
 }
 
-// handleUpdateTable updates table metadata. On a table with row ingestion
-// enabled it runs inside the closing handshake.
-func (h *S3TablesHandler) handleUpdateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
+// handleUpdateTable updates table metadata, for UpdateTable and for
+// UpdateTableMetadataLocation. On a table with row ingestion enabled it runs
+// inside the closing handshake.
+func (h *S3TablesHandler) handleUpdateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, operation string) error {
 	return h.withIngestFence(w, r, filerClient, false, func(w http.ResponseWriter, r *http.Request) error {
-		return h.updateTable(w, r, filerClient)
+		return h.updateTable(w, r, filerClient, operation)
 	})
 }
 
-func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
+func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, filerClient FilerClient, operation string) error {
 	var req UpdateTableRequest
 	if err := h.readRequestBody(r, &req); err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
+	newLocation := operation == "UpdateTableMetadataLocation"
+	if newLocation {
+		if req.VersionToken == "" || req.MetadataLocation == "" {
+			err := errors.New("versionToken and metadataLocation are required")
+			h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+			return err
+		}
+		// the caller names a file it wrote; nothing else is taken from it
+		req = UpdateTableRequest{TableBucketARN: req.TableBucketARN, Namespace: req.Namespace, Name: req.Name,
+			VersionToken: req.VersionToken, MetadataLocation: req.MetadataLocation}
+	}
 
-	target, err := h.authorizeUpdateTable(w, r, filerClient, &req)
+	target, err := h.authorizeUpdateTable(w, r, filerClient, &req, operation)
 	if err != nil {
 		return err
 	}
@@ -2318,6 +2349,17 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	if req.VersionToken != "" && req.VersionToken != metadata.VersionToken {
 		h.writeError(w, http.StatusConflict, ErrCodeConflict, "Version token mismatch")
 		return ErrVersionTokenMismatch
+	}
+
+	if newLocation {
+		tableUUID, err := h.checkMetadataFile(w, r, target, req.MetadataLocation)
+		if err != nil {
+			return err
+		}
+		// loads would serve a stored copy in place of the new file
+		req.ClearFullMetadata = true
+		req.Metadata = &TableMetadata{Iceberg: &IcebergMetadata{TableUUID: tableUUID}}
+		req.MetadataVersion = metadata.MetadataVersion + 1
 	}
 
 	// Update metadata
@@ -2425,11 +2467,67 @@ func (h *S3TablesHandler) updateTable(w http.ResponseWriter, r *http.Request, fi
 	}
 
 	h.writeJSON(w, http.StatusOK, &UpdateTableResponse{
+		Name:             target.tableName,
+		Namespace:        expandNamespace(target.namespaceName),
 		TableARN:         target.tableARN,
 		MetadataLocation: metadata.MetadataLocation,
 		VersionToken:     metadata.VersionToken,
 	})
 	return nil
+}
+
+// checkMetadataFile reads the file an UpdateTableMetadataLocation names and
+// returns its table UUID, writing the error response itself. It has to be
+// metadata of this table, in the table's metadata directory. A table that
+// serves no metadata yet, neither a file nor a stored copy, takes the UUID of
+// its first file, which its writer generates.
+func (h *S3TablesHandler) checkMetadataFile(w http.ResponseWriter, r *http.Request, target *updateTableTarget, metadataLocation string) (string, error) {
+	invalid := func(err error) (string, error) {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return "", err
+	}
+	current := target.metadata
+	if IsCatalogOnlyFormat(current.Format) {
+		return invalid(fmt.Errorf("table %s is a %s table, not an Iceberg table", target.tableName, current.Format))
+	}
+	location := TableLocation(GetTableResponse{MetadataLocation: current.MetadataLocation, WarehouseLocation: current.WarehouseLocation},
+		target.bucketName, []string{target.namespaceName}, target.tableName)
+	name, ok := strings.CutPrefix(metadataLocation, location+"/metadata/")
+	if !ok || strings.Contains(name, "/") || !strings.HasSuffix(name, ".metadata.json") {
+		return invalid(fmt.Errorf("metadataLocation must name a metadata file in %s/metadata/", location))
+	}
+	if h.readMetadata == nil {
+		err := errors.New("metadata files cannot be read here")
+		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, err.Error())
+		return "", err
+	}
+	data, err := h.readMetadata(r.Context(), target.bucketName, metadataLocation)
+	if err != nil {
+		glog.V(1).Infof("S3Tables: read %s: %v", metadataLocation, err)
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return invalid(fmt.Errorf("cannot read metadata at %s", metadataLocation))
+		}
+		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to read metadata at %s", metadataLocation))
+		return "", err
+	}
+	metadata, err := table.ParseMetadataBytes(data)
+	if err != nil {
+		return invalid(fmt.Errorf("invalid metadata at %s: %w", metadataLocation, err))
+	}
+	if got := strings.TrimSuffix(metadata.Location(), "/"); got != location {
+		return invalid(fmt.Errorf("the metadata's location %s is not %s", got, location))
+	}
+	if metadata.TableUUID() == uuid.Nil {
+		return invalid(fmt.Errorf("the metadata at %s has no table-uuid", metadataLocation))
+	}
+	tableUUID := metadata.TableUUID().String()
+	if current.MetadataLocation != "" || (current.Metadata != nil && len(current.Metadata.FullMetadata) > 0) {
+		recorded := RecordTableUUID(&filer_pb.Entry{Extended: map[string][]byte{ExtendedKeyMetadata: target.storedMetadata}})
+		if recorded != "" && !SameTableUUID(recorded, tableUUID) {
+			return invalid(fmt.Errorf("the metadata is of table %s, not %s", tableUUID, recorded))
+		}
+	}
+	return tableUUID, nil
 }
 
 // createTableTarget is the namespace a create or register resolved to, once the
@@ -2504,10 +2602,17 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		// namespace, a missing bucket leaves nothing to authorize against.
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			if !namespaceExists && errors.Is(err, filer_pb.ErrNotFound) {
-				return nil
+			if !errors.Is(err, filer_pb.ErrNotFound) {
+				return fmt.Errorf("failed to fetch bucket metadata: %w", err)
 			}
-			return fmt.Errorf("failed to fetch bucket metadata: %v", err)
+			if namespaceExists {
+				// it went with its bucket between the two reads
+				namespaceExists, namespacePolicy = false, ""
+				if !allowMissingNamespace {
+					namespaceErr = err
+				}
+			}
+			return nil
 		}
 		// The bucket's owner is the one its policy is evaluated for.
 		if data, err := extendedAttr(bucket, ExtendedKeyMetadata); err == nil {
@@ -2544,6 +2649,7 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 	policyContext := &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		PrincipalArn:     callerPrincipalArn(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,

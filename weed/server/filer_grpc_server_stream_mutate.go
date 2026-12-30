@@ -13,7 +13,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // streamMutateConcurrency bounds the number of in-flight mutations processed
@@ -70,19 +72,50 @@ func (fs *FilerServer) StreamMutateEntry(stream grpc.BidiStreamingServer[filer_p
 		return sendErr
 	}
 
+	// Requests are received apart from the loop below, which has to end the
+	// stream of a client that sends nothing when the filer stops.
+	requests := make(chan *filer_pb.StreamMutateEntryRequest)
+	receiveErr := make(chan error, 1)
+	ended := make(chan struct{})
+	defer close(ended)
+	go func() {
+		for {
+			req, err := stream.Recv()
+			if err != nil {
+				receiveErr <- err
+				return
+			}
+			select {
+			case requests <- req:
+			case <-ended:
+				return
+			}
+		}
+	}()
+	var stopping <-chan struct{}
+	if fs.subscriptionsStopped != nil {
+		stopping = fs.subscriptionsStopped.Done()
+	}
+
 	for {
 		if e := getSendErr(); e != nil {
 			wg.Wait()
 			return e
 		}
-		req, err := stream.Recv()
-		if err == io.EOF {
+		var req *filer_pb.StreamMutateEntryRequest
+		select {
+		case req = <-requests:
+		case err := <-receiveErr:
 			wg.Wait()
-			return getSendErr()
-		}
-		if err != nil {
-			wg.Wait()
+			if err == io.EOF {
+				return getSendErr()
+			}
 			return err
+		case <-stopping:
+			// Everything taken so far is answered first. The client sends
+			// what is left without an answer to another filer.
+			wg.Wait()
+			return status.Error(codes.Unavailable, "filer is shutting down")
 		}
 
 		primary, secondary, kind := classifyMutation(req)
@@ -110,7 +143,7 @@ func (fs *FilerServer) handleStreamMutateRequest(ss *syncStream, req *filer_pb.S
 	switch r := req.Request.(type) {
 
 	case *filer_pb.StreamMutateEntryRequest_CreateRequest:
-		resp, createErr := fs.CreateEntry(ss.stream.Context(), r.CreateRequest)
+		resp, createErr := callAtBucketOwner(fs, ss.stream.Context(), "CreateEntry", r.CreateRequest, fs.CreateEntry)
 		if createErr != nil {
 			resp = &filer_pb.CreateEntryResponse{Error: createErr.Error()}
 		}
@@ -126,7 +159,7 @@ func (fs *FilerServer) handleStreamMutateRequest(ss *syncStream, req *filer_pb.S
 		return ss.Send(out)
 
 	case *filer_pb.StreamMutateEntryRequest_UpdateRequest:
-		resp, updateErr := fs.UpdateEntry(ss.stream.Context(), r.UpdateRequest)
+		resp, updateErr := callAtBucketOwner(fs, ss.stream.Context(), "UpdateEntry", r.UpdateRequest, fs.UpdateEntry)
 		if updateErr != nil {
 			resp = &filer_pb.UpdateEntryResponse{}
 		}
@@ -142,7 +175,7 @@ func (fs *FilerServer) handleStreamMutateRequest(ss *syncStream, req *filer_pb.S
 		return ss.Send(out)
 
 	case *filer_pb.StreamMutateEntryRequest_DeleteRequest:
-		resp, deleteErr := fs.DeleteEntry(ss.stream.Context(), r.DeleteRequest)
+		resp, deleteErr := callAtBucketOwner(fs, ss.stream.Context(), "DeleteEntry", r.DeleteRequest, fs.DeleteEntry)
 		if deleteErr != nil {
 			resp = &filer_pb.DeleteEntryResponse{Error: deleteErr.Error()}
 		}
@@ -183,7 +216,9 @@ func (fs *FilerServer) handleStreamMutateRename(
 	req *filer_pb.StreamRenameEntryRequest,
 ) error {
 	proxy := &renameStreamProxy{parent: parent, requestId: requestId}
-	renameErr := fs.StreamRenameEntry(req, proxy)
+	renameErr := fs.streamAtBucketOwner(req, proxy, filer_pb.SeaweedFiler_StreamRenameEntry_FullMethodName, func() error {
+		return fs.StreamRenameEntry(req, proxy)
+	})
 	// Always send a final is_last=true to signal rename completion.
 	finalResp := &filer_pb.StreamMutateEntryResponse{
 		RequestId: requestId,

@@ -163,6 +163,8 @@ type PolicyContext struct {
 	// be re-anchored; a nil predicate exempts nothing beyond the built-in
 	// reserved, ARN, and scoped-id checks.
 	IsLocalAccountID func(string) bool
+	// PrincipalArn is the caller's ARN. A policy that names it names the caller.
+	PrincipalArn string
 	// Subject is the caller's OIDC subject, matched against subject patterns
 	// written before issuer scoping once it is shown to hash to the principal.
 	Subject string
@@ -296,7 +298,8 @@ func ConditionValue(operator string, v interface{}) bool {
 func conditionValueReadable(base string, item interface{}) bool {
 	switch base {
 	case "StringEquals", "StringNotEquals", "StringLike", "StringNotLike",
-		"StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase", "ArnEquals", "ArnLike":
+		"StringEqualsIgnoreCase", "StringNotEqualsIgnoreCase",
+		"ArnEquals", "ArnNotEquals", "ArnLike", "ArnNotLike":
 		return true
 	case "NumericEquals", "NumericNotEquals", "NumericLessThan", "NumericLessThanEquals",
 		"NumericGreaterThan", "NumericGreaterThanEquals":
@@ -610,8 +613,24 @@ func matchesDenyCaller(principalSpec interface{}, principal string, ctx *PolicyC
 	return matchCaller(principalSpec, principal, ctx, true)
 }
 
+// namesArn reports whether the principal element holds arn as it is written.
+func namesArn(principalSpec interface{}, arn string) bool {
+	switch p := principalSpec.(type) {
+	case string:
+		return p == arn
+	case []interface{}:
+		return slices.Contains(p, interface{}(arn))
+	case map[string]interface{}:
+		return namesArn(p["AWS"], arn)
+	}
+	return false
+}
+
 func matchCaller(principalSpec interface{}, principal string, ctx *PolicyContext, forDeny bool) bool {
 	if matchPrincipal(principalSpec, principal, forDeny) {
+		return true
+	}
+	if ctx != nil && ctx.PrincipalArn != "" && namesArn(principalSpec, ctx.PrincipalArn) {
 		return true
 	}
 	switch p := principalSpec.(type) {
@@ -806,6 +825,7 @@ func matchesConditionOperator(operator string, conditionValues map[string]interf
 
 // tableConditionKey reports whether getConditionContextValues supplies key.
 func tableConditionKey(key string) bool {
+	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace", "s3tables:tableName", "s3tables:tableBucketName",
 		"s3tables:SSEAlgorithm", "s3tables:KMSKeyArn", "s3tables:StorageClass", "aws:TagKeys":
@@ -820,6 +840,7 @@ func tableConditionKey(key string) bool {
 }
 
 func getConditionContextValues(key string, ctx *PolicyContext) []string {
+	key = policy_engine.CanonicalConditionKey(key)
 	switch key {
 	case "s3tables:namespace":
 		return []string{ctx.Namespace}

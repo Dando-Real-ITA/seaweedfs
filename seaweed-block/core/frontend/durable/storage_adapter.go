@@ -333,6 +333,11 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		snapshot := reporter.CheckpointPersistence()
 		checkpoint = &snapshot
 	}
+	var localWrites *storage.LocalWriteStatus
+	if reporter, ok := b.storage.(interface{ LocalWrites() storage.LocalWriteStatus }); ok {
+		st := reporter.LocalWrites()
+		localWrites = &st
+	}
 	var walHold *storage.WALHoldStatus
 	if reporter, ok := b.storage.(interface{ WALHoldStatus() storage.WALHoldStatus }); ok {
 		st := reporter.WALHoldStatus()
@@ -391,6 +396,7 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		Closed:                closed,
 		WriteProfile:          writeProfile,
 		CheckpointPersistence: checkpoint,
+		LocalWrites:           localWrites,
 		DataSync:              dataSync,
 	}
 }
@@ -876,7 +882,8 @@ func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (wri
 // leaseRunsAtCompletion is asked after an admitted operation took effect and
 // before it is acknowledged: the host may have been suspended, or the operation
 // slow, until another holder had the volume. Its effect here is then uncertain
-// to the guest, which must not be told that it succeeded.
+// to the guest, which must not be told that it succeeded. A named volume's view
+// has no lease (its record binds it), so the check passes for it.
 func (b *StorageBackend) leaseRunsAtCompletion() error {
 	if v, ok := b.view.(frontend.LeaseView); ok && v.LeaseLapsed() {
 		return fmt.Errorf("%w: %w: the lease ended before the operation completed", frontend.ErrStalePrimary, frontend.ErrEffectUncertain)

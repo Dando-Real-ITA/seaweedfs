@@ -1,6 +1,8 @@
 package topology
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -122,4 +124,82 @@ func TestSetVolumeCrowdedNoRaceWithGetWritableVolumeCount(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	close(stop)
 	wg.Wait()
+}
+
+func TestAssignGrowsOnceNoUncrowdedWritableIsLeft(t *testing.T) {
+	volumes := func(sizes ...int) string {
+		var list []string
+		for i, size := range sizes {
+			list = append(list, fmt.Sprintf(`{"id":%d, "size":%d, "replication":"000"}`, i+1, size))
+		}
+		return strings.Join(list, ",")
+	}
+	dc2 := `, "dc2":{"rack1":{"server2":{"volumes":[{"id":9, "size":1000, "replication":"000"}], "limit":10}}}`
+	for _, tc := range []struct {
+		name     string
+		volumes  string
+		limit    int
+		otherDC  string
+		dc       string
+		dataSize uint64
+		want     bool
+	}{
+		{"another volume still has room", volumes(8500, 1000), 10, "", "", 600, false},
+		{"the write crowds the last volume", volumes(8500), 10, "", "", 600, true},
+		{"the write fills the last volume", volumes(8500), 10, "", "", 2000, true},
+		{"the write crowds the last volume in the data center", volumes(8500), 10, dc2, "dc1", 600, true},
+		{"no slot is left for a new volume", volumes(8500), 1, "", "", 600, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := fmt.Sprintf(`{"dc1":{"rack1":{"server1":{"volumes":[%s], "limit":%d}}}%s}`, tc.volumes, tc.limit, tc.otherDC)
+			topo, vl := setupPickTest(t, layout, 10000)
+			option := &VolumeGrowOption{ReplicaPlacement: vl.rp, DataCenter: tc.dc}
+			_, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, tc.dataSize)
+			if err != nil {
+				t.Fatalf("pick: %v", err)
+			}
+			if shouldGrow != tc.want {
+				t.Errorf("shouldGrow = %v, want %v", shouldGrow, tc.want)
+			}
+		})
+	}
+}
+
+// While a grow is pending the assign could not queue another, so it skips the
+// layout and topology scans that decide one.
+func TestAssignAsksNoGrowthWhileOneIsPending(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":8500, "replication":"000"}], "limit":10}}}}`, 10000)
+	vl.AddGrowRequestIfAbsent()
+	option := &VolumeGrowOption{ReplicaPlacement: vl.rp}
+	if _, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, 600); err != nil || shouldGrow {
+		t.Errorf("shouldGrow = %v, err = %v; want false with a grow pending", shouldGrow, err)
+	}
+}
+
+// A write that crowds the last volume asks for growth, but while growth is
+// refused or nobody claims it, the writes after it would each walk the layout
+// and the topology to ask again: a location is looked at once a pulse.
+func TestAssignAsksGrowthOncePerPulse(t *testing.T) {
+	topo, vl := setupPickTest(t, `{"dc1":{"rack1":{"server1":{"volumes":[{"id":1, "size":9100, "replication":"000"}], "limit":10}}}}`, 10000)
+	pick := func(dataCenter string) bool {
+		option := &VolumeGrowOption{ReplicaPlacement: vl.rp, DataCenter: dataCenter}
+		_, _, _, shouldGrow, err := topo.PickForWrite(1, option, vl, 1)
+		if err != nil {
+			t.Fatalf("pick: %v", err)
+		}
+		return shouldGrow
+	}
+	if !pick("") {
+		t.Fatal("the write that crowded the last volume asked for no growth")
+	}
+	if pick("") {
+		t.Error("a write in the same pulse looked again at whether growth can run")
+	}
+	if !pick("dc1") {
+		t.Error("a write that crowded the data center did not ask because a write elsewhere did")
+	}
+	vl.growthChecks[growthLocation{}] = time.Now().Add(-time.Duration(topo.pulse) * time.Second)
+	if !pick("") {
+		t.Error("a write a pulse later did not ask again for the growth nobody claimed")
+	}
 }

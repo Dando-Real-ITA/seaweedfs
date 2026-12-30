@@ -63,6 +63,7 @@ const (
 type syncJobPaths struct {
 	path     util.FullPath
 	newPath  util.FullPath // empty for non-renames
+	links    []string      // the hard links it writes or deletes
 	kind     jobKind
 	dataSize int64
 }
@@ -113,16 +114,19 @@ type MetadataProcessor struct {
 	// serialize every file descendant.
 	activeBarrierDirPaths map[util.FullPath]int
 	// activeNonBarrierDirPaths counts active non-barrier dir jobs at each
-	// exact path. This is read *only* by incoming barrier dirs, so a
-	// delete/rename/create at p correctly waits for an in-flight chmod/
-	// xattr/mtime update at the same p. It is deliberately invisible to the
-	// ancestor check, so non-barrier updates still don't serialize file
+	// exact path. It is read only by incoming dir jobs at the same p, so a
+	// create/delete/rename or another attribute update of p waits for an
+	// in-flight chmod/xattr/mtime update of p. It is deliberately invisible to
+	// the ancestor check, so non-barrier updates still don't serialize file
 	// descendants.
 	activeNonBarrierDirPaths map[util.FullPath]int
 	// descendantCount counts active jobs (of any kind) strictly under each
 	// directory. Read by incoming barrier dirs so they wait for their whole
 	// subtree to drain before running, regardless of descendant kind.
 	descendantCount map[util.FullPath]int
+	// activeLinks counts active jobs of each hard-linked file: its names share
+	// the content, so their events apply in log order.
+	activeLinks map[string]int
 
 	// tsHeap is a min-heap of active job timestamps with lazy deletion,
 	// used for O(log n) amortized watermark tracking.
@@ -179,6 +183,11 @@ type MetadataProcessor struct {
 }
 
 func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs int64) *MetadataProcessor {
+	// With a limit of 0, the first event would wait forever for a free slot.
+	if concurrency < 1 || concurrency > 1024 {
+		glog.Warningf("invalid concurrency value %d, using default: %d", concurrency, DefaultConcurrencyLimit)
+		concurrency = DefaultConcurrencyLimit
+	}
 	t := &MetadataProcessor{
 		fn:                       fn,
 		activeJobTs:              make(map[int64]int),
@@ -187,6 +196,7 @@ func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs
 		activeBarrierDirPaths:    make(map[util.FullPath]int),
 		activeNonBarrierDirPaths: make(map[util.FullPath]int),
 		descendantCount:          make(map[util.FullPath]int),
+		activeLinks:              make(map[string]int),
 		failedTs:                 make(map[failedEventKey]struct{}),
 		resubscribeCh:            make(chan struct{}),
 	}
@@ -331,20 +341,19 @@ func (t *MetadataProcessor) removePathFromIndex(p util.FullPath, kind jobKind) {
 //   - barrier dir vs any descendant (file or dir, barrier or not): wait
 //   - barrier ancestor: always wait, regardless of incoming kind
 //   - non-barrier dir vs descendants: never conflicts
-//   - non-barrier dir vs same-path non-barrier dir: never conflicts (attribute
-//     bumps are "last writer wins"; this intentionally lets rapid mtime /
-//     xattr updates overlap)
+//   - non-barrier dir vs same-path non-barrier dir: wait (extended attributes
+//     carry catalog records, so updates of one directory apply in log order)
 func (t *MetadataProcessor) pathConflicts(p util.FullPath, kind jobKind) bool {
 	// A barrier dir in flight at p serializes every new job at p. This is the
 	// strictest same-path rule and applies regardless of incoming kind.
 	if t.activeBarrierDirPaths[p] > 0 {
 		return true
 	}
-	// An incoming barrier dir must also wait for any in-flight non-barrier
-	// dir update at the same path. Without this check, a delete or rename on
-	// a directory could overlap with an attribute bump in progress for the
-	// same directory.
-	if kind == kindBarrierDir && t.activeNonBarrierDirPaths[p] > 0 {
+	// Any dir job at p waits for an in-flight attribute update of p. Extended
+	// attributes hold whole records (the S3 Tables catalog keeps a table's
+	// current-metadata pointer there and rewrites it within one mtime second),
+	// so an older update finishing last would roll the record back.
+	if kind != kindFile && t.activeNonBarrierDirPaths[p] > 0 {
 		return true
 	}
 	// A file in flight at p blocks new file or barrier-dir jobs at p. A
@@ -374,6 +383,11 @@ func (t *MetadataProcessor) conflictsWith(resp *filer_pb.SubscribeMetadataRespon
 	}
 	if newPath != "" && t.pathConflicts(newPath, kind) {
 		return true
+	}
+	for _, link := range eventLinks(resp) {
+		if t.activeLinks[link] > 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -442,13 +456,16 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 		t.metrics.receivedBytes.Add(float64(dataSize))
 	}
 
-	jobPaths := &syncJobPaths{path: p, newPath: newPath, kind: kind, dataSize: dataSize}
+	jobPaths := &syncJobPaths{path: p, newPath: newPath, links: eventLinks(resp), kind: kind, dataSize: dataSize}
 
 	t.activeJobCount++
 	t.activeJobTs[resp.TsNs]++
 	t.addPathToIndex(p, kind)
 	if newPath != "" {
 		t.addPathToIndex(newPath, kind)
+	}
+	for _, link := range jobPaths.links {
+		t.activeLinks[link]++
 	}
 	// Inc/Dec rather than Set from local state: after a subscription retry a
 	// new processor shares these children with the old one's still-draining
@@ -524,6 +541,11 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 		t.removePathFromIndex(jobPaths.path, jobPaths.kind)
 		if jobPaths.newPath != "" {
 			t.removePathFromIndex(jobPaths.newPath, jobPaths.kind)
+		}
+		for _, link := range jobPaths.links {
+			if t.activeLinks[link]--; t.activeLinks[link] == 0 {
+				delete(t.activeLinks, link)
+			}
 		}
 		if t.metrics != nil {
 			if jobErr != nil {
@@ -652,9 +674,19 @@ func extractJobInfo(resp *filer_pb.SubscribeMetadataResponse) (p, newPath util.F
 	// renaming: the namespace is reshaped on both sides, so a directory
 	// rename is a barrier on both source and destination.
 	p = util.FullPath(resp.Directory).Child(oldEntry.Name)
-	newPath = util.FullPath(resp.EventNotification.NewParentPath).Child(newEntry.Name)
+	newPath = util.FullPath(filer_pb.MetadataEventTargetDirectory(resp)).Child(newEntry.Name)
 	kind = classifyDirEvent(oldEntry.IsDirectory, false)
 	return
+}
+
+// eventLinks returns the ids of the hard-linked files an event is about.
+func eventLinks(resp *filer_pb.SubscribeMetadataResponse) (links []string) {
+	for _, entry := range []*filer_pb.Entry{resp.EventNotification.OldEntry, resp.EventNotification.NewEntry} {
+		if link := string(entry.GetHardLinkId()); link != "" && !slices.Contains(links, link) {
+			links = append(links, link)
+		}
+	}
+	return links
 }
 
 // classifyDirEvent maps an entry's (isDirectory, isAttributeUpdate) pair to a

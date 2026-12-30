@@ -3,13 +3,20 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestFilerServer_completeTusUpload_OverlappingRecords verifies a session whose
@@ -153,5 +160,162 @@ func TestFilerServer_completeTusUpload_ReadOnlyTarget(t *testing.T) {
 	}
 	if consumed, checkErr := fs.isTusSessionConsumed(context.Background(), tusTestUploadID); checkErr != nil || consumed {
 		t.Fatalf("session consumed = %v (err %v), want false", consumed, checkErr)
+	}
+}
+
+// TestFilerServer_tusCreateHandler_EmptyUpload verifies an upload of no bytes is
+// complete once it is created: a client sends no PATCH for it.
+func TestFilerServer_tusCreateHandler_EmptyUpload(t *testing.T) {
+	for name, tc := range map[string]struct {
+		headers map[string]string
+		created bool
+		offset  string
+	}{
+		"creation":             {headers: nil, created: true},
+		"creation with upload": {headers: map[string]string{"Content-Type": "application/offset+octet-stream"}, created: true, offset: "0"},
+		"partial":              {headers: map[string]string{"Upload-Concat": TusConcatPartial}, created: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs, store := newTusTestServer(t, nil)
+			req := tusRequest(http.MethodPost, "/.tus/buckets/data/empty.txt", tc.headers, "")
+			req.Header.Set("Authorization", "Bearer "+signFilerToken(t, tusTestWriteKey, nil, nil))
+			req.Header.Set("Upload-Length", "0")
+			rec := httptest.NewRecorder()
+			fs.tusHandler(rec, req)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("POST = %d %s, want %d", rec.Code, rec.Body, http.StatusCreated)
+			}
+			if got := rec.Header().Get("Upload-Offset"); got != tc.offset {
+				t.Fatalf("Upload-Offset = %q, want %q", got, tc.offset)
+			}
+
+			entry, err := store.FindEntry(context.Background(), "/buckets/data/empty.txt")
+			if created := err == nil; created != tc.created {
+				t.Fatalf("file created = %v (%v), want %v", created, err, tc.created)
+			}
+			if tc.created && (entry.Size() != 0 || len(entry.GetChunks()) != 0) {
+				t.Fatalf("file has size %d and %d chunks, want an empty one", entry.Size(), len(entry.GetChunks()))
+			}
+			uploadID := strings.TrimPrefix(rec.Header().Get("Location"), "/.tus/.uploads/")
+			_, err = store.FindEntry(context.Background(), util.FullPath(fs.tusSessionInfoPath(uploadID)))
+			if kept := err == nil; kept == tc.created {
+				t.Fatalf("session kept = %v (%v), want %v", kept, err, !tc.created)
+			}
+		})
+	}
+}
+
+// TestFilerServer_tusCreateHandler_FailedCompletionLeavesNoSession verifies a
+// create request whose file cannot be written removes its session: the client
+// is not told where it is.
+func TestFilerServer_tusCreateHandler_FailedCompletionLeavesNoSession(t *testing.T) {
+	fs, store := newTusTestServer(t, nil)
+	if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/data/", Worm: proto.Bool(true)}); err != nil {
+		t.Fatal(err)
+	}
+	kept := &filer.Entry{FullPath: "/buckets/data/kept.txt", WORMEnforcedAtTsNs: time.Now().UnixNano()}
+	if err := store.InsertEntry(context.Background(), kept); err != nil {
+		t.Fatal(err)
+	}
+	req := tusRequest(http.MethodPost, "/.tus/buckets/data/kept.txt", nil, "")
+	req.Header.Set("Authorization", "Bearer "+signFilerToken(t, tusTestWriteKey, nil, nil))
+	req.Header.Set("Upload-Length", "0")
+	rec := httptest.NewRecorder()
+	fs.tusHandler(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST = %d %s, want %d", rec.Code, rec.Body, http.StatusForbidden)
+	}
+	for path := range store.entries {
+		if strings.HasPrefix(path, fs.tusSessionDir()+"/") {
+			t.Errorf("session left behind: %s", path)
+		}
+	}
+}
+
+// The entry a TUS upload lands keeps what each chunk is read back with, through
+// a PATCH and through a concatenation of partial uploads.
+func TestFilerServer_tusUpload_KeepsChunkMetadata(t *testing.T) {
+	for _, cipher := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cipher=%v", cipher), func(t *testing.T) {
+			store := newRenameTestStore()
+			fs, volume := newInlineAppendUploadServer(t, newRenameTestFiler(t, store), 0, 4)
+			volume.master.keyed.Store(true)
+			fs.option.Cipher = cipher
+			fs.option.TusBasePath, fs.option.TusMaxSize = "/.tus", TusDefaultMaxSize
+			fs.entryLockTable = util.NewLockTable[util.FullPath]()
+			fs.filerGuard = security.NewGuard(nil, "", 0, "", 0, "", "")
+			fs.volumeGuard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+			// tus sends one request and returns where it says the upload is
+			tus := func(method, path string, headers map[string]string, body string) string {
+				rec := httptest.NewRecorder()
+				fs.tusHandler(rec, tusRequest(method, path, headers, body))
+				if rec.Code != http.StatusCreated && rec.Code != http.StatusNoContent {
+					t.Fatalf("%s %s = %d %s", method, path, rec.Code, rec.Body.String())
+				}
+				return rec.Header().Get("Location")
+			}
+			read := func(path, want string) {
+				entry, err := store.FindEntry(context.Background(), util.FullPath(path))
+				if err != nil {
+					t.Fatalf("find %s: %v", path, err)
+				}
+				for _, chunk := range entry.GetChunks() {
+					if chunk.ETag == "" || (len(chunk.CipherKey) > 0) != cipher {
+						t.Errorf("%s chunk %s: etag %q, cipher key of %d bytes", path, chunk.FileId, chunk.ETag, len(chunk.CipherKey))
+					}
+				}
+				entry.FileSize = entry.Size() // a real store hands the size back
+				if err := store.UpdateEntry(context.Background(), entry); err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				fs.GetOrHeadHandler(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				if rec.Code != http.StatusOK || rec.Body.String() != want {
+					t.Errorf("GET %s = %d, %d bytes, want the %d uploaded", path, rec.Code, rec.Body.Len(), len(want))
+				}
+			}
+			upload := func(location, data string) {
+				tus(http.MethodPatch, location, map[string]string{"Upload-Offset": "0", "Content-Type": "application/offset+octet-stream"}, data)
+			}
+
+			data := strings.Repeat("a line of text the volume server stores compressed\n", 40)
+			length := map[string]string{"Upload-Length": strconv.Itoa(len(data))}
+			upload(tus(http.MethodPost, "/.tus/dir/patched.txt", length, ""), data)
+			read("/dir/patched.txt", data)
+
+			length["Upload-Concat"] = TusConcatPartial
+			partial := tus(http.MethodPost, "/.tus/dir/joined.txt", length, "")
+			upload(partial, data)
+			tus(http.MethodPost, "/.tus/dir/joined.txt", map[string]string{"Upload-Concat": TusConcatFinalPrefix + partial}, "")
+			read("/dir/joined.txt", data)
+
+			// the second partial's chunk lands at a nonzero offset
+			other := strings.Repeat("another line, so the two halves differ\n", 40)
+			second := tus(http.MethodPost, "/.tus/dir/two.txt", map[string]string{"Upload-Length": strconv.Itoa(len(other)), "Upload-Concat": TusConcatPartial}, "")
+			upload(second, other)
+			first := tus(http.MethodPost, "/.tus/dir/two.txt", length, "")
+			upload(first, data)
+			tus(http.MethodPost, "/.tus/dir/two.txt", map[string]string{"Upload-Concat": TusConcatFinalPrefix + first + " " + second}, "")
+			read("/dir/two.txt", data+other)
+		})
+	}
+}
+
+// A record whose attribute cannot be read still counts for the offset and for
+// the cleanup of its chunk, as a record without the attribute does.
+func TestParseTusChunkPath_UnreadableAttributeKeepsRange(t *testing.T) {
+	fs := &FilerServer{}
+	entry := &filer.Entry{
+		FullPath: util.FullPath(fs.tusChunkPath("upload", 4096, 1024, "3,01637037d6")),
+		Attr:     filer.Attr{Crtime: time.Unix(0, 7)},
+		Extended: map[string][]byte{s3_constants.TusChunkInfoKey: []byte(`{"cipher_key":`)},
+	}
+	chunk, err := parseTusChunkPath(entry)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if chunk.Offset != 4096 || chunk.Size != 1024 || chunk.FileId != "3,01637037d6" || chunk.UploadAt != 7 || chunk.CipherKey != nil {
+		t.Errorf("chunk = %+v", chunk)
 	}
 }

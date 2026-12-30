@@ -19,6 +19,9 @@ import (
 const BufferSize = 8 * 1024 * 1024
 const PreviousBufferCount = 4
 
+// minSnapshotSize is what the first read of a window allocates at least.
+const minSnapshotSize = 64 * 1024
+
 // EvictionGatedOffset is a sentinel cursor offset (-2..-6 are taken by other
 // sentinels) that reads like the plain -2 sentinel except below the eviction
 // watermark: there ReadFromBuffer refuses with ResumeFromDiskError instead of
@@ -27,22 +30,23 @@ const PreviousBufferCount = 4
 // outside - an eviction can land between any caller-side check and the read.
 const EvictionGatedOffset = -7
 
-// flushQueueDepth bounds queued flush copies (BufferSize each); a full queue
-// blocks producers, so a stalled flush backpressures writers instead of
-// pinning hundreds of buffer copies.
-const flushQueueDepth = 16
-
-// flushQueueBudget bounds the same queue in bytes. Counting copies only holds
-// if every copy is a window's worth: an entry larger than BufferSize grows its
-// window to fit, and a queue of those multiplies straight through — sixteen
-// 100 MB windows is 1.6 GB of flush copies alone. The ceiling is the one the
-// depth was chosen for, so ordinary windows still queue sixteen deep.
+// flushQueueBudget bounds the queued flush copies in bytes; a full queue blocks
+// producers, so a stalled flush backpressures writers instead of pinning
+// hundreds of buffer copies. Windows of BufferSize queue sixteen deep. An entry
+// larger than BufferSize grows its window to fit, so the count of the copies
+// would not bound them.
 //
 // This covers the flush queue only. A sealed window stays reachable through
 // prevBuffers for PreviousBufferCount more seals, and readers may take a
 // snapshot of it, so an oversized entry still costs several times its size
 // before it falls out of the ring.
-const flushQueueBudget = flushQueueDepth * BufferSize
+const flushQueueBudget = 16 * BufferSize
+
+// flushQueueDepth bounds the count of the queued windows. A window is sealed
+// every flushInterval however little it holds, so small windows reach this
+// before the budget; it leaves room for days of them, since a filer whose
+// cluster is full cannot write its log and has to go on taking deletes.
+const flushQueueDepth = 4096
 
 // Errors that can be returned by log buffer operations
 var (
@@ -254,6 +258,18 @@ func NewLogBuffer(name string, flushInterval time.Duration, flushFn LogFlushFunc
 	go lb.loopFlush()
 	go lb.loopInterval()
 	return lb
+}
+
+// RetainSealedFor keeps each sealed window for keepFor after its seal, instead
+// of the newest PreviousBufferCount windows only: at a high append rate those
+// reach back a few seconds. The windows may hold maxBytes together, past which
+// the oldest go early. The newest PreviousBufferCount stay in any case. Memory
+// is taken as windows are sealed, each at the size of its entries. Call before
+// the first append.
+func (logBuffer *LogBuffer) RetainSealedFor(keepFor time.Duration, maxBytes int64) {
+	logBuffer.Lock()
+	defer logBuffer.Unlock()
+	logBuffer.prevBuffers = &SealedBuffers{keepFor: keepFor, maxBytes: maxBytes}
 }
 
 // subscription is one notification channel and the number of readers holding
@@ -931,18 +947,23 @@ func (logBuffer *LogBuffer) copyToFlushInternal(withCallback bool) *dataToFlush 
 		}
 		// CRITICAL: logBuffer.offset is the "next offset to assign", so last offset in buffer is offset-1
 		lastOffsetInBuffer := logBuffer.offset - 1
-		// Slot 0 falls out of the ring in SealBuffer below, so record how far
-		// eviction has reached before it goes - in both timestamp spaces.
-		if evicted := logBuffer.prevBuffers.buffers[0]; evicted.size > 0 && !evicted.stopTime.IsZero() {
-			if ts := evicted.stopTime.UnixNano(); ts > logBuffer.lastEvictedTsNs.Load() {
-				logBuffer.lastEvictedTsNs.Store(ts)
-			}
-			if ts := evicted.maxOriginalTsNs; ts > logBuffer.lastEvictedOriginalTsNs.Load() {
-				logBuffer.lastEvictedOriginalTsNs.Store(ts)
-			}
+		// Hand a fully extended prefix snapshot to the sealed slot so sealed
+		// readers reuse it instead of re-copying the window; reset for the next
+		// window either way (holders keep their immutable prefix slices).
+		var snapshot []byte
+		if len(logBuffer.curSnap) == logBuffer.pos {
+			snapshot = logBuffer.curSnap[:logBuffer.pos:logBuffer.pos]
 		}
-		logBuffer.buf = logBuffer.prevBuffers.SealBuffer(logBuffer.startTime, logBuffer.stopTime, logBuffer.buf, logBuffer.pos, logBuffer.bufferStartOffset, lastOffsetInBuffer)
-		logBuffer.prevBuffers.buffers[len(logBuffer.prevBuffers.buffers)-1].maxOriginalTsNs = logBuffer.curWindowMaxOriginalTsNs
+		logBuffer.curSnap = nil
+		if logBuffer.prevBuffers.keepFor > 0 {
+			logBuffer.sealRetained(lastOffsetInBuffer)
+		} else {
+			// Slot 0 falls out of the ring in SealBuffer below, so record how far
+			// eviction has reached before it goes.
+			logBuffer.noteEvicted(logBuffer.prevBuffers.buffers[0])
+			logBuffer.buf = logBuffer.prevBuffers.SealBuffer(logBuffer.startTime, logBuffer.stopTime, logBuffer.buf, logBuffer.pos, logBuffer.bufferStartOffset, lastOffsetInBuffer, snapshot)
+			logBuffer.prevBuffers.buffers[len(logBuffer.prevBuffers.buffers)-1].maxOriginalTsNs = logBuffer.curWindowMaxOriginalTsNs
+		}
 		logBuffer.curWindowMaxOriginalTsNs = 0
 		// SealBuffer hands back the oldest window array to reuse. An entry larger
 		// than BufferSize grew one of these arrays to fit it, and buffers cycle
@@ -952,13 +973,6 @@ func (logBuffer *LogBuffer) copyToFlushInternal(withCallback bool) *dataToFlush 
 		if len(logBuffer.buf) > BufferSize {
 			logBuffer.buf = make([]byte, BufferSize)
 		}
-		// Hand a fully extended prefix snapshot to the sealed slot so sealed
-		// readers reuse it instead of re-copying the window; reset for the next
-		// window either way (holders keep their immutable prefix slices).
-		if len(logBuffer.curSnap) == logBuffer.pos {
-			logBuffer.prevBuffers.buffers[len(logBuffer.prevBuffers.buffers)-1].snapshot = logBuffer.curSnap[:logBuffer.pos:logBuffer.pos]
-		}
-		logBuffer.curSnap = nil
 		// Use zero time (time.Time{}) not epoch time (time.Unix(0,0))
 		// Epoch time (1970) breaks time-based reads after flush
 		logBuffer.startTime = time.Time{}
@@ -983,6 +997,45 @@ func (logBuffer *LogBuffer) copyToFlushInternal(withCallback bool) *dataToFlush 
 	return nil
 }
 
+// noteEvicted records how far eviction has reached once window is gone, in both
+// timestamp spaces. Call it before the window goes.
+func (logBuffer *LogBuffer) noteEvicted(window *MemBuffer) {
+	if window.size == 0 || window.stopTime.IsZero() {
+		return
+	}
+	if ts := window.stopTime.UnixNano(); ts > logBuffer.lastEvictedTsNs.Load() {
+		logBuffer.lastEvictedTsNs.Store(ts)
+	}
+	if ts := window.maxOriginalTsNs; ts > logBuffer.lastEvictedOriginalTsNs.Load() {
+		logBuffer.lastEvictedOriginalTsNs.Store(ts)
+	}
+}
+
+// sealRetained files the current window in a buffer that retains by age, under
+// the write lock. The window gets a copy at the size of its entries, which is
+// also the snapshot its readers share: nothing writes to it again, because the
+// array the entries were appended to stays the current one.
+func (logBuffer *LogBuffer) sealRetained(lastOffset int64) {
+	now := time.Now()
+	entries := append([]byte(nil), logBuffer.buf[:logBuffer.pos]...)
+	windows := logBuffer.prevBuffers
+	for windows.evictsFor(int64(len(entries)), now) {
+		logBuffer.noteEvicted(windows.buffers[0])
+		windows.dropOldest()
+	}
+	windows.file(&MemBuffer{
+		buf:             entries,
+		size:            len(entries),
+		snapshot:        entries[:len(entries):len(entries)],
+		startTime:       logBuffer.startTime,
+		stopTime:        logBuffer.stopTime,
+		sealedAt:        now,
+		startOffset:     logBuffer.bufferStartOffset,
+		offset:          lastOffset,
+		maxOriginalTsNs: logBuffer.curWindowMaxOriginalTsNs,
+	})
+}
+
 // invalidateAllDiskCacheChunks clears all cached disk chunks
 // This should be called after a buffer flush to ensure consumers read fresh data from disk
 func (logBuffer *LogBuffer) invalidateAllDiskCacheChunks() {
@@ -1003,17 +1056,20 @@ func (logBuffer *LogBuffer) invalidateAllDiskCacheChunks() {
 func (logBuffer *LogBuffer) GetEarliestTime() time.Time {
 	logBuffer.RLock()
 	defer logBuffer.RUnlock()
+	return logBuffer.earliestTimeLocked()
+}
 
-	earliest := logBuffer.startTime
+// earliestTimeLocked is GetEarliestTime under the caller's lock. Timestamps
+// only grow from one append to the next, so the oldest sealed window that holds
+// entries has the earliest one. Every read of every subscriber asks, so it
+// stops there: a buffer that retains by age may hold hundreds of windows.
+func (logBuffer *LogBuffer) earliestTimeLocked() time.Time {
 	for _, prevBuf := range logBuffer.prevBuffers.buffers {
-		if prevBuf.startTime.IsZero() {
-			continue
-		}
-		if earliest.IsZero() || prevBuf.startTime.Before(earliest) {
-			earliest = prevBuf.startTime
+		if !prevBuf.startTime.IsZero() {
+			return prevBuf.startTime
 		}
 	}
-	return earliest
+	return logBuffer.startTime
 }
 
 func (logBuffer *LogBuffer) HasData() bool {
@@ -1181,18 +1237,7 @@ func (logBuffer *LogBuffer) ReadFromBuffer(lastReadPosition MessagePosition) (bu
 	//		read from memory
 	//	if td < tm, case 2.3
 	//		read from disk again
-	var tsMemory time.Time
-	if !logBuffer.startTime.IsZero() {
-		tsMemory = logBuffer.startTime
-	}
-	for _, prevBuf := range logBuffer.prevBuffers.buffers {
-		if !prevBuf.startTime.IsZero() {
-			// If tsMemory is zero, assign directly; otherwise compare
-			if tsMemory.IsZero() || prevBuf.startTime.Before(tsMemory) {
-				tsMemory = prevBuf.startTime
-			}
-		}
-	}
+	tsMemory := logBuffer.earliestTimeLocked()
 	if tsMemory.IsZero() { // case 2.2
 		// Buffer is empty - return ResumeFromDiskError so caller can read from disk
 		// This fixes issue #4977 where SubscribeMetadata stalls because
@@ -1371,9 +1416,9 @@ func sharedBufferView(mb *MemBuffer, pos int) *bytes.Buffer {
 func (logBuffer *LogBuffer) currentSnapshotView(from, to int) *bytes.Buffer {
 	logBuffer.curSnapMu.Lock()
 	if cap(logBuffer.curSnap) < to {
-		// First use in this window (or the rare window whose array outgrew the
-		// previous one): size to the window array so extensions never reallocate.
-		grown := make([]byte, len(logBuffer.curSnap), len(logBuffer.buf))
+		// Grow by doubling, up to the window array. Starting at its size would
+		// allocate BufferSize for every window that is read, however small.
+		grown := make([]byte, len(logBuffer.curSnap), max(to, min(max(2*to, minSnapshotSize), len(logBuffer.buf))))
 		copy(grown, logBuffer.curSnap)
 		logBuffer.curSnap = grown
 	}

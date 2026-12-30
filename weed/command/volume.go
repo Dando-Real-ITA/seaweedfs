@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	"github.com/seaweedfs/seaweedfs/weed/util/httpdown"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
 
@@ -64,6 +65,7 @@ type VolumeServerOptions struct {
 	memProfile                *string
 	compactionMBPerSecond     *int
 	maintenanceMBPerSecond    *int
+	replicaCatchUp            *bool
 	maxParallelVacuumCommits  *int
 	fileSizeLimitMB           *int
 	concurrentUploadLimitMB   *int
@@ -74,6 +76,7 @@ type VolumeServerOptions struct {
 	metricsHttpIp             *string
 	// pulseSeconds          *int
 	inflightUploadDataTimeout     *time.Duration
+	memoryRefusePercent           *int
 	inflightDownloadDataTimeout   *time.Duration
 	hasSlowRead                   *bool
 	readBufferSizeMB              *int
@@ -100,6 +103,10 @@ type VolumeServerOptions struct {
 	// ctx is cancelled. Used by integration tests and by weed mini; nil for
 	// standalone weed volume.
 	shutdownCtx context.Context
+	// gracefulStopTimeout caps each wait of a shutdown: for the open http
+	// requests, for closing their connections, and for gRPC. 0 keeps the
+	// defaults (30s and 1m, 5m on a separate public port, no cap on gRPC).
+	gracefulStopTimeout time.Duration
 }
 
 func (v *VolumeServerOptions) setDiskIOProbeDefaults() {
@@ -112,7 +119,7 @@ func (v *VolumeServerOptions) setDiskIOProbeDefaults() {
 		v.diskIOTimeout = &defaultValue
 	}
 	if v.diskIOInterval == nil {
-		defaultValue := 60 * time.Second
+		defaultValue := 5 * time.Second
 		v.diskIOInterval = &defaultValue
 	}
 	if v.diskHDDIOSlowLatency == nil {
@@ -211,6 +218,17 @@ func (v *VolumeServerOptions) applyDiskIOProbeConfig() {
 	if config.IsSet("volume.disk.io.recovery.coef") {
 		*v.diskRecoveryCoef = config.GetFloat64("volume.disk.io.recovery.coef")
 	}
+	if *v.diskIOProbe && !v.diskIOWindowHoldsItsSamples() {
+		glog.Warningf("volume.disk.io: a window of %v may not hold min.samples = %d probes with an interval of %v and a timeout of %v, and then slow or failing IO does not mark a disk", *v.diskIOWindow, *v.diskIOMinSamples, *v.diskIOInterval, *v.diskIOTimeout)
+	}
+}
+
+// diskIOWindowHoldsItsSamples reports whether a disk gets the samples that a
+// verdict takes however slow it is: a probe can take its whole timeout, and the
+// next one waits for it.
+func (v *VolumeServerOptions) diskIOWindowHoldsItsSamples() bool {
+	apart := max(*v.diskIOInterval, *v.diskIOTimeout)
+	return *v.diskIOInterval > 0 && *v.diskIOWindow > time.Duration(*v.diskIOMinSamples-1)*apart
 }
 
 func init() {
@@ -239,16 +257,18 @@ func init() {
 	v.memProfile = cmdVolume.Flag.String("memprofile", "", "memory profile output file")
 	v.compactionMBPerSecond = cmdVolume.Flag.Int("compactionMBps", 0, "limit background compaction or copying speed in mega bytes per second")
 	v.maintenanceMBPerSecond = cmdVolume.Flag.Int("maintenanceMBps", 0, "limit maintenance (replication / balance) IO rate in MB/s. Unset is 0, no limitation.")
+	v.replicaCatchUp = cmdVolume.Flag.Bool("replicaCatchUp", true, "after a start, fetch the writes that this server lost when it last stopped from the other replicas")
 	v.maxParallelVacuumCommits = cmdVolume.Flag.Int("compactionMaxParallelCommits", 0, "limit how many vacuum commits run at once on this server; queued commits hold no volume lock. 0 means unlimited")
 	v.fileSizeLimitMB = cmdVolume.Flag.Int("fileSizeLimitMB", 256, "limit file size to avoid out of memory")
 	v.ldbTimeout = cmdVolume.Flag.Int64("index.leveldbTimeout", 0, "alive time for leveldb (default to 0). If leveldb of volume is not accessed in ldbTimeout hours, it will be off loaded to reduce opened files and memory consumption.")
-	v.concurrentUploadLimitMB = cmdVolume.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited")
+	v.concurrentUploadLimitMB = cmdVolume.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited; with a limit, client uploads are also refused with 503 and Retry-After while the uploads held would take longer than 10s to finish at the measured rate, and client writes for a volume while a replica of it has stopped answering")
 	v.concurrentDownloadLimitMB = cmdVolume.Flag.Int("concurrentDownloadLimitMB", 0, "limit total concurrent download size, 0 means unlimited; reads over the limit are sent to a replica unless readMode is local")
 	v.pprof = cmdVolume.Flag.Bool("pprof", false, "enable pprof http handlers. precludes -memprofile and -cpuprofile")
 	v.metricsHttpPort = cmdVolume.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	v.metricsHttpIp = cmdVolume.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	v.idxFolder = cmdVolume.Flag.String("dir.idx", "", "directory to store .idx files")
-	v.inflightUploadDataTimeout = cmdVolume.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards are never refused")
+	v.inflightUploadDataTimeout = cmdVolume.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards never wait and are refused only while uploads in flight are over the limit")
+	v.memoryRefusePercent = cmdVolume.Flag.Int("memoryRefusePercent", 0, "refuse new reads and uploads with 503 while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables")
 	v.inflightDownloadDataTimeout = cmdVolume.Flag.Duration("inflightDownloadDataTimeout", 60*time.Second, "inflight download data wait timeout of volume servers")
 	v.hasSlowRead = cmdVolume.Flag.Bool("hasSlowRead", true, "<experimental> if true, this prevents slow reads from blocking other requests, but large file read P99 latency will increase.")
 	v.readBufferSizeMB = cmdVolume.Flag.Int("readBufferSizeMB", 4, "<experimental> larger values can optimize query performance but will increase some memory usage,Use with hasSlowRead normally.")
@@ -274,7 +294,7 @@ var (
 	maxVolumeCounts       = cmdVolume.Flag.String("max", "10", "maximum numbers of volumes, count[,count]... If set to zero, the limit will be auto configured as free disk space divided by volume size.")
 	volumeWhiteListOption = cmdVolume.Flag.String("whiteList", "", "comma separated Ip addresses having write permission. No limit if empty.")
 	minFreeSpacePercent   = cmdVolume.Flag.String("minFreeSpacePercent", "1", "minimum free disk space (default to 1%). Low disk space will mark all volumes as ReadOnly (deprecated, use minFreeSpace instead).")
-	minFreeSpace          = cmdVolume.Flag.String("minFreeSpace", "", "min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB). Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.")
+	minFreeSpace          = cmdVolume.Flag.String("minFreeSpace", "", "min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB), at most 1% on the disk of -dir.idx. Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.")
 )
 
 func runVolume(cmd *Command, args []string) bool {
@@ -317,6 +337,9 @@ func runVolume(cmd *Command, args []string) bool {
 }
 
 func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, volumeWhiteListOption string, minFreeSpaces []util.MinFreeSpace) {
+	if v.memoryRefusePercent != nil {
+		mempressure.Start(*v.memoryRefusePercent)
+	}
 	v.setDiskIOProbeDefaults()
 	if v.datReadMode != nil {
 		if err := backend.SetDatReadMode(*v.datReadMode); err != nil {
@@ -352,14 +375,11 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 	}
 
 	// set max
-	maxCountStrings := strings.Split(maxVolumeCounts, ",")
-	for _, maxString := range maxCountStrings {
-		if max, e := strconv.ParseInt(maxString, 10, 64); e == nil {
-			v.folderMaxLimits = append(v.folderMaxLimits, int32(max))
-		} else {
-			glog.Fatalf("The max specified in -max not a valid number %s", maxString)
-		}
+	folderMaxLimits, badMax, err := parseMaxVolumeCounts(maxVolumeCounts)
+	if err != nil {
+		glog.Fatalf("The max specified in -max not a valid number %s", badMax)
 	}
+	v.folderMaxLimits = append(v.folderMaxLimits, folderMaxLimits...)
 	if len(v.folderMaxLimits) == 1 && len(v.folders) > 1 {
 		for i := 0; i < len(v.folders)-1; i++ {
 			v.folderMaxLimits = append(v.folderMaxLimits, v.folderMaxLimits[0])
@@ -500,6 +520,9 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 		diskProbeConfig,
 		v.syncBatchOption(),
 	)
+	if *v.replicaCatchUp {
+		volumeServer.StartReplicaCatchUp()
+	}
 	// starting grpc server
 	grpcS := v.startGrpcService(volumeServer, listenOnLocalhost)
 
@@ -513,7 +536,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 	}
 
 	// starting the cluster http server
-	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, listenOnLocalhost)
+	clusterHttpServer, closeCert := v.startClusterHttpService(volumeMux, volumeServer.IsWhiteListed, listenOnLocalhost)
 
 	grace.OnReload(volumeServer.LoadNewVolumes)
 	grace.OnReload(volumeServer.Reload)
@@ -529,7 +552,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 			time.Sleep(time.Duration(*v.preStopSeconds) * time.Second)
 		}
 
-		shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer)
+		shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer, v.gracefulStopTimeout)
 		if closeCert != nil {
 			closeCert()
 		}
@@ -540,7 +563,7 @@ func (v VolumeServerOptions) startVolumeServer(volumeFolders, maxVolumeCounts, v
 		select {
 		case <-stopChan:
 		case <-v.shutdownCtx.Done():
-			shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer)
+			shutdown(publicHttpDown, clusterHttpServer, grpcS, volumeServer, v.gracefulStopTimeout)
 			if closeCert != nil {
 				closeCert()
 			}
@@ -583,7 +606,7 @@ func parseVolumeTags(tagsArg string, folderCount int) [][]string {
 	return folderTags
 }
 
-func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server, grpcS *grpc.Server, volumeServer *weed_server.VolumeServer) {
+func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server, grpcS *grpc.Server, volumeServer *weed_server.VolumeServer, grpcTimeout time.Duration) {
 
 	// firstly, stop the public http service to prevent from receiving new user request
 	if nil != publicHttpDown {
@@ -599,8 +622,12 @@ func shutdown(publicHttpDown httpdown.Server, clusterHttpServer httpdown.Server,
 	}
 
 	glog.V(0).Infof("graceful stop gRPC ...")
-	pb.StopHealthWatches(grpcS)
-	grpcS.GracefulStop()
+	if grpcTimeout > 0 {
+		gracefulStopGrpc(grpcS, grpcTimeout)
+	} else {
+		pb.StopHealthWatches(grpcS)
+		grpcS.GracefulStop()
+	}
 
 	volumeServer.Shutdown()
 
@@ -651,7 +678,7 @@ func (m multiHttpdownServer) Stop() error {
 
 func (v VolumeServerOptions) startGrpcService(vs volume_server_pb.VolumeServerServer, listenOnLocalhost bool) *grpc.Server {
 	grpcPort := *v.portGrpc
-	grpcL, grpcLocalL, err := util.NewIpAndLocalListeners(*v.bindIp, grpcPort, 0, listenOnLocalhost)
+	grpcL, grpcLocalL, err := pb.NewGrpcListeners(*v.bindIp, grpcPort, listenOnLocalhost)
 	if err != nil {
 		glog.Fatalf("failed to listen on grpc port %d: %v", grpcPort, err)
 	}
@@ -678,7 +705,7 @@ func (v VolumeServerOptions) startPublicHttpService(handler http.Handler, listen
 		glog.Fatalf("Volume server listener error:%v", e)
 	}
 
-	pubHttp := httpdown.HTTP{StopTimeout: 5 * time.Minute, KillTimeout: 5 * time.Minute}
+	pubHttp := v.newHttpDown(5*time.Minute, 5*time.Minute)
 	publicHttpDown := multiHttpdownServer{pubHttp.Serve(&http.Server{Handler: handler}, publicListener)}
 	if publicLocalListener != nil {
 		publicHttpDown = append(publicHttpDown, pubHttp.Serve(&http.Server{Handler: handler}, publicLocalListener))
@@ -692,13 +719,20 @@ func (v VolumeServerOptions) startPublicHttpService(handler http.Handler, listen
 	return publicHttpDown
 }
 
+func (v VolumeServerOptions) newHttpDown(stopTimeout, killTimeout time.Duration) httpdown.HTTP {
+	if v.gracefulStopTimeout > 0 {
+		stopTimeout, killTimeout = v.gracefulStopTimeout, v.gracefulStopTimeout
+	}
+	return httpdown.HTTP{StopTimeout: stopTimeout, KillTimeout: killTimeout}
+}
+
 // startClusterHttpService starts the volume cluster HTTP server and
 // returns it along with a close func for the cert reloader's refresh
 // goroutine (nil when HTTPS is disabled). The caller is responsible
 // for invoking the close func on every shutdown path — both the
 // SIGTERM/grace.OnInterrupt path and the shutdownCtx path used by
 // mini/integration tests.
-func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, listenOnLocalhost bool) (httpdown.Server, func()) {
+func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, isWhiteListed func(host string) bool, listenOnLocalhost bool) (httpdown.Server, func()) {
 	var (
 		certFile, keyFile string
 	)
@@ -714,10 +748,7 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 		glog.Fatalf("Volume server listener error:%v", e)
 	}
 
-	httpDown := httpdown.HTTP{
-		KillTimeout: time.Minute,
-		StopTimeout: 30 * time.Second,
-	}
+	httpDown := v.newHttpDown(30*time.Second, time.Minute)
 	httpS := &http.Server{Handler: handler}
 
 	if viper.GetString("https.volume.ca") != "" {
@@ -746,10 +777,28 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 		localHttpS := &http.Server{Handler: handler, TLSConfig: httpS.TLSConfig}
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(localHttpS, localListener))
 	}
+	if httpS.TLSConfig == nil {
+		inProcessListener := util.NewInProcessListener(util.JoinHostPort(*v.ip, *v.port), idleTimeoutSeconds(v.idleConnectionTimeout), isWhiteListed)
+		inProcessHttpS := &http.Server{Handler: util.PauseIdleTimeoutWhileHandling(handler), ConnContext: util.ConnContext}
+		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(inProcessHttpS, inProcessListener))
+	}
 	go func() {
 		if e := clusterHttpServers.Wait(); e != nil {
 			glog.Fatalf("Volume server fail to serve: %v", e)
 		}
 	}()
 	return clusterHttpServers, closeCert
+}
+
+func parseMaxVolumeCounts(maxVolumeCounts string) ([]int32, string, error) {
+	maxCountStrings := strings.Split(maxVolumeCounts, ",")
+	limits := make([]int32, 0, len(maxCountStrings))
+	for _, maxString := range maxCountStrings {
+		max, err := strconv.ParseInt(maxString, 10, 32)
+		if err != nil {
+			return nil, maxString, err
+		}
+		limits = append(limits, int32(max))
+	}
+	return limits, "", nil
 }

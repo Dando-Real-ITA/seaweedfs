@@ -6,12 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -56,9 +62,14 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrInvalidRequest,
 		},
 		{
-			name: "other errors map to InternalError",
+			name: "no free volumes maps to InsufficientStorage",
 			err:  errors.New("assign volume: no free volumes"),
-			want: s3err.ErrInternalError,
+			want: s3err.ErrStorageFull,
+		},
+		{
+			name: "master out of free volumes maps to InsufficientStorage",
+			err:  fmt.Errorf("assign volume: %w", assignVolumeError(filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: rpc error: code = Unknown desc = No writable volumes and no free volumes left for {}"}))),
+			want: s3err.ErrStorageFull,
 		},
 		{
 			// An upload flood fills volumes faster than the master grows new
@@ -84,9 +95,9 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrTooManyRequest,
 		},
 		{
-			name: "filer-reported no free volumes stays InternalError",
+			name: "filer-reported no free volumes maps to InsufficientStorage",
 			err:  fmt.Errorf("assign volume: %w", assignVolumeError(filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: no free volumes"}))),
-			want: s3err.ErrInternalError,
+			want: s3err.ErrStorageFull,
 		},
 		{
 			// A deadline elsewhere in the upload is not a capacity verdict.
@@ -97,9 +108,9 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 		{
 			// A write cut by its deadline is reassigned; the reassign failing
 			// for another reason does not make the upload's deadline its own.
-			name: "upload deadline then a reassign refused for no free volumes stays InternalError",
+			name: "upload deadline then a reassign refused for no free volumes maps to InsufficientStorage",
 			err:  fmt.Errorf("upload chunk: %w", fmt.Errorf("reassign volume after %w: %w", uploadDeadline, assignVolumeError(filer_pb.AssignVolumeResponseError(&filer_pb.AssignVolumeResponse{Error: "assign volume: no free volumes"})))),
-			want: s3err.ErrInternalError,
+			want: s3err.ErrStorageFull,
 		},
 		{
 			name: "upload deadline then a reassign out of capacity maps to SlowDown",
@@ -187,7 +198,7 @@ func TestReassignAfterUploadDeadlineJudgedByTheAssign(t *testing.T) {
 		answer string
 		want   s3err.ErrorCode
 	}{
-		{"reassign refused for no free volumes", "assign volume: no free volumes", s3err.ErrInternalError},
+		{"reassign refused for no free volumes", "assign volume: no free volumes", s3err.ErrStorageFull},
 		{"filer reports the reassign deadline", "assign volume: context deadline exceeded", s3err.ErrTooManyRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -291,5 +302,57 @@ func TestClientDisconnectedAPIError(t *testing.T) {
 	}
 	if s3err.GetAPIError(s3err.ErrIncompleteBody).HTTPStatusCode != 400 {
 		t.Error("IncompleteBody must remain a 400")
+	}
+}
+
+// readOnlyFiler refuses every write as a filer does under a read-only rule.
+type readOnlyFiler struct{ *memCompleteFiler }
+
+func (readOnlyFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return &filer_pb.CreateEntryResponse{Error: "read only: /buckets/b/", ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+}
+
+func (readOnlyFiler) ObjectTransaction(context.Context, *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	first := int32(0)
+	return &filer_pb.ObjectTransactionResponse{Error: "mutation 0: read only: /buckets/b/", ErrorCode: filer_pb.FilerError_READ_ONLY, FailedMutation: &first}, nil
+}
+
+// A write that assigns no chunk learns that the bucket is over quota only from
+// the filer refusing its entry, and answers 403 like other writes.
+func TestRefusedEntryInReadOnlyBucketIsAccessDenied(t *testing.T) {
+	writes := map[string]func(*S3ApiServer) s3err.ErrorCode{
+		"empty PutObject": func(s3a *S3ApiServer) s3err.ErrorCode {
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			_, code, _ := s3a.putToFiler(r, s3a.bucketDir("b")+"/o", strings.NewReader(""), "b", "o", 1, 0, nil, false, "")
+			return code
+		},
+		"CreateMultipartUpload": func(s3a *S3ApiServer) s3err.ErrorCode {
+			r := httptest.NewRequest(http.MethodPost, "/b/a.bin?uploads", nil)
+			_, code := s3a.createMultipartUpload(r, &s3.CreateMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin")})
+			return code
+		},
+		"CompleteMultipartUpload": func(s3a *S3ApiServer) s3err.ErrorCode {
+			_, code := completeU1(s3a)
+			return code
+		},
+	}
+	for name, write := range writes {
+		for _, versioning := range []string{"", s3_constants.VersioningEnabled, s3_constants.VersioningSuspended} {
+			for _, routed := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s versioning=%q routed=%v", name, versioning, routed), func(t *testing.T) {
+					f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+					seeded := newCompleteTestServer(t, f)
+					seeded.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+					s3a := newFailoverTestServer(t, startFakeFiler(t, readOnlyFiler{f}))
+					s3a.bucketConfigCache = seeded.bucketConfigCache
+					if routed {
+						routeToOwner(s3a)
+					}
+					if code := write(s3a); code != s3err.ErrAccessDenied {
+						t.Errorf("code = %v, want AccessDenied", s3err.GetAPIError(code).Code)
+					}
+				})
+			}
+		}
 	}
 }

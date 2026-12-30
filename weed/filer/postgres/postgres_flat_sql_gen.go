@@ -75,29 +75,39 @@ func (gen *SqlGenPostgresFlat) GetSqlDeleteFolderChildren(tableName string, dir 
 		[]interface{}{base + "/", base + "0", dir}
 }
 
+// GetSqlDeleteInodePointers is for a kvTable of SqlGenPostgres's layout.
+func (gen *SqlGenPostgresFlat) GetSqlDeleteInodePointers(kvTable, bucketTable string, pointer []byte) (string, []interface{}) {
+	path := "path"
+	if gen.ForceBinaryCollation {
+		path = `path COLLATE "C"`
+	}
+	return fmt.Sprintf(`DELETE FROM "%s" WHERE dirhash BETWEEN $1 AND $2 AND meta=$3 AND (directory,name) IN (SELECT directory,name FROM "%s" WHERE %s>=$4 AND %s<$5)`, tableIdent(kvTable), tableIdent(bucketTable), path, path),
+		[]interface{}{abstract_sql.InodeRowMinHash, abstract_sql.InodeRowMaxHash, pointer, abstract_sql.InodeRowMinDir, abstract_sql.InodeRowEndDir}
+}
+
 // GetSqlScanPage pages by path; the dirhash column is a placeholder.
 func (gen *SqlGenPostgresFlat) GetSqlScanPage(tableName string, after abstract_sql.RowKey, limit int) (string, []interface{}) {
 	return fmt.Sprintf(`SELECT 0::bigint, name, directory, meta FROM "%s" WHERE path > $1 ORDER BY path ASC LIMIT $2`, tableIdent(tableName)),
 		[]interface{}{flatPath(after), limit}
 }
 
-func (gen *SqlGenPostgresFlat) GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
-	return gen.listChildren(tableName, ">", dir, startFileName, namePattern, limit)
+func (gen *SqlGenPostgresFlat) GetSqlListExclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
+	return gen.listChildren(tableName, ">", dir, startFileName, prefix, limit)
 }
 
-func (gen *SqlGenPostgresFlat) GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
-	return gen.listChildren(tableName, ">=", dir, startFileName, namePattern, limit)
+func (gen *SqlGenPostgresFlat) GetSqlListInclusive(tableName string, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
+	return gen.listChildren(tableName, ">=", dir, startFileName, prefix, limit)
 }
 
 // listChildren reads dir's path range, so the children come in path order.
-func (gen *SqlGenPostgresFlat) listChildren(tableName, op, dir, startFileName, namePattern string, limit int64) (string, []interface{}) {
+func (gen *SqlGenPostgresFlat) listChildren(tableName, op, dir, startFileName, prefix string, limit int64) (string, []interface{}) {
 	path := "path"
 	if gen.ForceBinaryCollation {
 		path = `path COLLATE "C"`
 	}
 	base := strings.TrimSuffix(dir, "/")
 	return fmt.Sprintf(`SELECT name, meta FROM "%s" WHERE %s%s$2 AND %s<$3 AND directory=$1 AND name like $4 ESCAPE '!' ORDER BY %s ASC LIMIT $5`, tableIdent(tableName), path, op, path, path),
-		[]interface{}{dir, base + "/" + startFileName, base + "0", namePattern, limit}
+		[]interface{}{dir, base + "/" + startFileName, base + "0", abstract_sql.LikePattern(prefix), limit}
 }
 
 // GetSqlListPath leaves meta out of the rows below dir's children, which a

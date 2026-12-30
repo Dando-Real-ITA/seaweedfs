@@ -18,15 +18,22 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 )
 
 type ServerOptions struct {
-	cpuprofile *string
-	memprofile *string
-	debug      *bool
-	debugPort  *int
-	v          VolumeServerOptions
+	cpuprofile          *string
+	memprofile          *string
+	debug               *bool
+	debugPort           *int
+	memoryRefusePercent *int
+	v                   VolumeServerOptions
 }
+
+// memoryRefusePercentUsage describes the one -memoryRefusePercent of weed
+// server and weed mini: the memory monitor is per process, so the flag covers
+// every server the process runs.
+const memoryRefusePercentUsage = "refuse new data requests with 503 in every server of this process (volume reads and uploads, filer uploads, S3 object reads and writes) while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables"
 
 var (
 	serverOptions        ServerOptions
@@ -75,7 +82,7 @@ var (
 	volumeDataFolders         = cmdServer.Flag.String("dir", os.TempDir(), "directories to store data files. dir[,dir]...")
 	volumeMaxDataVolumeCounts = cmdServer.Flag.String("volume.max", "10", "maximum numbers of volumes, count[,count]... If set to zero, the limit will be auto configured as free disk space divided by volume size.")
 	volumeMinFreeSpacePercent = cmdServer.Flag.String("volume.minFreeSpacePercent", "1", "minimum free disk space (default to 1%). Low disk space will mark all volumes as ReadOnly (deprecated, use minFreeSpace instead).")
-	volumeMinFreeSpace        = cmdServer.Flag.String("volume.minFreeSpace", "", "min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB). Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.")
+	volumeMinFreeSpace        = cmdServer.Flag.String("volume.minFreeSpace", "", "min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB), at most 1% on the disk of -volume.dir.idx. Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.")
 	serverMetricsHttpPort     = cmdServer.Flag.Int("metricsPort", 0, "Prometheus metrics listen port")
 	serverMetricsHttpIp       = cmdServer.Flag.String("metricsIp", "", "metrics listen ip. If empty, default to same as -ip.bind option.")
 	serverGrpcLocalSocketDir  = cmdServer.Flag.String("grpc.localSocketDir", "/tmp", "directory for the local gRPC Unix sockets; default to /tmp. Point it at a directory a temp cleaner does not sweep, such as /run/seaweedfs")
@@ -99,6 +106,7 @@ func init() {
 	serverOptions.memprofile = cmdServer.Flag.String("memprofile", "", "memory profile output file")
 	serverOptions.debug = cmdServer.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:6060/debug/pprof/goroutine?debug=2")
 	serverOptions.debugPort = cmdServer.Flag.Int("debug.port", 6060, "http port for debugging")
+	serverOptions.memoryRefusePercent = cmdServer.Flag.Int("memoryRefusePercent", 0, memoryRefusePercentUsage)
 
 	masterOptions.port = cmdServer.Flag.Int("master.port", 9333, "master server http listen port")
 	masterOptions.portGrpc = cmdServer.Flag.Int("master.port.grpc", 0, "master server grpc listen port")
@@ -167,16 +175,17 @@ func init() {
 	serverOptions.v.datReadMode = cmdServer.Flag.String("volume.dat.readMode", "buffered", "<experimental> how volume .dat files are read: [buffered|random|dontcache|direct]. random disables readahead, dontcache drops pages after each read (Linux 6.14+), direct uses O_DIRECT; all but buffered are Linux-only")
 	serverOptions.v.compactionMBPerSecond = cmdServer.Flag.Int("volume.compactionMBps", 0, "limit compaction speed in mega bytes per second")
 	serverOptions.v.maintenanceMBPerSecond = cmdServer.Flag.Int("volume.maintenanceMBps", 0, "limit maintenance (replication / balance) IO rate in MB/s. Unset is 0, no limitation.")
+	serverOptions.v.replicaCatchUp = cmdServer.Flag.Bool("volume.replicaCatchUp", true, "after a start, fetch the writes that this server lost when it last stopped from the other replicas")
 	serverOptions.v.maxParallelVacuumCommits = cmdServer.Flag.Int("volume.compactionMaxParallelCommits", 0, "limit how many vacuum commits run at once on this server; queued commits hold no volume lock. 0 means unlimited")
 	serverOptions.v.fileSizeLimitMB = cmdServer.Flag.Int("volume.fileSizeLimitMB", 256, "limit file size to avoid out of memory")
 	serverOptions.v.ldbTimeout = cmdServer.Flag.Int64("volume.index.leveldbTimeout", 0, "alive time for leveldb (default to 0). If leveldb of volume is not accessed in ldbTimeout hours, it will be off loaded to reduce opened files and memory consumption.")
-	serverOptions.v.concurrentUploadLimitMB = cmdServer.Flag.Int("volume.concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited")
+	serverOptions.v.concurrentUploadLimitMB = cmdServer.Flag.Int("volume.concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited; with a limit, client uploads are also refused while the uploads held would take longer than 10s to finish at the measured rate")
 	serverOptions.v.concurrentDownloadLimitMB = cmdServer.Flag.Int("volume.concurrentDownloadLimitMB", 0, "limit total concurrent download size, 0 means unlimited; reads over the limit are sent to a replica unless volume.readMode is local")
 	serverOptions.v.publicUrl = cmdServer.Flag.String("volume.publicUrl", "", "publicly accessible address")
 	serverOptions.v.preStopSeconds = cmdServer.Flag.Int("volume.preStopSeconds", 10, "number of seconds between stop send heartbeats and stop volume server")
 	serverOptions.v.pprof = cmdServer.Flag.Bool("volume.pprof", false, "enable pprof http handlers. precludes -memprofile and -cpuprofile")
 	serverOptions.v.idxFolder = cmdServer.Flag.String("volume.dir.idx", "", "directory to store .idx files")
-	serverOptions.v.inflightUploadDataTimeout = cmdServer.Flag.Duration("volume.inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -volume.concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards are never refused")
+	serverOptions.v.inflightUploadDataTimeout = cmdServer.Flag.Duration("volume.inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -volume.concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards never wait and are refused only while uploads in flight are over the limit")
 	serverOptions.v.inflightDownloadDataTimeout = cmdServer.Flag.Duration("volume.inflightDownloadDataTimeout", 60*time.Second, "inflight download data wait timeout of volume servers")
 
 	serverOptions.v.hasSlowRead = cmdServer.Flag.Bool("volume.hasSlowRead", true, "<experimental> if true, this prevents slow reads from blocking other requests, but large file read P99 latency will increase.")
@@ -544,6 +553,11 @@ func runServer(cmd *Command, args []string) bool {
 	}
 
 	serverWhiteList := util.StringSplit(*serverWhiteListOption, ",")
+
+	// One monitor serves every server in this process, so it is started once
+	// here, before any of them; their own -memoryRefusePercent options are
+	// not registered by weed server and stay nil.
+	mempressure.Start(*serverOptions.memoryRefusePercent)
 
 	if *isStartingFiler {
 		if *isStartingS3 {

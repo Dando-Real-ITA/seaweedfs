@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -58,7 +59,7 @@ func (c *commandFsMv) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 		return err
 	}
 
-	sourceDir, sourceName := util.FullPath(sourcePath).DirAndName()
+	sourceDir, sourceName := util.FullPath(strings.TrimRight(sourcePath, "/")).DirAndName()
 
 	destinationDir, destinationName := util.FullPath(destinationPath).DirAndName()
 
@@ -70,6 +71,11 @@ func (c *commandFsMv) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 			Name:      destinationName,
 		}
 		respDestinationLookupEntry, err := filer_pb.LookupEntry(context.Background(), client, destinationRequest)
+
+		if err != nil && err != filer_pb.ErrNotFound {
+			// it may be a directory, whose place the source must not take
+			return fmt.Errorf("look up %s: %w", destinationPath, err)
+		}
 
 		var targetDir, targetName string
 
@@ -91,11 +97,13 @@ func (c *commandFsMv) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 			NewName:      targetName,
 		}
 
-		_, err = client.AtomicRenameEntry(context.Background(), request)
+		if _, err = client.AtomicRenameEntry(context.Background(), request); err != nil {
+			return err
+		}
 
 		fmt.Fprintf(writer, "move: %s => %s\n", sourcePath, util.NewFullPath(targetDir, targetName))
 
-		return err
+		return nil
 
 	})
 

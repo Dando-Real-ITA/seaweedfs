@@ -102,6 +102,8 @@ fn build_test_state(
         inflight_upload_bytes: std::sync::atomic::AtomicI64::new(0),
         inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
         upload_notify: tokio::sync::Notify::new(),
+        upload_intakes: Default::default(),
+        upload_pace: seaweed_volume::server::upload_pace::UploadPace::default(),
         download_notify: tokio::sync::Notify::new(),
         data_center: String::new(),
         rack: String::new(),
@@ -112,9 +114,11 @@ fn build_test_state(
         is_heartbeating: std::sync::atomic::AtomicBool::new(true),
         ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
         ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
         volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
         ec_decode_tail_notify: tokio::sync::Notify::new(),
+        memory_pressure: Default::default(),
         has_master: false,
         pre_stop_seconds: 0,
         volume_state_notify: tokio::sync::Notify::new(),
@@ -1360,7 +1364,7 @@ async fn write_queue_upload_returns_same_etag_as_direct_write() {
     let compressible = "seaweedfs ".repeat(200).into_bytes();
     let uploads: [(&str, &[u8]); 2] = [
         ("/1,01637037d6", b"hello, seaweedfs!"),
-        ("/1/02637037d6/notes.txt", &compressible),
+        ("/1,02637037d6.txt", &compressible),
     ];
 
     for (uri, payload) in uploads {
@@ -1445,7 +1449,7 @@ async fn write_queue_upload_returns_same_etag_as_direct_write() {
 #[tokio::test]
 async fn range_with_accept_gzip_on_compressed_needle_serves_decoded_bytes() {
     let (state, _tmp) = test_state();
-    let uri = "/1/03637037d6/notes.txt";
+    let uri = "/1,03637037d6.txt";
     let plain: Vec<u8> = (0..400)
         .flat_map(|i| format!("line {i:06}: the quick brown fox\n").into_bytes())
         .collect();
@@ -1499,7 +1503,7 @@ async fn range_with_accept_gzip_on_compressed_needle_serves_decoded_bytes() {
 #[tokio::test]
 async fn head_on_compressed_needle_reports_served_length() {
     let (state, _tmp) = test_state();
-    let uri = "/1/04637037d6/notes.txt";
+    let uri = "/1,04637037d6.txt";
     let plain: Vec<u8> = (0..400)
         .flat_map(|i| format!("line {i:06}: the quick brown fox\n").into_bytes())
         .collect();

@@ -43,8 +43,10 @@ const (
 
 // Log page identifiers.
 const (
-	logPageSMART uint8 = 0x02
-	logPageANA   uint8 = 0x0C
+	logPageError        uint8 = 0x01
+	logPageSMART        uint8 = 0x02
+	logPageFirmwareSlot uint8 = 0x03
+	logPageANA          uint8 = 0x0C
 )
 
 // Fabric command types (FCType).
@@ -338,6 +340,12 @@ func (h *H2CDataHeader) Unmarshal(buf []byte) {
 }
 
 // ---------- ConnectData (1024 bytes, payload of Fabric Connect) ----------
+
+// Byte offsets of the Connect data's fields that a refusal names.
+const (
+	connectDataCNTLID uint32 = 16
+	connectDataSubNQN uint32 = 256
+)
 
 type ConnectData struct {
 	HostID  [16]byte

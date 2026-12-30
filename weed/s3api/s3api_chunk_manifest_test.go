@@ -181,7 +181,7 @@ func TestSSECReadsResolveChunkManifests(t *testing.T) {
 	})
 
 	t.Run("full object with download cache", func(t *testing.T) {
-		tiered := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
+		tiered := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 128, 1024*1024, nil)
 		defer tiered.Shutdown()
 		cache := &filer.DownloadCache{Cache: tiered, PrefetchCount: 1}
 		defer cache.Close()

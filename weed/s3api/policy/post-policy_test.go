@@ -88,6 +88,38 @@ func buildParsedPolicy(t *testing.T, conditions string) PostPolicyForm {
 	return ppf
 }
 
+// A policy states when it expires and what it allows, under those names.
+func TestParsePostPolicyFormRejectsIncompletePolicies(t *testing.T) {
+	expiration := time.Now().UTC().Add(24 * time.Hour).Format(iso8601TimeFormat)
+	for name, raw := range map[string]string{
+		"no expiration":         `{"conditions":[{"bucket":"b"}]}`,
+		"no conditions":         `{"expiration":"` + expiration + `"}`,
+		"EXPIRATION":            `{"EXPIRATION":"` + expiration + `","conditions":[{"bucket":"b"}]}`,
+		"CONDITIONS":            `{"expiration":"` + expiration + `","CONDITIONS":[{"bucket":"b"}]}`,
+		"null conditions":       `{"expiration":"` + expiration + `","conditions":null}`,
+		"empty condition":       `{"expiration":"` + expiration + `","conditions":[{}]}`,
+		"null condition":        `{"expiration":"` + expiration + `","conditions":[null]}`,
+		"expiration not a date": `{"expiration":"tomorrow","conditions":[{"bucket":"b"}]}`,
+	} {
+		if _, err := ParsePostPolicyForm(raw); err == nil {
+			t.Errorf("%s: parsed %s", name, raw)
+		}
+	}
+}
+
+// Only the exact names count: a second element that differs in case does not
+// replace what the policy says.
+func TestParsePostPolicyFormTakesElementsByTheirExactNames(t *testing.T) {
+	expiration := time.Now().UTC().Add(24 * time.Hour).Format(iso8601TimeFormat)
+	ppf, err := ParsePostPolicyForm(`{"expiration":"` + expiration + `","conditions":[{"bucket":"b"}],"CONDITIONS":null,"Expiration":"2999-01-01T00:00:00Z"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ppf.Conditions.Policies) != 1 || ppf.Expiration.Year() == 2999 {
+		t.Errorf("parsed %+v", ppf)
+	}
+}
+
 // TestCheckPostPolicy_RejectsUnknownConditionKey verifies that a policy
 // containing a condition key that is neither in startsWithConds nor prefixed
 // with $x-amz- is rejected instead of being silently accepted.
@@ -367,5 +399,49 @@ func TestCheckPostPolicy_AclFieldNeedsCondition(t *testing.T) {
 	}
 	if err := CheckPostPolicy(form, buildParsedPolicy(t, `["eq","$bucket","mybucket"],["eq","$acl","private"]`)); err == nil {
 		t.Fatalf("expected a mismatched $acl condition to fail")
+	}
+}
+
+func TestCheckPostPolicy_TaggingAndContentLanguageFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, condition, field, value string
+		wantErr                       bool
+	}{
+		{"tagging condition", `["eq","$tagging","<Tagging/>"]`, "Tagging", "<Tagging/>", false},
+		{"tagging prefix", `["starts-with","$tagging","<Tagging>"]`, "Tagging", "<Tagging></Tagging>", false},
+		{"tagging mismatch", `["eq","$tagging","<Tagging/>"]`, "Tagging", "<Tagging></Tagging>", true},
+		{"tagging without condition", `["eq","$bucket",""]`, "Tagging", "<Tagging/>", true},
+		{"content-language", `["starts-with","$content-language",""]`, "Content-Language", "en", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			form := http.Header{}
+			form.Set(tc.field, tc.value)
+			err := CheckPostPolicy(form, buildParsedPolicy(t, tc.condition))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("CheckPostPolicy error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Every form field the upload applies needs a policy condition; fields the
+// upload ignores (a submit button, redirect) and the bucket the handler sets do not.
+func TestCheckPostPolicy_ObjectFieldsNeedCondition(t *testing.T) {
+	for _, field := range []string{"Key", "Content-Type", "Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires", "Success_action_redirect", "Success_action_status"} {
+		t.Run(field, func(t *testing.T) {
+			form := http.Header{}
+			form.Set("Bucket", "mybucket")
+			form.Set("Submit", "Upload")
+			form.Set("Redirect", "http://example.com/")
+			form.Set(field, "201")
+			err := CheckPostPolicy(form, buildParsedPolicy(t, `["eq","$bucket","mybucket"]`))
+			if err == nil || !strings.Contains(err.Error(), "Extra input fields: "+field) {
+				t.Fatalf("expected 'Extra input fields: %s' error, got: %v", field, err)
+			}
+			condition := fmt.Sprintf(`["eq","$bucket","mybucket"],["eq","$%s","201"]`, strings.ToLower(field))
+			if err := CheckPostPolicy(form, buildParsedPolicy(t, condition)); err != nil {
+				t.Fatalf("expected an eq condition to cover %s, got: %v", field, err)
+			}
+		})
 	}
 }

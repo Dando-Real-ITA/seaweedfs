@@ -208,9 +208,17 @@ func (f *Filer) signalLedgerFlush() {
 // the map is lazily created and the mutex is zero-value friendly.
 // fsync marks the ids for a durable volume delete; the mark stays until the
 // record is forgotten, so a later enqueue without fsync keeps it.
-func (f *Filer) queueDeletions(fsync bool, fileIds ...string) {
+//
+// path is that of the entry that had the chunks, and empty for chunks no entry
+// had or that HoldDeletions let go.
+func (f *Filer) queueDeletions(path util.FullPath, fsync bool, fileIds ...string) {
 	if len(fileIds) == 0 {
 		return
+	}
+	if f.HoldDeletions != nil {
+		if bucket := f.DetectBucket(path); bucket != "" && f.HoldDeletions(bucket, fsync, fileIds) {
+			return
+		}
 	}
 	// Durable ledger: record what still needs deleting. Every enqueue bumps the
 	// id's epoch so an expiry-forget carrying an older epoch cannot erase the
@@ -602,10 +610,9 @@ func (f *Filer) touchLedgerIndex(ctx context.Context, key string) {
 		payload, _ := json.Marshal(append(keys, key))
 		if err := f.Store.KvPut(ctx, []byte(KvKeyDeletionLedgerIndex), payload); err != nil {
 			glog.V(1).Infof("failed to update deletion ledger index: %v", err)
-			return
 		}
 	}
-	glog.V(1).Infof("deletion ledger index lost %q to a concurrent update; retrying on the next snapshot", key)
+	glog.V(1).Infof("deletion ledger index may still lack %q; the next write of the ledger tries again", key)
 }
 
 func (f *Filer) readLedgerIndex(ctx context.Context) ([]string, error) {
@@ -740,17 +747,11 @@ func (f *Filer) recoverForeignDeletionLedgers(key string) (ids, fsyncIds []strin
 		curIds, curFsyncIds, curGen, curParts, rerr := f.readDeletionLedger(src)
 		if rerr != nil || curGen != claim.gen || curParts != claim.parts || !sameStringSet(curIds, claim.ids) {
 			if rerr == nil {
-				for _, id := range curIds {
-					if !containsId(ids, id) {
-						ids = append(ids, id)
-						mergedMore = true
-					}
-				}
-				for _, id := range curFsyncIds {
-					if !containsId(fsyncIds, id) {
-						fsyncIds = append(fsyncIds, id)
-						mergedMore = true
-					}
+				before := len(ids) + len(fsyncIds)
+				ids = appendMissingIds(ids, curIds)
+				fsyncIds = appendMissingIds(fsyncIds, curFsyncIds)
+				if len(ids)+len(fsyncIds) > before {
+					mergedMore = true
 				}
 			}
 			glog.V(0).Infof("deletion ledger %s changed while claiming; leaving it for its owner", src)
@@ -771,13 +772,20 @@ func (f *Filer) recoverForeignDeletionLedgers(key string) (ids, fsyncIds []strin
 	return ids, fsyncIds, nil
 }
 
-func containsId(ids []string, id string) bool {
-	for _, s := range ids {
-		if s == id {
-			return true
+// appendMissingIds appends the ids of more that ids does not have. Both can be
+// the ledger of a busy filer, with millions of ids.
+func appendMissingIds(ids, more []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		seen[id] = struct{}{}
+	}
+	for _, id := range more {
+		if _, found := seen[id]; !found {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
 		}
 	}
-	return false
+	return ids
 }
 
 type ledgerClaim struct {
@@ -886,7 +894,7 @@ func (f *Filer) reloadDeletionLedger() bool {
 		// for peer meta-aggregation to settle. The ledger is deliberately NOT
 		// cleared here: it shrinks only as the delete pipeline confirms each
 		// id terminal, so a second crash mid-recovery replays everything.
-		f.queueDeletions(false, ids...)
+		f.queueDeletions("", false, ids...)
 		glog.V(0).Infof("re-queued %d recovered pending deletions", len(ids))
 	}()
 	return true

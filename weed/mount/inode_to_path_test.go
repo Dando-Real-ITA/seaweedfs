@@ -209,6 +209,34 @@ func TestMovePathWithNoSourceLeavesTheTarget(t *testing.T) {
 	}
 }
 
+// MovePathOf leaves a target that names another inode, and moves onto a free
+// one or one the inode already has.
+func TestMovePathOfLeavesAnotherInodesTarget(t *testing.T) {
+	itp := NewInodeToPath(util.FullPath("/"), 0)
+	node := itp.Lookup("/a/new", 1, false, false, 0, true)
+	other := itp.Lookup("/b/new", 2, false, false, 0, true)
+
+	if itp.MovePathOf(node, "/a/new", "/b/new") {
+		t.Error("moved onto another inode's name")
+	}
+	if got, found := itp.GetInode("/b/new"); !found || got != other {
+		t.Errorf("/b/new = %d (found %v), want the other inode %d", got, found, other)
+	}
+	if got, status := itp.GetPath(node); status != fuse.OK || got != "/a/new" {
+		t.Errorf("node path = %q (%v), want /a/new", got, status)
+	}
+
+	if !itp.MovePathOf(node, "/a/new", "/c/new") {
+		t.Error("did not move onto a free name")
+	}
+	if got, status := itp.GetPath(node); status != fuse.OK || got != "/c/new" {
+		t.Errorf("node path = %q (%v), want /c/new", got, status)
+	}
+	if !itp.MovePathOf(node, "/a/new", "/c/new") {
+		t.Error("a name the inode has is not reported as its own")
+	}
+}
+
 // A second hard link name found by a lookup belongs to the inode, so it is
 // reported with the others and released by the final forget.
 func TestLookupRecordsHardLinkNames(t *testing.T) {
@@ -273,27 +301,81 @@ func TestRemoveAliasKeepsSoleName(t *testing.T) {
 	}
 }
 
-// AllocateInode must return the first number no inode holds. It used to
-// re-check the number it had just stepped off and return the next one
-// unchecked, so a file created in the same second as a renamed one could store
-// that file's inode number and stat as the same file (GNU mv refused with
-// "are the same file").
-func TestAllocateInodeReturnsFirstFreeNumber(t *testing.T) {
+func TestAllocateInodeSkipsHeldNumbers(t *testing.T) {
 	itp := NewInodeToPath(util.FullPath("/"), 60)
-	tmp := util.FullPath("/run/active.json.tmp")
-	now := time.Now().Unix()
-	a := tmp.AsInode(now)
-
-	// a and a+2 are held, a+1 is free
-	itp.Lookup("/run/x", now, false, false, a, true)
-	itp.Lookup("/run/y", now, false, false, a+2, true)
-	if got := itp.AllocateInode(tmp, now); got != a+1 {
-		t.Fatalf("AllocateInode = a%+d, want a+1", int64(got-a))
-	}
-
-	// a, a+1 and a+2 are held
-	itp.Lookup("/run/z", now, false, false, a+1, true)
-	if got := itp.AllocateInode(tmp, now); got != a+3 {
+	a := itp.AllocateInode()
+	itp.Lookup("/x", 1, false, false, a+1, true)
+	itp.Lookup("/y", 1, false, false, a+2, true)
+	if got := itp.AllocateInode(); got != a+3 {
 		t.Fatalf("AllocateInode = a%+d, want a+3", int64(got-a))
+	}
+	if other := NewInodeToPath(util.FullPath("/"), 60).AllocateInode(); other > a && other-a < 1<<20 {
+		t.Errorf("another mount starts at %d, next to %d", other, a)
+	}
+}
+
+// Another file took one name of a hard-linked file: its entry is no hard link
+// and carries another inode number.
+func TestLookupDropsNameAnotherFileTook(t *testing.T) {
+	table := NewInodeToPath(util.FullPath("/"), 0)
+	inode := table.Lookup("/x", 1, false, true, 42, true)
+	table.Lookup("/y", 1, false, true, 42, true)
+	if got := table.Lookup("/x", 1, false, false, 42, false); got != inode {
+		t.Fatalf("a plain entry with the same number got inode %d, want %d", got, inode)
+	}
+	if got := table.Lookup("/x", 1, false, true, 77, true); got != inode {
+		t.Fatalf("a hard link entry got inode %d, want %d", got, inode)
+	}
+	// a listing may hand out an entry from before the name was linked here
+	if got := table.Lookup("/x", 2, false, false, 77, false); got != inode {
+		t.Fatalf("a listed plain entry got inode %d, want %d", got, inode)
+	}
+	references := table.inode2path[inode].nlookup
+	if got := table.LookupListed("/x", 2, false, false, 77, 0, 0); got != inode || table.inode2path[inode].nlookup != references+1 {
+		t.Fatalf("a listed plain entry got inode %d with %d references, want %d with %d", got, table.inode2path[got].nlookup, inode, references+1)
+	}
+	got := table.Lookup("/x", 2, false, false, 77, true)
+	if got != 77 {
+		t.Fatalf("the file that took /x got inode %d, want 77", got)
+	}
+	if paths := table.GetAllPaths(inode); len(paths) != 1 || paths[0] != "/y" {
+		t.Fatalf("the hard-linked inode keeps %v, want [/y]", paths)
+	}
+	if paths := table.GetAllPaths(77); len(paths) != 1 || paths[0] != "/x" {
+		t.Fatalf("the new inode has %v, want [/x]", paths)
+	}
+	// an inode's only name stays
+	if got := table.Lookup("/y", 2, false, false, 78, false); got != inode {
+		t.Fatalf("the only name moved to inode %d, want %d", got, inode)
+	}
+}
+
+func TestAddPathTakesNameFromAnotherInode(t *testing.T) {
+	table := NewInodeToPath(util.FullPath("/"), 0)
+	old := table.Lookup("/x", 1, false, true, 42, true)
+	table.Lookup("/y", 1, false, true, 42, true)
+	other := table.Lookup("/z", 1, false, false, 50, true)
+	table.AddPath(other, "/x")
+	if got, _ := table.GetInode("/x"); got != other {
+		t.Fatalf("/x maps to %d, want %d", got, other)
+	}
+	if paths := table.GetAllPaths(old); len(paths) != 1 || paths[0] != "/y" {
+		t.Fatalf("the earlier inode keeps %v, want [/y]", paths)
+	}
+	// adding a name the inode has changes no path
+	for _, name := range []util.FullPath{"/z", "/x"} {
+		table.AddPath(other, name)
+		if paths := table.GetAllPaths(other); len(paths) != 2 || paths[0] != "/z" || paths[1] != "/x" {
+			t.Fatalf("after adding %s again: %v, want [/z /x]", name, paths)
+		}
+	}
+	sole := table.Lookup("/s", 1, false, false, 60, true)
+	table.AddPath(sole, "/s")
+	if got, status := table.GetPath(sole); status != fuse.OK || got != "/s" {
+		t.Fatalf("after adding its only name again the inode answers to %q (%v)", got, status)
+	}
+	table.Forget(sole, 2, nil, nil)
+	if table.HasInode(sole) || table.HasPath("/s") {
+		t.Fatal("two lookups were not released by a forget of two")
 	}
 }

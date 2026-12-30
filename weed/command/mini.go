@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"math/bits"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	flag "github.com/seaweedfs/seaweedfs/weed/util/fla9"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/worker"
 	"github.com/seaweedfs/seaweedfs/weed/worker/tasks/vacuum"
@@ -44,11 +46,12 @@ import (
 )
 
 type MiniOptions struct {
-	cpuprofile *string
-	memprofile *string
-	debug      *bool
-	debugPort  *int
-	v          VolumeServerOptions
+	cpuprofile          *string
+	memprofile          *string
+	debug               *bool
+	debugPort           *int
+	memoryRefusePercent *int
+	v                   VolumeServerOptions
 }
 
 const (
@@ -410,6 +413,7 @@ Notes:
 var (
 	miniIp                          = cmdMini.Flag.String("ip", util.DetectedHostAddress(), "ip or server name, also used as identifier")
 	miniBindIp                      = cmdMini.Flag.String("ip.bind", "0.0.0.0", "ip address to bind to. If empty, default to same as -ip option.")
+	miniStopTimeoutSeconds          = cmdMini.Flag.Int64("stopTimeoutSeconds", 0, "cap in seconds on each wait of a shutdown: for the admin, S3 and worker clients to stop, for the S3 gateway's open requests, for running maintenance tasks, and for the volume server's open requests and their connections. 0 keeps each wait's default")
 	miniTimeout                     = cmdMini.Flag.Int("idleTimeout", 30, "connection idle seconds")
 	miniDataCenter                  = cmdMini.Flag.String("dataCenter", "", "current volume server's data center name")
 	miniRack                        = cmdMini.Flag.String("rack", "", "current volume server's rack name")
@@ -441,12 +445,24 @@ func getBindIp() string {
 	return *miniIp
 }
 
+func miniStopTimeout() time.Duration {
+	seconds := *miniStopTimeoutSeconds
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds > int64(math.MaxInt64/time.Second) {
+		seconds = int64(math.MaxInt64 / time.Second)
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // initMiniCommonFlags initializes common mini flags
 func initMiniCommonFlags() {
 	miniOptions.cpuprofile = cmdMini.Flag.String("cpuprofile", "", "cpu profile output file")
 	miniOptions.memprofile = cmdMini.Flag.String("memprofile", "", "memory profile output file")
 	miniOptions.debug = cmdMini.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:6060/debug/pprof/goroutine?debug=2")
 	miniOptions.debugPort = cmdMini.Flag.Int("debug.port", 6060, "http port for debugging")
+	miniOptions.memoryRefusePercent = cmdMini.Flag.Int("memoryRefusePercent", 0, memoryRefusePercentUsage)
 	miniEnableWebDAV = cmdMini.Flag.Bool("webdav", true, "enable WebDAV server")
 	miniEnableS3 = cmdMini.Flag.Bool("s3", true, "enable S3 server")
 	miniEnableAdminUI = cmdMini.Flag.Bool("admin.ui", true, "enable Admin UI")
@@ -529,14 +545,15 @@ func initMiniVolumeFlags() {
 	miniOptions.v.datReadMode = cmdMini.Flag.String("volume.dat.readMode", "buffered", "<experimental> how volume .dat files are read: [buffered|random|dontcache|direct]. random disables readahead, dontcache drops pages after each read (Linux 6.14+), direct uses O_DIRECT; all but buffered are Linux-only")
 	miniOptions.v.compactionMBPerSecond = cmdMini.Flag.Int("volume.compactionMBps", 0, "limit compaction speed in mega bytes per second")
 	miniOptions.v.maintenanceMBPerSecond = cmdMini.Flag.Int("volume.maintenanceMBps", 0, "limit maintenance IO rate in MB/s")
+	miniOptions.v.replicaCatchUp = cmdMini.Flag.Bool("volume.replicaCatchUp", true, "after a start, fetch the writes that this server lost when it last stopped from the other replicas")
 	miniOptions.v.maxParallelVacuumCommits = cmdMini.Flag.Int("volume.compactionMaxParallelCommits", 0, "limit how many vacuum commits run at once on this server; queued commits hold no volume lock. 0 means unlimited")
 	miniOptions.v.fileSizeLimitMB = cmdMini.Flag.Int("volume.fileSizeLimitMB", 256, "limit file size to avoid out of memory")
 	miniOptions.v.ldbTimeout = cmdMini.Flag.Int64("volume.index.leveldbTimeout", 0, "alive time for leveldb")
-	miniOptions.v.concurrentUploadLimitMB = cmdMini.Flag.Int("volume.concurrentUploadLimitMB", 0, "limit total concurrent upload size")
+	miniOptions.v.concurrentUploadLimitMB = cmdMini.Flag.Int("volume.concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited; with a limit, client uploads are also refused while the uploads held would take longer than 10s to finish at the measured rate")
 	miniOptions.v.concurrentDownloadLimitMB = cmdMini.Flag.Int("volume.concurrentDownloadLimitMB", 0, "limit total concurrent download size; reads over the limit are sent to a replica unless volume.readMode is local")
 	miniOptions.v.pprof = cmdMini.Flag.Bool("volume.pprof", false, "enable pprof http handlers")
 	miniOptions.v.idxFolder = cmdMini.Flag.String("volume.dir.idx", "", "directory to store .idx files")
-	miniOptions.v.inflightUploadDataTimeout = cmdMini.Flag.Duration("volume.inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -volume.concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards are never refused")
+	miniOptions.v.inflightUploadDataTimeout = cmdMini.Flag.Duration("volume.inflightUploadDataTimeout", 60*time.Second, "how long a client upload waits for room under -volume.concurrentUploadLimitMB before it is rejected with 503 and Retry-After; client writes wait at most 5s, and 0 means that 5s cap; primary-to-replica forwards never wait and are refused only while uploads in flight are over the limit")
 	miniOptions.v.inflightDownloadDataTimeout = cmdMini.Flag.Duration("volume.inflightDownloadDataTimeout", 60*time.Second, "inflight download data wait timeout")
 	miniOptions.v.hasSlowRead = cmdMini.Flag.Bool("volume.hasSlowRead", true, "if true, prevents slow reads from blocking other requests")
 	miniOptions.v.readBufferSizeMB = cmdMini.Flag.Int("volume.readBufferSizeMB", 4, "read buffer size in MB")
@@ -867,7 +884,7 @@ func isPortOpenOnIP(ip string, port int) bool {
 	if port <= 0 || port > 65535 {
 		return false
 	}
-	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", ip, port))
+	listener, err := net.Listen("tcp", util.JoinHostPort(ip, port))
 	if err != nil {
 		return false
 	}
@@ -1738,12 +1755,19 @@ func runMini(cmd *Command, args []string) bool {
 	// gRPC graceful-stop at 1s so Ctrl+C returns quickly instead of sitting
 	// on the default 10s waiting for background subscription streams.
 	miniFilerOptions.gracefulStopTimeout = 1 * time.Second
+	miniOptions.v.gracefulStopTimeout = miniStopTimeout()
+	miniS3Options.gracefulStopTimeout = miniStopTimeout()
 
 	// Mirror weed server: fall back to -volume.disk so the filer's default
 	// disk type still tags metadata-log assigns when only -volume.disk is set.
 	if *miniFilerOptions.diskType == "" && *miniOptions.v.diskType != "" {
 		miniFilerOptions.diskType = miniOptions.v.diskType
 	}
+
+	// One monitor serves every server in this process, so it is started once
+	// here, before any of them; their own -memoryRefusePercent options are
+	// not registered by weed mini and stay nil.
+	mempressure.Start(*miniOptions.memoryRefusePercent)
 
 	// Start all services with proper dependency coordination
 	// This channel will be closed when all services are fully ready
@@ -1759,7 +1783,11 @@ func runMini(cmd *Command, args []string) bool {
 	// registered theirs. Under grace's LIFO firing, this hook runs FIRST on
 	// Ctrl+C so admin/s3/webdav drain before filer/volume/master tear down.
 	grace.OnInterrupt(func() {
-		triggerMiniClientsShutdown(10 * time.Second)
+		clients := 10 * time.Second
+		if miniStopTimeout() > 0 {
+			clients = miniStopTimeout()
+		}
+		triggerMiniClientsShutdown(clients)
 	})
 
 	// Create the requested bucket(s) (if any) before announcing readiness.
@@ -1996,13 +2024,11 @@ func startMiniService(name string, fn func(), port int) {
 func waitForServiceReady(name string, port int, bindIp string) {
 	address := "http://" + util.JoinHostPort(bindIp, port)
 	healthAddr := getHealthCheckAddr(address)
-	maxAttempts := 30 // 30 * 200ms = 6 seconds max wait
-	attempt := 0
 	client := &http.Client{
 		Timeout: 200 * time.Millisecond,
 	}
 
-	for attempt < maxAttempts {
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		resp, err := client.Get(healthAddr)
 		if err == nil {
 			resp.Body.Close()
@@ -2011,8 +2037,6 @@ func waitForServiceReady(name string, port int, bindIp string) {
 			}
 			return
 		}
-		attempt++
-		time.Sleep(200 * time.Millisecond)
 	}
 
 	// Service failed to become ready, log warning but don't fail startup
@@ -2363,6 +2387,7 @@ func startMiniWorker(workerDir string) {
 		TaskRequestInterval: 5 * time.Second,
 		BaseWorkingDir:      workerDir,
 		GrpcDialOption:      grpcDialOption,
+		StopTimeout:         miniStopTimeout(),
 	}
 
 	// Create worker instance
@@ -2475,27 +2500,27 @@ func printWelcomeMessage() {
 	sb.WriteString("║                      SeaweedFS Mini - All-in-One Mode                         ║\n")
 	sb.WriteString("╚═══════════════════════════════════════════════════════════════════════════════╝\n\n")
 	sb.WriteString("  All enabled components are running and ready to use:\n\n")
-	fmt.Fprintf(&sb, "    Master UI:       http://%s:%d\n", *miniIp, *miniMasterOptions.port)
-	fmt.Fprintf(&sb, "    Volume Server:   http://%s:%d\n", *miniIp, *miniOptions.v.port)
-	fmt.Fprintf(&sb, "    Filer UI:        http://%s:%d\n", *miniIp, *miniFilerOptions.port)
+	fmt.Fprintf(&sb, "    Master UI:       http://%s\n", util.JoinHostPort(*miniIp, *miniMasterOptions.port))
+	fmt.Fprintf(&sb, "    Volume Server:   http://%s\n", util.JoinHostPort(*miniIp, *miniOptions.v.port))
+	fmt.Fprintf(&sb, "    Filer UI:        http://%s\n", util.JoinHostPort(*miniIp, *miniFilerOptions.port))
 	if *miniEnableWebDAV {
 		webDavIP := *miniIp
 		if isLoopbackIp(*miniWebDavOptions.ipBind) {
 			webDavIP = *miniWebDavOptions.ipBind
 		}
-		fmt.Fprintf(&sb, "    WebDAV:          http://%s:%d\n", webDavIP, *miniWebDavOptions.port)
+		fmt.Fprintf(&sb, "    WebDAV:          http://%s\n", util.JoinHostPort(webDavIP, *miniWebDavOptions.port))
 	}
 	if *miniEnableS3 {
 		scheme := "http"
 		if miniS3Options.catalogTLS() {
 			scheme = "https"
 		}
-		fmt.Fprintf(&sb, "    S3 Endpoint:     %s://%s:%d\n", scheme, *miniIp, *miniS3Options.port)
+		fmt.Fprintf(&sb, "    S3 Endpoint:     %s://%s\n", scheme, util.JoinHostPort(*miniIp, *miniS3Options.port))
 		if miniS3Options.portIceberg != nil && *miniS3Options.portIceberg > 0 {
-			fmt.Fprintf(&sb, "    Iceberg Catalog: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portIceberg)
+			fmt.Fprintf(&sb, "    Iceberg Catalog: %s://%s\n", scheme, util.JoinHostPort(*miniIp, *miniS3Options.portIceberg))
 		}
 		if miniS3Options.portLance != nil && *miniS3Options.portLance > 0 {
-			fmt.Fprintf(&sb, "    Lance Namespace: %s://%s:%d\n", scheme, *miniIp, *miniS3Options.portLance)
+			fmt.Fprintf(&sb, "    Lance Namespace: %s://%s\n", scheme, util.JoinHostPort(*miniIp, *miniS3Options.portLance))
 		}
 		if addr := miniMqBrokerAddress(); addr != "" {
 			fmt.Fprintf(&sb, "    MQ Broker:       %s (gRPC)\n", addr)

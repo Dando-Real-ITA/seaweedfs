@@ -45,8 +45,24 @@ func (wfs *WFS) isAppendWrite(in *fuse.WriteIn) bool {
  * @param fi file information
  */
 func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (written uint32, code fuse.Status) {
+	fh := wfs.GetHandle(FileHandleId(in.Fh))
+	var givenUp uint64
+	if fh != nil && wfs.isSyncDirectWrite(fh, in) {
+		givenUp = fh.givenUp.Load()
+		// After the handle's lock is released: the flush takes it.
+		defer func() {
+			if code == fuse.OK {
+				code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+				fh.awaitDirSaved()
+				// A flush in parallel may have given these bytes up first.
+				if code == fuse.OK && fh.givenUp.Load() != givenUp {
+					code = fuse.EIO
+				}
+			}
+		}()
+	}
+
 	if wfs.option.SSES3CSIWrite {
-		fh := wfs.GetHandle(FileHandleId(in.Fh))
 		if fh == nil {
 			return 0, fuse.EBADF
 		}
@@ -63,17 +79,16 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		return 0, fuse.Status(syscall.ENOSPC)
 	}
 
-	fh := wfs.GetHandle(FileHandleId(in.Fh))
 	if fh == nil {
 		return 0, fuse.ENOENT
 	}
 
 	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
 
-	tsNs := time.Now().UnixNano()
-
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	// Bytes are given up under this lock, so none of these yet.
+	givenUp = fh.givenUp.Load()
 	if wfs.shuttingDown.Load() {
 		return 0, fuse.EIO
 	}
@@ -89,6 +104,18 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		return 0, fuse.ENOTSUP
 	}
 
+	if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+		glog.Errorf("write %s: %v", fh.FullPath(), err)
+		return 0, fuse.EIO
+	}
+	// The cache may have installed a newer entry of the file, encrypted since.
+	if entry.sseType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
+	}
+	// After the cache, whose chunks carry the filer's time.
+	writeNow := time.Now()
+	tsNs := fh.writeTsNs(writeNow.UnixNano())
+
 	// The bytes the filer kept inside the entry, as a write before this one.
 	if err := fh.bufferInlineContent(entry.Entry, tsNs); err != nil {
 		glog.Errorf("%v", err)
@@ -100,6 +127,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// is reported as a short write, or as an error to kernel writeback,
 	// which ignores the count.
 	offset := int64(in.Offset)
+	if wfs.isDirectAppend(in) {
+		// The kernel's idea of the end may be behind another mount's records.
+		offset = int64(entry.Attributes.FileSize)
+	}
 	buffered, err := fh.dirtyPages.AddPage(offset, data, fh.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
 	if err != nil {
 		glog.Errorf("AddPage error: %v", err)
@@ -114,9 +145,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		fh.nonAppendWrite = true
 	}
 	// Only an append past all locally owned bytes needs the stored EOF guard.
-	if in.Offset > entry.Attributes.FileSize && wfs.isAppendWrite(in) {
-		if !fh.pendingAppend || in.Offset < fh.pendingAppendOffset {
-			fh.pendingAppendOffset = in.Offset
+	if offset > int64(entry.Attributes.FileSize) && wfs.isAppendWrite(in) {
+		if !fh.pendingAppend || uint64(offset) < fh.pendingAppendOffset {
+			fh.pendingAppendOffset = uint64(offset)
 		}
 		fh.pendingAppend = true
 	}
@@ -128,7 +159,6 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// POSIX: writes update mtime and ctime. Stamp the entry now so the
 	// flush path persists the write time rather than overwriting any
 	// user-set mtime (e.g., utimes/touch -m -d) at flush time.
-	writeNow := time.Unix(0, tsNs)
 	entry.Attributes.Mtime = writeNow.Unix()
 	entry.Attributes.MtimeNs = int32(writeNow.Nanosecond())
 	entry.Attributes.Ctime = writeNow.Unix()
@@ -146,8 +176,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		fh.contentType = detectMountMimeType(entry.Name, data)
 	}
 
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	fh.dirtyContent = true
+	fh.changedHere()
 
 	// Invalidate the mtime cache so the next Open will not set FOPEN_KEEP_CACHE.
 	wfs.invalidateOpenMtimeCache(in.NodeId)
@@ -156,12 +187,14 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	// bits. For an unknown caller the kernel decides: it clears the bits
 	// itself before a buffered write, and flags a direct I/O write by a
 	// caller without CAP_FSETID.
+	killSetId := in.Uid != 0
 	if in.Uid == unknownCallerId {
-		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
-			entry.Attributes.FileMode &^= 0o6000
-		}
-	} else if in.Uid != 0 {
+		killSetId = in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0
+	}
+	if killSetId && entry.Attributes.FileMode&0o6000 != 0 {
+		entry.Lock()
 		entry.Attributes.FileMode &^= 0o6000
+		entry.Unlock()
 	}
 
 	if IsDebugFileReadWrite {

@@ -301,18 +301,27 @@ func CreateEntryWithResponse(ctx context.Context, client SeaweedFilerClient, req
 		}
 		return nil, fmt.Errorf("CreateEntry: %w", err)
 	}
-	if resp.ErrorCode != FilerError_OK {
+	if err = CreateEntryResponseError(resp, request.Directory, request.Entry.Name); err != nil {
 		glog.V(1).InfofCtx(ctx, "create entry %s/%s %v: %v (code %v)", request.Directory, request.Entry.Name, request.OExcl, resp.Error, resp.ErrorCode)
-		if sentinel := FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
-			return nil, fmt.Errorf("CreateEntry %s/%s: %w", request.Directory, request.Entry.Name, sentinel)
-		}
-		return nil, fmt.Errorf("CreateEntry: %w", errors.New(resp.Error))
-	}
-	if resp.Error != "" {
-		glog.V(1).InfofCtx(ctx, "create entry %s/%s %v: %v", request.Directory, request.Entry.Name, request.OExcl, resp.Error)
-		return nil, fmt.Errorf("CreateEntry: %w", errors.New(resp.Error))
+		return nil, err
 	}
 	return resp, nil
+}
+
+// CreateEntryResponseError returns the refusal resp reports for a create of
+// directory/name, or nil.
+func CreateEntryResponseError(resp *CreateEntryResponse, directory, name string) error {
+	if sentinel := FilerErrorToSentinel(resp.GetErrorCode()); sentinel != nil {
+		return fmt.Errorf("CreateEntry %s/%s: %w", directory, name, sentinel)
+	}
+	// Filers before the error codes send only the text, "EEXIST: entry <path> already exists".
+	if resp.GetErrorCode() == FilerError_OK && strings.HasPrefix(resp.GetError(), "EEXIST: ") {
+		return fmt.Errorf("CreateEntry %s/%s: %w", directory, name, ErrEntryAlreadyExists)
+	}
+	if resp.GetErrorCode() != FilerError_OK || resp.GetError() != "" {
+		return fmt.Errorf("CreateEntry: %w", errors.New(resp.GetError()))
+	}
+	return nil
 }
 
 // SnapshotExtended clones extended attributes for use as an UpdateEntry
@@ -393,6 +402,28 @@ var (
 	ErrLockNotHeld         = errors.New("lock not held")
 	ErrStoreNotShared      = errors.New("store not shared")
 )
+
+// NotWriteOwnerReason marks a routed write refused by a filer whose own ring
+// names another write owner for the key. Nothing was applied.
+const NotWriteOwnerReason = "NOT_WRITE_OWNER"
+
+// NotWriteOwnerMessage starts that refusal's message, which is all a stream
+// reply keeps of it.
+const NotWriteOwnerMessage = "not the write owner of "
+
+// IsNotWriteOwner reports whether err is a filer's NOT_WRITE_OWNER refusal.
+func IsNotWriteOwner(err error) bool {
+	st, ok := util.ServerStatus(err)
+	if !ok || st.Code() != codes.Unavailable {
+		return false
+	}
+	for _, d := range st.Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetReason() == NotWriteOwnerReason {
+			return true
+		}
+	}
+	return false
+}
 
 // FilerErrorToSentinel maps a proto FilerError code to its sentinel error.
 // Returns nil for OK or unknown codes.
@@ -502,7 +533,7 @@ func IsCreate(event *SubscribeMetadataResponse) bool {
 func IsUpdate(event *SubscribeMetadataResponse) bool {
 	return event.EventNotification.NewEntry != nil &&
 		event.EventNotification.OldEntry != nil &&
-		event.Directory == event.EventNotification.NewParentPath &&
+		event.Directory == MetadataEventTargetDirectory(event) &&
 		event.EventNotification.NewEntry.Name == event.EventNotification.OldEntry.Name
 }
 
@@ -513,7 +544,7 @@ func IsDelete(event *SubscribeMetadataResponse) bool {
 func IsRename(event *SubscribeMetadataResponse) bool {
 	return event.EventNotification.NewEntry != nil &&
 		event.EventNotification.OldEntry != nil &&
-		(event.Directory != event.EventNotification.NewParentPath ||
+		(event.Directory != MetadataEventTargetDirectory(event) ||
 			event.EventNotification.NewEntry.Name != event.EventNotification.OldEntry.Name)
 }
 
@@ -623,7 +654,15 @@ func MetadataDirectoryMayMatchSubscription(dir []byte, pathPrefix string, pathPr
 	}
 	// matching cleans the joined path, so only a clean dir can be ruled out
 	for i := 0; i+1 < len(dir); i++ {
-		if dir[i] == '/' && (dir[i+1] == '/' || dir[i+1] == '.') {
+		if dir[i] != '/' {
+			continue
+		}
+		// an empty name, "." or "..", but not a hidden one like ".cache"
+		end := i + 1
+		for end < len(dir) && end < i+3 && dir[end] == '.' {
+			end++
+		}
+		if end == len(dir) || dir[end] == '/' {
 			return true
 		}
 	}

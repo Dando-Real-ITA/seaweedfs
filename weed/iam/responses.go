@@ -19,6 +19,13 @@ type IAMTag struct {
 	Value string `xml:"Value"`
 }
 
+// IAMUser is the User element of CreateUser and GetUser. The actions that list
+// users return them without their tags, as AWS does.
+type IAMUser struct {
+	iam.User
+	Tags []*IAMTag `xml:"Tags>member"`
+}
+
 // OpenIDConnectProviderListEntry is one element of ListOpenIDConnectProviders.
 type OpenIDConnectProviderListEntry struct {
 	Arn string `xml:"Arn"`
@@ -154,6 +161,18 @@ type ListPoliciesResponse struct {
 	CommonResponse
 }
 
+// ListEntitiesForPolicyResponse is the response for ListEntitiesForPolicy action.
+type ListEntitiesForPolicyResponse struct {
+	XMLName                     xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListEntitiesForPolicyResponse"`
+	ListEntitiesForPolicyResult struct {
+		PolicyGroups []*iam.PolicyGroup `xml:"PolicyGroups>member"`
+		PolicyUsers  []*iam.PolicyUser  `xml:"PolicyUsers>member"`
+		PolicyRoles  []*iam.PolicyRole  `xml:"PolicyRoles>member"`
+		IsTruncated  bool               `xml:"IsTruncated"`
+	} `xml:"ListEntitiesForPolicyResult"`
+	CommonResponse
+}
+
 // GetPolicyResponse is the response for GetPolicy action.
 type GetPolicyResponse struct {
 	XMLName         xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetPolicyResponse"`
@@ -202,7 +221,7 @@ type DeletePolicyVersionResponse struct {
 type CreateUserResponse struct {
 	XMLName          xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ CreateUserResponse"`
 	CreateUserResult struct {
-		User iam.User `xml:"User"`
+		User IAMUser `xml:"User"`
 	} `xml:"CreateUserResult"`
 	CommonResponse
 }
@@ -217,7 +236,7 @@ type DeleteUserResponse struct {
 type GetUserResponse struct {
 	XMLName       xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetUserResponse"`
 	GetUserResult struct {
-		User iam.User `xml:"User"`
+		User IAMUser `xml:"User"`
 	} `xml:"GetUserResult"`
 	CommonResponse
 }
@@ -620,5 +639,26 @@ type ListAttachedRolePoliciesResponse struct {
 		AttachedPolicies []*IAMAttachedPolicy `xml:"AttachedPolicies>member"`
 		IsTruncated      bool                 `xml:"IsTruncated"`
 	} `xml:"ListAttachedRolePoliciesResult"`
+	CommonResponse
+}
+
+// ListRolePoliciesResponse is the response for ListRolePolicies.
+type ListRolePoliciesResponse struct {
+	XMLName                xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListRolePoliciesResponse"`
+	ListRolePoliciesResult struct {
+		PolicyNames []string `xml:"PolicyNames>member"`
+		IsTruncated bool     `xml:"IsTruncated"`
+	} `xml:"ListRolePoliciesResult"`
+	CommonResponse
+}
+
+// ListInstanceProfilesForRoleResponse is the response for
+// ListInstanceProfilesForRole.
+type ListInstanceProfilesForRoleResponse struct {
+	XMLName                           xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ ListInstanceProfilesForRoleResponse"`
+	ListInstanceProfilesForRoleResult struct {
+		InstanceProfiles []string `xml:"InstanceProfiles>member"`
+		IsTruncated      bool     `xml:"IsTruncated"`
+	} `xml:"ListInstanceProfilesForRoleResult"`
 	CommonResponse
 }

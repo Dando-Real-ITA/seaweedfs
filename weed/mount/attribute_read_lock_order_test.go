@@ -76,7 +76,7 @@ func attributeReadLockScenario(t *testing.T) {
 	// Model the background WRITE which makes retention necessary after the owner
 	// has committed. No unprotected flag write overlaps a running handler.
 	active := w.fhLockTable.AcquireLock("test background write", fh.fh, util.ExclusiveLock)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	w.fhLockTable.ReleaseLock(fh.fh, active)
 	// Hold a reader on entryLock until retention is demonstrably waiting for its
 	// writer lock. The old path has no active lock; the fix already owns it.
@@ -165,9 +165,9 @@ func TestAttributeSnapshotReadLockOrder(t *testing.T) {
 // test arrangement. No sleep is used to make either handler win a race.
 func waitAttributeReadFrame(t *testing.T, caller string, blocked ...string) {
 	t.Helper()
+	buf := make([]byte, 8<<20) // the tests before leave thousands of goroutines
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
 			if !strings.Contains(stack, caller) {
@@ -235,7 +235,7 @@ func attributeTruncateLockScenario(t *testing.T) {
 		t.Fatal("chmod did not reach owner commit hook")
 	}
 	active := w.fhLockTable.AcquireLock("test pending content", fh.fh, util.ExclusiveLock)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	w.fhLockTable.ReleaseLock(fh.fh, active)
 	fh.entryLock.RLock()
 	truncateDone := make(chan fuse.Status, 1)
@@ -280,9 +280,9 @@ func attributeTruncateLockScenario(t *testing.T) {
 }
 func waitAttributeLockPair(t *testing.T, pairs [][2]string) {
 	t.Helper()
+	buf := make([]byte, 8<<20)
 	end := time.Now().Add(5 * time.Second)
 	for time.Now().Before(end) {
-		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
 			header, _, _ := strings.Cut(stack, "\n")

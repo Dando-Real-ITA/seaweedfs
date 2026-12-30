@@ -63,6 +63,8 @@ type tableAppendWriter struct {
 	runBytes int64
 	// fence is an attribute of the table entry that refuses the commit
 	fence string
+	// pastClaim is a claim on the table entry the commit goes past
+	pastClaim string
 	// stamped is the timestamp of the snapshot a commit published
 	stamped time.Time
 	// held is the table lock the commit is written under, when the caller
@@ -192,7 +194,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 	var attemptBase table.Metadata
 	var stamped time.Time
 	var catalog func(*filer_pb.Entry) error
-	opts := commitOptions{save: w.save(), fence: w.fence, held: w.held, catalog: func(entry *filer_pb.Entry) error {
+	opts := commitOptions{save: w.save(), fence: w.fence, pastClaim: w.pastClaim, held: w.held, catalog: func(entry *filer_pb.Entry) error {
 		if catalog == nil {
 			return nil
 		}
@@ -245,7 +247,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 		}
 		snapshotID := newAppendSnapshotID(current)
 		attemptSnapshotID = snapshotID
-		version := current.Version()
+		version := current.FormatVersion()
 		suffix := compactRandomSuffix()
 		var summary snapshotSummary
 		if len(kept) > 0 {
@@ -266,7 +268,7 @@ func (w *tableAppendWriter) commit(ctx context.Context, tablePath, metadataFileN
 			attemptArtifacts = append(attemptArtifacts, name)
 			manifests = append([]iceberg.ManifestFile{manifest}, manifests...)
 		}
-		sequenceNumber := current.LastSequenceNumber() + 1
+		sequenceNumber := nextSequenceNumber(current)
 		firstRowID := rowLineageFirstRowID(current)
 		var buf bytes.Buffer
 		addedRows, err := writeManifestList(version, &buf, snapshotID, parentID, &sequenceNumber, firstRowID, manifests)

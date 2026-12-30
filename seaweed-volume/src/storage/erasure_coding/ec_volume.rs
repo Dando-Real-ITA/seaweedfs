@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::pb::master_pb;
+use crate::storage::disk_queue::DiskQueue;
 use crate::storage::erasure_coding::ec_locate;
 use crate::storage::erasure_coding::ec_shard::*;
 use crate::storage::erasure_coding::ecj_registry::EcjHold;
-use crate::storage::io::read_exact_at;
+use crate::storage::io::{read_exact_at, read_full_at};
 use crate::storage::io_error::IoErrorTracker;
 use crate::storage::needle::needle::{Needle, NeedleError, get_actual_size};
 use crate::storage::types::*;
@@ -297,6 +298,11 @@ impl EcJournalAppender {
         Ok(())
     }
 
+    /// Whether the volume was closed since it was resolved.
+    pub fn is_closed(&self) -> bool {
+        self.ecj.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
     /// Holds the journal lock, standing in for an append stuck in its fsync.
     #[cfg(test)]
     pub(crate) fn lock_journal(&self) -> MutexGuard<'_, EcJournal> {
@@ -328,7 +334,10 @@ pub struct EcVolume {
     /// Uniform block layout: each shard is one contiguous block of this many
     /// bytes. 0 = legacy 1GiB/1MiB two-tier layout. Loaded from .vif.
     pub block_size: i64,
-    ecx_file: Option<File>,
+    /// False when no .vif config or bitrot sidecar was found and the layout
+    /// fields hold the build defaults.
+    pub layout_recorded: bool,
+    ecx_file: Option<Arc<File>>,
     ecx_file_size: i64,
     ecj: Arc<Mutex<EcJournal>>,
     /// This volume's registration as a holder of its `.ecj` path. Held for as
@@ -349,6 +358,9 @@ pub struct EcVolume {
     /// holding the Store write lock — mirrors Go's `ShardLocationsLock
     /// sync.RWMutex` in `weed/storage/erasure_coding/ec_volume.go`.
     shard_locations: RwLock<ShardLocationCache>,
+    /// Lets one read at a time look the shards up again after it found too few;
+    /// holds when the last such lookup started.
+    pub(crate) shard_relocate: Arc<tokio::sync::Mutex<Option<Instant>>>,
     /// EC volume expiration time (unix epoch seconds), set during EC encode from TTL.
     pub expire_at_sec: u64,
     /// Encode-run identity (unix nanos) loaded from the .vif EcShardConfig. A read
@@ -374,7 +386,7 @@ pub struct EcVolume {
 
     /// Consecutive storage-media errors and the quarantine they lead to,
     /// for EC volume health monitoring.
-    io_errors: IoErrorTracker,
+    io_errors: Arc<IoErrorTracker>,
 }
 
 /// Locate the `.vif` for a (collection, vid) by preferring the data dir
@@ -627,8 +639,87 @@ pub fn ec_shard_config_from(
     collection: &str,
     volume_id: VolumeId,
 ) -> io::Result<(u32, u32, i64)> {
-    let default_ds = crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT as u32;
-    let default_ps = crate::storage::erasure_coding::ec_shard::PARITY_SHARDS_COUNT as u32;
+    Ok(recorded_ec_shard_config(vif, dirs, collection, volume_id)?
+        .unwrap_or(DEFAULT_EC_SHARD_CONFIG))
+}
+
+/// From the EcVolumes one server mounts for a volume id, the one whose layout
+/// its shards are read with, and the encode-time dat size any of them records.
+/// A recorded layout wins over the build defaults. Records that disagree on the
+/// layout, the dat size or the encode run are refused: they come from
+/// different encodes, and either one reads the other's shards at the wrong
+/// offsets. Mirrors Go's `PreferRecordedLayout`.
+pub fn prefer_recorded_layout<'a>(
+    evs: &[&'a EcVolume],
+) -> Result<Option<(&'a EcVolume, i64)>, String> {
+    let mut layout: Option<&EcVolume> = None;
+    let mut sized: Option<&EcVolume> = None;
+    let mut run: Option<&EcVolume> = None;
+    for &ev in evs {
+        if layout.is_none_or(|l| ev.layout_recorded && !l.layout_recorded) {
+            layout = Some(ev);
+        }
+        if sized.is_none() && ev.dat_file_size > 0 {
+            sized = Some(ev);
+        }
+        if run.is_none() && ev.encode_ts_ns != 0 {
+            run = Some(ev);
+        }
+    }
+    let Some(layout) = layout else {
+        return Ok(None);
+    };
+    for &ev in evs {
+        let other = if ev.layout_recorded
+            && (ev.data_shards != layout.data_shards
+                || ev.parity_shards != layout.parity_shards
+                || ev.block_size != layout.block_size)
+        {
+            Some(layout)
+        } else if ev.dat_file_size > 0 && sized.is_some_and(|s| s.dat_file_size != ev.dat_file_size)
+        {
+            sized
+        } else if ev.encode_ts_ns != 0 && run.is_some_and(|r| r.encode_ts_ns != ev.encode_ts_ns) {
+            run
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(format!(
+                "ec volume {}: {} records {}+{} block size {} dat size {} encode {}, but {} records {}+{} block size {} dat size {} encode {}",
+                ev.volume_id.0,
+                other.dir,
+                other.data_shards,
+                other.parity_shards,
+                other.block_size,
+                other.dat_file_size,
+                other.encode_ts_ns,
+                ev.dir,
+                ev.data_shards,
+                ev.parity_shards,
+                ev.block_size,
+                ev.dat_file_size,
+                ev.encode_ts_ns
+            ));
+        }
+    }
+    Ok(Some((layout, sized.map_or(0, |s| s.dat_file_size))))
+}
+
+const DEFAULT_EC_SHARD_CONFIG: (u32, u32, i64) = (
+    crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT as u32,
+    crate::storage::erasure_coding::ec_shard::PARITY_SHARDS_COUNT as u32,
+    0,
+);
+
+/// [`ec_shard_config_from`] without the defaults: `None` when neither the vif
+/// nor a bitrot sidecar records the layout.
+fn recorded_ec_shard_config(
+    vif: Option<&crate::storage::volume::VifVolumeInfo>,
+    dirs: &[&str],
+    collection: &str,
+    volume_id: VolumeId,
+) -> io::Result<Option<(u32, u32, i64)>> {
     // Sum as u64: counts near the u32 ceiling would wrap and pass the bound.
     let usable =
         |ds: u32, ps: u32| ds > 0 && ps > 0 && (ds as u64 + ps as u64) <= MAX_SHARD_COUNT as u64;
@@ -652,7 +743,7 @@ pub fn ec_shard_config_from(
         // every read to the wrong shard offset. Refuse the mount rather
         // than serve those bytes or silently pick a layout.
         validate_block_size(ec.block_size)?;
-        return Ok((ec.data_shards, ec.parity_shards, ec.block_size));
+        return Ok(Some((ec.data_shards, ec.parity_shards, ec.block_size)));
     }
     // With no usable vif config the sidecar is the ONLY record of this volume's
     // layout, so the three answers stay distinct: absent EVERYWHERE means the
@@ -680,7 +771,7 @@ pub fn ec_shard_config_from(
         }
     }
     if path.is_empty() {
-        return Ok((default_ds, default_ps, 0));
+        return Ok(None);
     }
     let prot = crate::storage::erasure_coding::ec_bitrot::load_bitrot_sidecar(&path)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("read {}: {}", path, e)))?;
@@ -711,7 +802,7 @@ pub fn ec_shard_config_from(
     }
     validate_block_size(ec.block_size)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {}", path, e)))?;
-    Ok((ec.data_shards, ec.parity_shards, ec.block_size))
+    Ok(Some((ec.data_shards, ec.parity_shards, ec.block_size)))
 }
 
 /// Reports whether a `.vif`-recorded shard block size is one an encoder could
@@ -830,8 +921,10 @@ impl EcVolume {
         // Both directories: a split -dir/-dir.idx layout keeps the .ecsum with
         // the INDEX, and it is the only layout record a volume whose vif is
         // absent or config-free still has.
-        let (data_shards, parity_shards, block_size) =
-            ec_shard_config_from(vif.as_ref(), &[dir, dir_idx], collection, volume_id)?;
+        let recorded =
+            recorded_ec_shard_config(vif.as_ref(), &[dir, dir_idx], collection, volume_id)?;
+        let layout_recorded = recorded.is_some();
+        let (data_shards, parity_shards, block_size) = recorded.unwrap_or(DEFAULT_EC_SHARD_CONFIG);
 
         let total_shards = (data_shards + parity_shards) as usize;
         let mut shards = Vec::with_capacity(total_shards);
@@ -882,6 +975,7 @@ impl EcVolume {
             data_shards,
             parity_shards,
             block_size,
+            layout_recorded,
             ecx_file: None,
             ecx_file_size: 0,
             ecj: Arc::default(),
@@ -890,12 +984,13 @@ impl EcVolume {
             disk_type: DiskType::default(),
             ecx_actual_dir: dir_idx.to_string(),
             shard_locations: RwLock::new(ShardLocationCache::default()),
+            shard_relocate: Arc::default(),
             expire_at_sec,
             encode_ts_ns,
             bitrot: None,
             bitrot_status: crate::storage::erasure_coding::ec_bitrot::BitrotStatus::Off,
             bitrot_source_dir: String::new(),
-            io_errors: IoErrorTracker::default(),
+            io_errors: Arc::default(),
         };
 
         // Open .ecx file (sorted index) in read/write mode for in-place deletion marking.
@@ -955,7 +1050,7 @@ impl EcVolume {
         };
         let file = open_volume_file(OpenOptions::new().read(true).write(true), &ecx_path)?;
         vol.ecx_file_size = file.metadata()?.len() as i64;
-        vol.ecx_file = Some(file);
+        vol.ecx_file = Some(Arc::new(file));
 
         // Open .ecj file (deletion journal) — use ecx_actual_dir for consistency.
         // Note: Go does NOT replay .ecj into .ecx at volume load (RebuildEcxFile
@@ -1527,10 +1622,7 @@ impl EcVolume {
 
     /// Reports whether the given needle id is in the in-memory deleted set.
     pub fn is_needle_deleted(&self, needle_id: NeedleId) -> bool {
-        self.deleted_needles
-            .read()
-            .map(|s| s.contains(&needle_id))
-            .unwrap_or(false)
+        contains_needle(&self.deleted_needles, needle_id)
     }
 
     // ---- File names ----
@@ -1904,54 +1996,39 @@ impl EcVolume {
 
     /// Find a needle's offset and size in the sorted .ecx index via binary search.
     pub fn find_needle_from_ecx(&self, needle_id: NeedleId) -> io::Result<Option<(Offset, Size)>> {
-        let ecx_file = self
-            .ecx_file
-            .as_ref()
-            .ok_or_else(|| io::Error::other("ecx file not open"))?;
+        self.index().find(needle_id)
+    }
 
-        let entry_count = self.ecx_file_size as usize / NEEDLE_MAP_ENTRY_SIZE;
-        if entry_count == 0 {
-            return Ok(None);
+    /// The index, for a lookup without the store lock.
+    pub fn index(&self) -> EcIndex {
+        EcIndex {
+            ecx_file: self.ecx_file.clone(),
+            ecx_file_size: self.ecx_file_size,
+            deleted_needles: self.deleted_needles.clone(),
+            io_errors: self.io_errors.clone(),
+            disk: DiskQueue::of(&self.ecx_actual_dir),
         }
+    }
 
-        // Binary search
-        let mut lo: usize = 0;
-        let mut hi: usize = entry_count;
-        let mut entry_buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+    /// Whether `index` is of this volume, not of one mounted before with the id.
+    pub fn has_index(&self, index: &EcIndex) -> bool {
+        Arc::ptr_eq(&self.io_errors, &index.io_errors)
+    }
 
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let file_offset = (mid * NEEDLE_MAP_ENTRY_SIZE) as u64;
+    /// Held for writing, it stops lookups as a disk that hangs does.
+    #[cfg(test)]
+    pub(crate) fn deleted_needles_for_test(&self) -> Arc<RwLock<HashSet<NeedleId>>> {
+        self.deleted_needles.clone()
+    }
 
-            // Positional read so concurrent find_needle_from_ecx calls on the
-            // shared .ecx handle don't interleave a seek and a read and corrupt
-            // each other's binary search.
-            if let Err(e) = read_exact_at(ecx_file, &mut entry_buf, file_offset) {
-                self.check_read_write_error(Some(&e));
-                return Err(e);
-            }
-
-            let (key, offset, size) = idx_entry_from_bytes(&entry_buf);
-            if key == needle_id {
-                // Apply runtime deletion state on top of the sealed .ecx
-                // lookup: a needle in the in-memory deleted set is
-                // reported with TOMBSTONE_FILE_SIZE even though the .ecx
-                // record itself is untouched.
-                if self.is_needle_deleted(needle_id) {
-                    self.check_read_write_error(None);
-                    return Ok(Some((offset, TOMBSTONE_FILE_SIZE)));
-                }
-                self.check_read_write_error(None);
-                return Ok(Some((offset, size)));
-            } else if key < needle_id {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-
-        self.check_read_write_error(None);
-        Ok(None)
+    /// A mounted shard, for a read without the store lock.
+    pub fn shard_file(&self, shard_id: ShardId) -> Option<EcShardFile> {
+        let shard = self.shards.get(shard_id as usize)?.as_ref()?;
+        Some(EcShardFile {
+            file: shard.shared_file()?,
+            io_errors: self.io_errors.clone(),
+            disk: DiskQueue::of(&shard.dir),
+        })
     }
 
     /// Length every shard of this encode has, from the source size and block
@@ -2037,17 +2114,21 @@ impl EcVolume {
         &self,
         needle_id: NeedleId,
     ) -> io::Result<Option<(Offset, Size, Vec<ec_locate::Interval>)>> {
-        let (offset, size) = match self.find_needle_from_ecx(needle_id)? {
-            Some((o, s)) => (o, s),
-            None => return Ok(None),
-        };
+        Ok(self.locate_entry(self.find_needle_from_ecx(needle_id)?))
+    }
 
+    /// `locate_needle` for an entry that the index lookup has found: `None` for a
+    /// needle that is absent or deleted.
+    pub fn locate_entry(
+        &self,
+        entry: Option<(Offset, Size)>,
+    ) -> Option<(Offset, Size, Vec<ec_locate::Interval>)> {
+        let (offset, size) = entry?;
         if size.is_deleted() || offset.is_zero() {
-            return Ok(None);
+            return None;
         }
-
         let intervals = self.locate_ec_shard_needle_interval(offset.to_actual_offset(), size);
-        Ok(Some((offset, size, intervals)))
+        Some((offset, size, intervals))
     }
 
     /// Read a full needle from locally available EC shards.
@@ -2133,53 +2214,6 @@ impl EcVolume {
             return s.file_size();
         }
         0
-    }
-
-    /// Walk the .ecx index and return (file_count, file_deleted_count, total_size).
-    /// total_size sums size.Raw() for all entries (including deleted), matching Go's WalkIndex.
-    pub fn walk_ecx_stats(&self) -> io::Result<(u64, u64, u64)> {
-        let ecx_file = match self.ecx_file.as_ref() {
-            Some(f) => f,
-            None => return Ok((0, 0, 0)),
-        };
-
-        let entry_count = self.ecx_file_size as usize / NEEDLE_MAP_ENTRY_SIZE;
-        let mut files: u64 = 0;
-        let mut files_deleted: u64 = 0;
-        let mut total_size: u64 = 0;
-        let mut entry_buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
-
-        for i in 0..entry_count {
-            let file_offset = (i * NEEDLE_MAP_ENTRY_SIZE) as u64;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                ecx_file.read_exact_at(&mut entry_buf, file_offset)?;
-            }
-            #[cfg(windows)]
-            {
-                // Positional read so concurrent readers of the shared .ecx
-                // handle can't interleave seek/read. Mirrors the
-                // read_exact_at helper at the bottom of this file.
-                read_exact_at(ecx_file, &mut entry_buf, file_offset)?;
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                compile_error!("Platform not supported: only unix and windows are supported");
-            }
-            let (_key, _offset, size) = idx_entry_from_bytes(&entry_buf);
-            // Match Go's Size.Raw(): tombstone (-1) returns 0, other negatives return abs
-            if !size.is_tombstone() {
-                total_size += size.0.unsigned_abs() as u64;
-            }
-            if size.is_deleted() {
-                files_deleted += 1;
-            } else {
-                files += 1;
-            }
-        }
-
-        Ok((files, files_deleted, total_size))
     }
 
     /// ScrubIndex verifies index integrity of an EC volume.
@@ -2719,6 +2753,144 @@ impl EcVolume {
         self.close_journal();
         self.ecj_hold = None;
     }
+}
+
+/// The index of an EC volume for one lookup or walk. That waits for the disk, so it
+/// runs without the store lock, and the volume can be unmounted meanwhile: the file
+/// stays open until the read is over.
+#[derive(Clone)]
+pub struct EcIndex {
+    ecx_file: Option<Arc<File>>,
+    ecx_file_size: i64,
+    deleted_needles: Arc<RwLock<HashSet<NeedleId>>>,
+    io_errors: Arc<IoErrorTracker>,
+    disk: Arc<DiskQueue>,
+}
+
+impl EcIndex {
+    /// The disk with the `.ecx` and the `.ecj`.
+    pub(crate) fn disk(&self) -> Arc<DiskQueue> {
+        self.disk.clone()
+    }
+
+    /// Whether a delete since the volume was mounted is known without a read.
+    pub(crate) fn has_deleted(&self, needle_id: NeedleId) -> bool {
+        contains_needle(&self.deleted_needles, needle_id)
+    }
+
+    /// Find a needle's offset and size in the sorted .ecx index via binary search.
+    pub fn find(&self, needle_id: NeedleId) -> io::Result<Option<(Offset, Size)>> {
+        let ecx_file = self
+            .ecx_file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("ecx file not open"))?;
+
+        let entry_count = self.ecx_file_size as usize / NEEDLE_MAP_ENTRY_SIZE;
+        if entry_count == 0 {
+            return Ok(None);
+        }
+
+        // Asked before the search and after it: a rebuild of the .ecx writes the
+        // deletes there and then empties the set.
+        let deleted = contains_needle(&self.deleted_needles, needle_id);
+
+        // Binary search
+        let mut lo: usize = 0;
+        let mut hi: usize = entry_count;
+        let mut entry_buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let file_offset = (mid * NEEDLE_MAP_ENTRY_SIZE) as u64;
+
+            // Positional read so concurrent lookups on the
+            // shared .ecx handle don't interleave a seek and a read and corrupt
+            // each other's binary search.
+            if let Err(e) = read_exact_at(ecx_file, &mut entry_buf, file_offset) {
+                self.io_errors.check_read_write_error(Some(&e));
+                return Err(e);
+            }
+
+            let (key, offset, size) = idx_entry_from_bytes(&entry_buf);
+            if key == needle_id {
+                // Apply runtime deletion state on top of the sealed .ecx
+                // lookup: a needle in the in-memory deleted set is
+                // reported with TOMBSTONE_FILE_SIZE even though the .ecx
+                // record itself is untouched.
+                if deleted || contains_needle(&self.deleted_needles, needle_id) {
+                    self.io_errors.check_read_write_error(None);
+                    return Ok(Some((offset, TOMBSTONE_FILE_SIZE)));
+                }
+                self.io_errors.check_read_write_error(None);
+                return Ok(Some((offset, size)));
+            } else if key < needle_id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        self.io_errors.check_read_write_error(None);
+        Ok(None)
+    }
+
+    /// Walk the .ecx index and return (file_count, file_deleted_count, total_size).
+    /// total_size sums size.Raw() for all entries (including deleted), matching Go's WalkIndex.
+    pub fn walk_ecx_stats(&self) -> io::Result<(u64, u64, u64)> {
+        let Some(ecx_file) = self.ecx_file.as_ref() else {
+            return Ok((0, 0, 0));
+        };
+
+        let entry_count = self.ecx_file_size as usize / NEEDLE_MAP_ENTRY_SIZE;
+        let mut files: u64 = 0;
+        let mut files_deleted: u64 = 0;
+        let mut total_size: u64 = 0;
+        let mut entry_buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+
+        for i in 0..entry_count {
+            read_exact_at(ecx_file, &mut entry_buf, (i * NEEDLE_MAP_ENTRY_SIZE) as u64)?;
+            let (_key, _offset, size) = idx_entry_from_bytes(&entry_buf);
+            // Match Go's Size.Raw(): tombstone (-1) returns 0, other negatives return abs
+            if !size.is_tombstone() {
+                total_size += size.0.unsigned_abs() as u64;
+            }
+            if size.is_deleted() {
+                files_deleted += 1;
+            } else {
+                files += 1;
+            }
+        }
+
+        Ok((files, files_deleted, total_size))
+    }
+}
+
+/// A mounted shard for one read, which waits for the disk without the store lock,
+/// as a lookup in `EcIndex` does.
+pub struct EcShardFile {
+    file: Arc<File>,
+    io_errors: Arc<IoErrorTracker>,
+    disk: Arc<DiskQueue>,
+}
+
+impl EcShardFile {
+    pub(crate) fn disk(&self) -> Arc<DiskQueue> {
+        self.disk.clone()
+    }
+
+    /// Fills `buf` unless the shard ends first. Errors count for the volume.
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let read = read_full_at(&self.file, buf, offset);
+        self.io_errors.check_read_write_error(read.as_ref().err());
+        read
+    }
+}
+
+fn contains_needle(needles: &RwLock<HashSet<NeedleId>>, needle_id: NeedleId) -> bool {
+    needles
+        .read()
+        .map(|s| s.contains(&needle_id))
+        .unwrap_or(false)
 }
 
 impl Drop for EcVolume {
@@ -5996,6 +6168,108 @@ mod uniform_layout_tests {
         )
         .unwrap();
         assert_eq!((ds, ps, bs), (12, 4, 3 * 1024 * 1024));
+    }
+
+    fn mount_ec_volume_with_vif(dir: &str, vif: Option<&str>) -> EcVolume {
+        let base = crate::storage::volume::volume_file_name(dir, "", VolumeId(5));
+        std::fs::write(format!("{}.ecx", base), b"").unwrap();
+        if let Some(vif) = vif {
+            std::fs::write(format!("{}.vif", base), vif).unwrap();
+        }
+        EcVolume::new(dir, dir, "", VolumeId(5)).unwrap()
+    }
+
+    const UNIFORM_VIF: &str = r#"{"version":3,"datFileSize":"26214500","ecShardConfig":{"dataShards":10,"parityShards":4,"blockSize":3145728,"encodeTsNs":"1"}}"#;
+
+    #[test]
+    fn prefer_recorded_layout_takes_the_disk_that_records_it() {
+        let (a, b) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let recorded = mount_ec_volume_with_vif(a.path().to_str().unwrap(), Some(UNIFORM_VIF));
+        let defaulted = mount_ec_volume_with_vif(b.path().to_str().unwrap(), None);
+        assert!(recorded.layout_recorded);
+        assert!(!defaulted.layout_recorded);
+        assert_eq!(defaulted.block_size, 0);
+
+        for evs in [[&recorded, &defaulted], [&defaulted, &recorded]] {
+            let (chosen, dat_file_size) = prefer_recorded_layout(&evs).unwrap().unwrap();
+            assert!(std::ptr::eq(chosen, &recorded));
+            assert_eq!(chosen.block_size, 3 * 1024 * 1024);
+            assert_eq!(dat_file_size, 26214500);
+        }
+    }
+
+    #[test]
+    fn prefer_recorded_layout_keeps_a_default_disks_dat_size() {
+        let (a, b) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let no_vif = mount_ec_volume_with_vif(a.path().to_str().unwrap(), None);
+        let config_free = mount_ec_volume_with_vif(
+            b.path().to_str().unwrap(),
+            Some(r#"{"version":3,"datFileSize":"10485860"}"#),
+        );
+        assert!(!config_free.layout_recorded);
+
+        for evs in [[&no_vif, &config_free], [&config_free, &no_vif]] {
+            let (chosen, dat_file_size) = prefer_recorded_layout(&evs).unwrap().unwrap();
+            assert_eq!(chosen.block_size, 0);
+            assert_eq!(dat_file_size, 10485860);
+        }
+    }
+
+    #[test]
+    fn prefer_recorded_layout_refuses_disagreeing_records() {
+        let vif = |dat_file_size: i64, block_size: i64, encode_ts_ns: i64| {
+            format!(
+                r#"{{"version":3,"datFileSize":"{}","ecShardConfig":{{"dataShards":10,"parityShards":4,"blockSize":{},"encodeTsNs":"{}"}}}}"#,
+                dat_file_size, block_size, encode_ts_ns
+            )
+        };
+        let (size, block) = (26214500, 3 * 1024 * 1024);
+        let cases: [(&str, Vec<String>); 5] = [
+            ("block size", vec![vif(size, block, 1), vif(size, 0, 1)]),
+            ("encode run", vec![vif(size, block, 1), vif(size, block, 2)]),
+            (
+                "encode run past a zero",
+                vec![
+                    vif(size, block, 0),
+                    vif(size, block, 1),
+                    vif(size, block, 2),
+                ],
+            ),
+            (
+                "dat size",
+                vec![vif(size, block, 1), vif(size + 1, block, 1)],
+            ),
+            (
+                "dat size past a zero",
+                vec![
+                    vif(0, block, 0),
+                    vif(size, block, 1),
+                    vif(size + 1, block, 0),
+                ],
+            ),
+        ];
+        for (name, vifs) in cases {
+            let dirs: Vec<_> = vifs
+                .iter()
+                .map(|_| tempfile::TempDir::new().unwrap())
+                .collect();
+            let vols: Vec<EcVolume> = dirs
+                .iter()
+                .zip(&vifs)
+                .map(|(d, v)| mount_ec_volume_with_vif(d.path().to_str().unwrap(), Some(v)))
+                .collect();
+            let mut evs: Vec<&EcVolume> = vols.iter().collect();
+            for _ in 0..evs.len() {
+                assert!(prefer_recorded_layout(&evs).is_err(), "{}", name);
+                evs.rotate_left(1);
+            }
+        }
     }
 
     /// Same, for the sidecar: with no .vif anywhere it is the surviving record

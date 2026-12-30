@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -70,7 +71,7 @@ func TestDeletionLedgerSnapshotAndRecover(t *testing.T) {
 	store := newStubFilerStore()
 	f := newLedgerTestFiler(store)
 
-	f.queueDeletions(false, "1,01", "1,02", "1,03")
+	f.queueDeletions("", false, "1,01", "1,02", "1,03")
 	f.snapshotDeletionLedger()
 
 	persisted, ok := readPersistedLedger(t, f)
@@ -136,7 +137,7 @@ func TestDeletionLedgerRetryKeepsEntry(t *testing.T) {
 	store := newStubFilerStore()
 	f := newLedgerTestFiler(store)
 
-	f.queueDeletions(false, "9,01")
+	f.queueDeletions("", false, "9,01")
 	f.snapshotDeletionLedger()
 
 	// A retryable outcome deliberately does NOT call forgetDeletion, so the id
@@ -158,7 +159,7 @@ func TestDeletionLedgerDisabled(t *testing.T) {
 	withPersistedConfig(t, true)
 	store := newStubFilerStore()
 	fOn := newLedgerTestFiler(store)
-	fOn.queueDeletions(false, "5,01")
+	fOn.queueDeletions("", false, "5,01")
 	fOn.snapshotDeletionLedger()
 	if _, ok := readPersistedLedger(t, fOn); !ok {
 		t.Fatalf("setup: expected a persisted ledger with persist enabled")
@@ -169,7 +170,7 @@ func TestDeletionLedgerDisabled(t *testing.T) {
 
 	// 1. Snapshot does not touch KV (no new writes, no clear).
 	f := newLedgerTestFiler(store)
-	f.queueDeletions(false, "6,01") // in-memory only
+	f.queueDeletions("", false, "6,01") // in-memory only
 	f.snapshotDeletionLedger()
 	persisted, ok := readPersistedLedger(t, f)
 	if !ok {
@@ -198,8 +199,8 @@ func TestDeletionLedgerScopedPerFiler(t *testing.T) {
 	fB := newLedgerTestFiler(store)
 	fB.Dlm = lock_manager.NewDistributedLockManager("filer-b:8888")
 
-	fA.queueDeletions(false, "1,01")
-	fB.queueDeletions(false, "2,02")
+	fA.queueDeletions("", false, "1,01")
+	fB.queueDeletions("", false, "2,02")
 	fA.snapshotDeletionLedger()
 	fB.snapshotDeletionLedger()
 
@@ -237,7 +238,7 @@ func TestDeletionLedgerChunked(t *testing.T) {
 	for i := 0; i < 4000; i++ {
 		ids = append(ids, fmt.Sprintf("7,%08xbeefcafe", i))
 	}
-	f.queueDeletions(false, ids...)
+	f.queueDeletions("", false, ids...)
 	f.snapshotDeletionLedger()
 
 	raw, err := f.Store.KvGet(context.Background(), []byte(f.deletionLedgerKey()))
@@ -280,7 +281,7 @@ func TestDeletionLedgerReadFailureBlocksPersistence(t *testing.T) {
 		t.Fatalf("reload should report the ledger as unusable")
 	}
 
-	f.queueDeletions(false, "1,01")
+	f.queueDeletions("", false, "1,01")
 	f.snapshotDeletionLedger()
 	if len(store.kv) != 0 {
 		t.Fatalf("snapshot must not overwrite a ledger that was never read, wrote %v", store.kv)
@@ -303,7 +304,7 @@ func TestDeletionLedgerRecoveryKeepsIdsPending(t *testing.T) {
 	withPersistedConfig(t, true)
 	store := newStubFilerStore()
 	f := newLedgerTestFiler(store)
-	f.queueDeletions(false, "1,01", "1,02")
+	f.queueDeletions("", false, "1,01", "1,02")
 	f.snapshotDeletionLedger()
 
 	util.GetViper().Set("filer.deleteQueue.recoveryGrace", time.Hour)
@@ -332,7 +333,7 @@ func TestDeletionLedgerZeroValueFiler(t *testing.T) {
 		DeletionRetryQueue:  NewDeletionRetryQueue(),
 		deletionQuit:        make(chan struct{}),
 	}
-	f.queueDeletions(false, "0,01")
+	f.queueDeletions("", false, "0,01")
 	if f.pendingDeletionCount() != 1 {
 		t.Fatalf("zero-value filer should lazily init the ledger, got %d", f.pendingDeletionCount())
 	}
@@ -358,7 +359,7 @@ func TestDeletionLedgerMissingPartBlocks(t *testing.T) {
 	if f.reloadDeletionLedger() {
 		t.Fatalf("a manifest referencing a missing part is corrupt, not absent")
 	}
-	f.queueDeletions(false, "9,99")
+	f.queueDeletions("", false, "9,99")
 	f.snapshotDeletionLedger()
 	if got := string(store.kv[key]); got != `{"parts":2,"gen":4}` {
 		t.Fatalf("unread ledger must not be overwritten, got %q", got)
@@ -373,7 +374,7 @@ func TestDeletionLedgerAddressChangeClaim(t *testing.T) {
 	store := newStubFilerStore()
 	fOld := newLedgerTestFiler(store)
 	fOld.Dlm = lock_manager.NewDistributedLockManager("filer-old:8888")
-	fOld.queueDeletions(false, "1,01", "1,02")
+	fOld.queueDeletions("", false, "1,01", "1,02")
 	fOld.snapshotDeletionLedger()
 
 	fNew := newLedgerTestFiler(store)
@@ -409,14 +410,14 @@ func TestDeletionLedgerGenerationPublish(t *testing.T) {
 	for i := 0; i < 4000; i++ {
 		ids = append(ids, fmt.Sprintf("7,%08xbeefcafe", i))
 	}
-	f.queueDeletions(false, ids...)
+	f.queueDeletions("", false, ids...)
 	f.snapshotDeletionLedger()
 	key := f.deletionLedgerKey()
 	if _, err := store.KvGet(context.Background(), deletionLedgerGenPartKey(key, 1, 0)); err != nil {
 		t.Fatalf("generation 1 part must exist, got %v", err)
 	}
 
-	f.queueDeletions(false, "8,08")
+	f.queueDeletions("", false, "8,08")
 	f.snapshotDeletionLedger()
 	if _, err := store.KvGet(context.Background(), deletionLedgerGenPartKey(key, 2, 0)); err != nil {
 		t.Fatalf("generation 2 part must exist, got %v", err)
@@ -445,18 +446,18 @@ func TestDeletionLedgerStalePartsRetried(t *testing.T) {
 	for i := 0; i < 4000; i++ {
 		ids = append(ids, fmt.Sprintf("7,%08xbeefcafe", i))
 	}
-	f.queueDeletions(false, ids...)
+	f.queueDeletions("", false, ids...)
 	f.snapshotDeletionLedger()
 	key := f.deletionLedgerKey()
 
 	store.kvDeleteErr = errors.New("delete down")
-	f.queueDeletions(false, "8,08")
+	f.queueDeletions("", false, "8,08")
 	f.snapshotDeletionLedger()
 	if len(f.deletionLedgerStale) == 0 {
 		t.Fatalf("failed part deletes must be tracked for retry")
 	}
 	store.kvDeleteErr = nil
-	f.queueDeletions(false, "8,09")
+	f.queueDeletions("", false, "8,09")
 	f.snapshotDeletionLedger()
 	if len(f.deletionLedgerStale) != 0 {
 		t.Fatalf("stale parts must flush once deletes work, got %v", f.deletionLedgerStale)
@@ -516,6 +517,39 @@ func TestDeletionLedgerUnreadableForeignBlocks(t *testing.T) {
 	}
 }
 
+// refusedOnceStore refuses the first write of a key, as a SQL database that gave
+// up waiting for a lock does.
+type refusedOnceStore struct {
+	*stubFilerStore
+	key string
+}
+
+func (s *refusedOnceStore) KvPut(ctx context.Context, key []byte, value []byte) error {
+	if string(key) == s.key {
+		s.key = ""
+		return errors.New("lock wait timeout exceeded")
+	}
+	return s.stubFilerStore.KvPut(ctx, key, value)
+}
+
+// The index is what leads a filer that restarts under a new address to the
+// ledger, so a refused write of it is tried again, over what a peer may have
+// written in between.
+func TestDeletionLedgerIndexWriteIsTriedAgain(t *testing.T) {
+	withPersistedConfig(t, true)
+	store := &refusedOnceStore{stubFilerStore: newStubFilerStore(), key: KvKeyDeletionLedgerIndex}
+	f := newLedgerTestFiler(store)
+	f.Dlm = lock_manager.NewDistributedLockManager("filer-a:8888")
+
+	f.queueDeletions("", false, "1,01")
+	f.snapshotDeletionLedger()
+
+	keys, err := f.readLedgerIndex(context.Background())
+	if err != nil || !slices.Equal(keys, []string{KvKeyDeletionLedger + ".filer-a:8888"}) {
+		t.Fatalf("index = %v, %v, want this filer's ledger", keys, err)
+	}
+}
+
 // A live filer's ledger is not deleted when it republished between the claim's
 // read and cleanup: the source stays and its newer ids merge into the claim.
 // The hook swaps the source content on its second read — the claim's first
@@ -556,15 +590,56 @@ func TestDeletionLedgerClaimKeepsChangedSource(t *testing.T) {
 	}
 }
 
+// A busy filer can have a million deletions pending, and the claim runs before
+// the new filer serves: comparing every id with every other takes hours.
+func TestDeletionLedgerClaimMergesALargeChangedSource(t *testing.T) {
+	withPersistedConfig(t, true)
+	store := newStubFilerStore()
+	srcKey := KvKeyDeletionLedger + ".filer-old:8888"
+	const count = 300_000
+	ledger := func(first int) []byte {
+		ids := make([]string, count)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("%d,%016x", 1+i%50, first+i)
+		}
+		payload, _ := json.Marshal(ids)
+		return payload
+	}
+	store.kv[srcKey] = ledger(0)
+	index, _ := json.Marshal([]string{srcKey})
+	store.kv[KvKeyDeletionLedgerIndex] = index
+	srcReads := 0
+	store.kvGetHook = func(key []byte) {
+		if string(key) == srcKey {
+			if srcReads++; srcReads == 2 {
+				store.kv[srcKey] = ledger(count / 2)
+			}
+		}
+	}
+
+	f := newLedgerTestFiler(store)
+	f.Dlm = lock_manager.NewDistributedLockManager("filer-new:9999")
+	claimed := make(chan bool, 1)
+	go func() { claimed <- f.reloadDeletionLedger() }()
+	select {
+	case ok := <-claimed:
+		if want := count + count/2; !ok || f.pendingDeletionCount() != want {
+			t.Fatalf("claim succeeded %v with %d ids, want %d", ok, f.pendingDeletionCount(), want)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the claim of a ledger with %d ids is not done after 30 s", count)
+	}
+}
+
 // An expired retry item must not erase a newer enqueue for the same file id:
 // expiry forgets only the epoch the retry item recorded.
 func TestForgetDeletionEpochSkipsNewer(t *testing.T) {
 	withPersistedConfig(t, true)
 	f := newLedgerTestFiler(newStubFilerStore())
 
-	f.queueDeletions(false, "1,01")
+	f.queueDeletions("", false, "1,01")
 	oldEpoch := f.deletionEpoch("1,01")
-	f.queueDeletions(false, "1,01") // re-enqueue bumps the epoch
+	f.queueDeletions("", false, "1,01") // re-enqueue bumps the epoch
 	newEpoch := f.deletionEpoch("1,01")
 	if oldEpoch == newEpoch {
 		t.Fatalf("re-enqueue must bump the epoch")
@@ -612,7 +687,7 @@ func TestDeletionLedgerVolumeGoneConfirmed(t *testing.T) {
 
 	f := newLedgerTestFiler(newStubFilerStore())
 	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
-	f.queueDeletions(false, "274,01")
+	f.queueDeletions("", false, "274,01")
 	pending := func() bool { return f.deletionEpoch("274,01") != 0 }
 	item := &DeletionRetryItem{FileId: "274,01", ledgerEpoch: f.deletionEpoch("274,01")}
 
@@ -717,7 +792,7 @@ func TestDeletionLedgerSnapshotsArePaced(t *testing.T) {
 	const changes = 400
 	start := time.Now()
 	for i := 0; i < changes; i++ {
-		f.queueDeletions(false, fmt.Sprintf("7,%08x", i))
+		f.queueDeletions("", false, fmt.Sprintf("7,%08x", i))
 		if i > 0 {
 			f.forgetDeletion(fmt.Sprintf("7,%08x", i-1), false)
 		}
@@ -753,7 +828,7 @@ func TestDeletionLedgerFirstChangeIsPersistedAtOnce(t *testing.T) {
 	withLedgerBudget(t, 1)
 	f, _ := newSnapshottingLedgerTestFiler(t)
 
-	f.queueDeletions(false, "9,01")
+	f.queueDeletions("", false, "9,01")
 	deadline := time.Now().Add(deletionPersistInterval() / 2)
 	for {
 		if persisted, ok := readPersistedLedger(t, f); ok && len(persisted) == 1 && persisted[0] == "9,01" {

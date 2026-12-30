@@ -113,6 +113,10 @@ func (g *recordingDDLGen) GetSqlDropTable(tableName string) string {
 	return "DROP"
 }
 
+func (g *recordingDDLGen) GetSqlListExclusive(tableName string, _, _, _ string, _ int64) (string, []interface{}) {
+	return "SELECT meta FROM " + tableName, nil
+}
+
 func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -120,6 +124,8 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 	}
 	defer db.Close()
 	mock.ExpectExec("CREATE TABLE mybucket").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT meta FROM mybucket").WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+	mock.ExpectQuery("SELECT meta FROM mybucket").WillReturnRows(sqlmock.NewRows([]string{"meta"}))
 	mock.ExpectExec("DROP").WillReturnResult(sqlmock.NewResult(0, 0))
 
 	gen := &recordingDDLGen{}
@@ -141,6 +147,108 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 
 	if want := []string{"create mybucket", "drop mybucket"}; !reflect.DeepEqual(gen.calls, want) {
 		t.Errorf("DDL calls = %q, want %q", gen.calls, want)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+// A bucket's table is dropped only if it holds entries: not one that lacks
+// their columns, and not while the database cannot tell.
+func TestDeleteTableChecksWhatItDrops(t *testing.T) {
+	lost := errors.New("connection lost")
+	for _, tc := range []struct {
+		name  string
+		find  error // what a query for an entry says
+		drops bool
+		want  error
+	}{
+		{"own table", nil, true, nil},
+		{"no table", errors.New("no such table: policies"), false, nil},
+		{"table of something else", errors.New("no such column: dirhash"), false, nil},
+		{"lost connection", lost, false, lost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if query := mock.ExpectQuery("SELECT meta FROM policies"); tc.find != nil {
+				query.WillReturnError(tc.find)
+			} else {
+				query.WillReturnRows(sqlmock.NewRows([]string{"meta"}))
+			}
+			if tc.drops {
+				mock.ExpectExec("DROP").WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true}
+			if err := store.deleteTable(context.Background(), "policies"); !errors.Is(err, tc.want) {
+				t.Errorf("deleteTable = %v, want %v", err, tc.want)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// Without DDL the tables are made by hand, and the first use checks that one
+// holds entries.
+func TestForeignTableIsRefusedWithoutDDL(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	store := &AbstractSqlStore{SqlGenerator: &recordingDDLGen{}, DB: db, SupportBucketTable: true, SkipDDL: true}
+	uses := func(ctx context.Context, bucket string) error {
+		_, _, _, err := store.getTxOrDB(ctx, util.FullPath("/buckets/"+bucket+"/a.jpg"), false)
+		return err
+	}
+	entries := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"meta"}) }
+
+	mock.ExpectQuery("SELECT meta FROM photos").WillReturnRows(entries())
+	mock.ExpectQuery("SELECT meta FROM policies").WillReturnError(errors.New("no such column: meta"))
+	if err := uses(ctx, "photos"); err != nil {
+		t.Errorf("own table: %v", err)
+	}
+	store.OnBucketCreation("policies")
+	if err := uses(ctx, "policies"); !errors.Is(err, errForeignTable) {
+		t.Errorf("foreign table: %v, want %v", err, errForeignTable)
+	}
+
+	// A transaction may hold the last connection while another request waits
+	// for one to check its table.
+	db.SetMaxOpenConns(1)
+	mock.ExpectBegin()
+	txCtx, err := store.BeginTransaction(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan error, 1)
+	go func() { waiting <- uses(ctx, "waiting") }()
+	for db.Stats().WaitCount == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("the other request does not wait for a connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mock.ExpectQuery("SELECT meta FROM held").WillReturnRows(entries())
+	if err := uses(txCtx, "held"); err != nil {
+		t.Errorf("in the transaction: %v", err)
+	}
+	mock.ExpectQuery("SELECT meta FROM policies").WillReturnError(errors.New("no such column: meta"))
+	if _, err := store.ListDirectoryEntries(txCtx, "/buckets/policies", "", true, 10, nil); !errors.Is(err, errForeignTable) {
+		t.Errorf("listing in the transaction: %v, want %v", err, errForeignTable)
+	}
+	mock.ExpectRollback()
+	mock.ExpectQuery("SELECT meta FROM waiting").WillReturnRows(entries())
+	store.RollbackTransaction(txCtx)
+	if err := <-waiting; err != nil {
+		t.Errorf("after the transaction: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
@@ -397,6 +505,86 @@ func TestKvRecordsGoToTheirOwnTable(t *testing.T) {
 	}
 	if v, err := store.KvGet(context.Background(), []byte("key")); err != nil || string(v) != "v" {
 		t.Fatalf("KvGet = %q, %v", v, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
+type upsertGen struct{ kvTableGen }
+
+func (upsertGen) GetSqlUpdate(table string, key RowKey, meta []byte) (string, []interface{}) {
+	return "UPDATE kv " + table, append([]interface{}{meta}, key.Args()...)
+}
+
+// A write whose insert the database refused is stored only where the update
+// that follows finds a row with the key. MySQL counts a row that held the
+// value before as not updated.
+func TestKvPutReportsARefusedInsert(t *testing.T) {
+	refused := errors.New("the table 'filemeta' is full")
+	for _, tc := range []struct {
+		name    string
+		updated int64
+		held    []byte
+		wantErr error
+	}{
+		{name: "the row has another value", updated: 1},
+		{name: "the row has this value", held: []byte("record")},
+		{name: "no row", wantErr: refused},
+		{name: "another filer wrote the row since", held: []byte("other"), wantErr: refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectExec("INSERT kv").WillReturnError(refused)
+			mock.ExpectExec("UPDATE kv").WillReturnResult(sqlmock.NewResult(0, tc.updated))
+			if tc.updated == 0 {
+				rows := sqlmock.NewRows([]string{"meta"})
+				if tc.held != nil {
+					rows.AddRow(tc.held)
+				}
+				mock.ExpectQuery("SELECT kv").WillReturnRows(rows)
+			}
+			store := &AbstractSqlStore{SqlGenerator: upsertGen{}, DB: db}
+			if err := store.KvPut(context.Background(), []byte("hard-link-id"), []byte("record")); !errors.Is(err, tc.wantErr) {
+				t.Errorf("KvPut = %v, want %v", err, tc.wantErr)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// MySQL has rolled a transaction back once it answers a deadlock, so an update
+// sent after that would commit on its own.
+func TestKvPutInATransactionStopsAtALockError(t *testing.T) {
+	deadlock := errors.New("deadlock found when trying to get lock")
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT kv").WillReturnError(deadlock)
+	mock.ExpectRollback()
+	store := &AbstractSqlStore{
+		SqlGenerator:           upsertGen{},
+		DB:                     db,
+		RetryableErrorCallback: func(err error) bool { return errors.Is(err, deadlock) },
+	}
+	ctx, err := store.BeginTransaction(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.KvPut(ctx, []byte("hard-link-id"), []byte("record")); !errors.Is(err, deadlock) {
+		t.Errorf("KvPut = %v, want %v", err, deadlock)
+	}
+	if err := store.RollbackTransaction(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)

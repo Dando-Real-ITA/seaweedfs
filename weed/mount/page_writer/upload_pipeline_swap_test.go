@@ -333,7 +333,7 @@ func TestSwapRefusedWritesUnderConcurrentFlushAndReads(t *testing.T) {
 				return
 			default:
 			}
-			up.EvictOneWritableChunk()
+			up.EvictOneWritableChunk(true)
 			time.Sleep(time.Millisecond)
 		}
 	}()
@@ -474,6 +474,38 @@ func TestSwapChunkReadBackFailureKeepsReadableIntervals(t *testing.T) {
 	waitForBudgetRelease(t, accountant)
 }
 
+// The intervals after the one that cannot be read back are not uploaded
+// either. Each is reported as failed, so that the handle knows every range of
+// the chunk whose bytes are dropped with it.
+func TestSwapChunkReadBackFailureFailsTheLaterIntervals(t *testing.T) {
+	probe := &swapReadBackProbe{}
+	accountant := NewWriteBufferAccountant(1 << 20)
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(1), 1024, probe.save, 16, t.TempDir(), accountant)
+	defer up.Shutdown()
+	if _, err := up.SaveDataAt([]byte("head"), 0, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := up.SaveDataAt([]byte("tail"), 600, false, 2); err != nil {
+		t.Fatal(err)
+	}
+	// The chunk is slot 1 of the swap file: [1024, 2048). Cut it inside the
+	// first interval.
+	if err := up.swapFile.file.Truncate(1024 + 2); err != nil {
+		t.Fatal(err)
+	}
+	up.FlushAll()
+
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if len(probe.uploaded) != 0 {
+		t.Errorf("uploaded %v from a chunk that cannot be read back", probe.uploaded)
+	}
+	if len(probe.errs) != 2 {
+		t.Errorf("upload read errors = %v, want one for each interval", probe.errs)
+	}
+	waitForBudgetRelease(t, accountant)
+}
+
 func waitForBudgetRelease(t *testing.T, accountant *WriteBufferAccountant) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -590,7 +622,7 @@ func TestReadsSeeARefusedSwapChunkUntilItUploads(t *testing.T) {
 		t.Fatalf("write the swap file refuses = %d, %v; want 4, nil", n, err)
 	}
 	// Nothing has uploaded yet, and the index is sealed again.
-	if !up.EvictOneWritableChunk() {
+	if !up.EvictOneWritableChunk(true) {
 		t.Fatal("no writable chunk to seal")
 	}
 	if got := readBack(up, 0, 8); string(got) != "datamore" {
@@ -768,7 +800,7 @@ func TestSwapRefusedSealForTheCeilingRechecksThePerFileBound(t *testing.T) {
 		t.Fatalf("%d memory chunks, want the ceiling of %d", got, ceiling)
 	}
 	// An upload holds the only slot.
-	if !up.EvictOneWritableChunk() {
+	if !up.EvictOneWritableChunk(true) {
 		t.Fatal("no chunk to seal")
 	}
 	// A write at the ceiling seals one more chunk and waits for the slot.

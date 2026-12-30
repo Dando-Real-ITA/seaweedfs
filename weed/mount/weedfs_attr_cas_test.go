@@ -126,9 +126,16 @@ func TestAttributeOnlyConflictOutcomes(t *testing.T) {
 		want    fuse.Status
 		calls   int
 	}{
+		{"busy", 0, func(s *attributeCASFiler) {
+			s.beforeUpdate = func(n int, e *filer_pb.Entry) {
+				if n < maxAttributeUpdates {
+					e.Extended["concurrent"] = []byte(fmt.Sprint(n))
+				}
+			}
+		}, fuse.OK, maxAttributeUpdates},
 		{"bounded", 0, func(s *attributeCASFiler) {
 			s.beforeUpdate = func(n int, e *filer_pb.Entry) { e.Extended["concurrent"] = []byte(fmt.Sprint(n)) }
-		}, fuse.Status(syscall.EAGAIN), 3},
+		}, fuse.Status(syscall.EAGAIN), maxAttributeUpdates},
 		{"replacement", 0, func(s *attributeCASFiler) { s.entry.Attributes.Inode = 99 }, fuse.Status(syscall.ESTALE), 1},
 		{"deleted", 0, func(s *attributeCASFiler) { s.missing = true }, fuse.ENOENT, 1},
 		{"create-existing", xattr_CREATE, func(s *attributeCASFiler) { s.entry.Extended["xattr-user.test"] = []byte("other mount") }, fuse.Status(syscall.EEXIST), 1},
@@ -180,8 +187,10 @@ func TestTruncateEntryReplaysOnOwnerEntry(t *testing.T) {
 	path := util.FullPath("/dir/file")
 	wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
 	wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, 42, proto.Clone(cached).(*filer_pb.Entry), 0, 0)
+	t.Cleanup(fh.dirtyPages.Destroy)
 
-	if code := wfs.truncateEntry(context.Background(), path, cached); code != fuse.OK {
+	if code := wfs.truncateEntry(context.Background(), path, cached, fh); code != fuse.OK {
 		t.Fatalf("truncateEntry: %v", code)
 	}
 	fake.mu.Lock()
@@ -238,7 +247,7 @@ func TestAppendFlushAfterPeerAttributeChange(t *testing.T) {
 				e.Chunks = append(e.Chunks, appended)
 				e.Attributes.FileSize = 512
 			})
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 
 			peer.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
 			peer.inodeToPath.Lookup(path, 1, false, false, 42, true)
@@ -807,6 +816,51 @@ func TestAttributeSaveSurvivesInterrupt(t *testing.T) {
 			}
 			if op == "setxattr" && string(cached.Extended["xattr-user.test"]) != "new" {
 				t.Fatal("local cache missing the saved xattr")
+			}
+		})
+	}
+}
+
+// The mount's copy of the file is out of date, and one of its filers is down.
+// The live filer's answer decides: the change is made on the entry it has now,
+// or fails because there is none, without waiting for the other filer.
+func TestAttributeSaveOverAStaleCopyWithAFilerDown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		updateErr error
+		want      fuse.Status
+		updates   int
+	}{
+		{"changed", nil, fuse.OK, 2},
+		{"removed", status.Error(codes.NotFound, "not found /dir/file"), fuse.ENOENT, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.atimeMap = make(map[uint64]time.Time)
+			down := wfs.option.FilerAddresses[0]
+			fake := &attributeCASFiler{entry: attributeAppendEntry(300), updateErr: tc.updateErr}
+			startFakeFiler(t, wfs, fake)
+			wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, down)
+			path := util.FullPath("/dir/file")
+			wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
+			wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+			wfs.inodeToPath.MarkChildrenCached(util.FullPath("/dir"))
+			if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", attributeAppendEntry(1)), 1); err != nil {
+				t.Fatal(err)
+			}
+			in := &fuse.SetAttrIn{}
+			in.NodeId = 42
+			in.Valid, in.Mode = fuse.FATTR_MODE, 0600
+			if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != tc.want {
+				t.Fatalf("chmod = %v, want %v", code, tc.want)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.updates != tc.updates {
+				t.Fatalf("the update was sent %d times, want %d", fake.updates, tc.updates)
+			}
+			if len(fake.entry.Chunks) != 300 {
+				t.Fatalf("the file has %d chunks after the chmod, want the 300 it had", len(fake.entry.Chunks))
 			}
 		})
 	}

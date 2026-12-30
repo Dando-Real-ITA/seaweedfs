@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,18 +25,23 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		return s
 	}
 
-	dirPath, code := wfs.inodeToPath.GetPath(header.NodeId)
+	dirPath, unlock, code := wfs.lockCreateDir(header.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
+	}
+	defer unlock()
+	if code := wfs.mayMakeNameIn(context.Background(), header.NodeId, dirPath); code != fuse.OK {
+		return code
 	}
 	entryFullPath := dirPath.Child(name)
 
-	now := time.Now().Unix()
+	createTime := time.Now()
+	now, nowNs := createTime.Unix(), createStampNs(createTime)
 	// Pre-allocate the mount's local inode so the filer stores the same
 	// object identity we report to the kernel below. Without this, the filer
 	// assigns its own inode and subsequent cached reads would disagree with
 	// the inode we return from Symlink.
-	inode := wfs.inodeToPath.AllocateInode(entryFullPath, now)
+	inode := wfs.inodeToPath.AllocateInode()
 	request := &filer_pb.CreateEntryRequest{
 		Directory: string(dirPath),
 		Entry: &filer_pb.Entry{
@@ -43,8 +49,10 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 			IsDirectory: false,
 			Attributes: &filer_pb.FuseAttributes{
 				Mtime:         now,
+				MtimeNs:       nowNs,
 				Crtime:        now,
 				Ctime:         now,
+				CtimeNs:       nowNs,
 				FileMode:      uint32(os.FileMode(0777) | os.ModeSymlink),
 				Uid:           header.Uid,
 				Gid:           header.Gid,
@@ -61,9 +69,17 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		OExcl: true,
 	}
 
+	wfs.markIndexed(request.Entry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 
-	resp, err := wfs.streamCreateEntry(context.Background(), request, nil)
+	var answerLost atomic.Bool
+	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
+		if stored, tsNs := wfs.ownExclusiveCreate(dirPath, request.Entry); stored != nil {
+			glog.V(0).Infof("symlink %s: %v, but the link is this symlink's own: its answer was lost", entryFullPath, err)
+			resp, err = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirPath, stored, tsNs)}, nil
+		}
+	}
 	if err == nil {
 		event := resp.GetMetadataEvent()
 		if event == nil {
@@ -88,6 +104,7 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		return entryCreateErrorToFuseStatus(err)
 	}
 
+	wfs.releaseDeletedName(entryFullPath)
 	inode = wfs.inodeToPath.Lookup(entryFullPath, request.Entry.Attributes.Crtime, false, false, inode, true)
 
 	wfs.outputPbEntry(out, inode, request.Entry)
@@ -96,14 +113,9 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 }
 
 func (wfs *WFS) Readlink(cancel <-chan struct{}, header *fuse.InHeader) (out []byte, code fuse.Status) {
-	entryFullPath, code := wfs.inodeToPath.GetPath(header.NodeId)
-	if code != fuse.OK {
-		return
-	}
-
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	entry, _, status := wfs.maybeLoadEntry(ctx, entryFullPath)
+	_, _, entry, status := wfs.readNode(ctx, header.NodeId)
 	if status != fuse.OK {
 		return nil, status
 	}

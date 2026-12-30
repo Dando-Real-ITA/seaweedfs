@@ -1,6 +1,8 @@
 package needle
 
 import (
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -53,6 +55,12 @@ func TestParseFileIdFromString(t *testing.T) {
 	if err == nil {
 		t.Errorf("%s : needleId is too long", fidStr1)
 	}
+
+	for _, fid := range []string{"4294967296,123456789", "4294967297,123456789"} {
+		if got, err := ParseFileIdFromString(fid); err == nil {
+			t.Errorf("ParseFileIdFromString(%q) = %v, want overflow error", fid, got)
+		}
+	}
 }
 
 func TestNeedleIdFileId(t *testing.T) {
@@ -78,5 +86,30 @@ func TestNeedleIdFileId(t *testing.T) {
 		if fileId.VolumeId != VolumeId(tt.volumeId) || fileId.Key != tt.key || fileId.Cookie != 0 {
 			t.Errorf("src : %s, dest : %v", fid, fileId)
 		}
+	}
+}
+
+func TestFileIdString(t *testing.T) {
+	for want, fid := range map[string]*FileId{
+		"0,00000000":                          NewFileId(0, 0, 0),
+		"3,0000000a":                          NewFileId(3, 0, 10),
+		"3,01637037d6":                        NewFileId(3, 1, 0x637037d6),
+		"3,012300000000":                      NewFileId(3, 0x123, 0),
+		"4294967295,ffffffffffffffffffffffff": NewFileId(math.MaxUint32, math.MaxUint64, math.MaxUint32),
+	} {
+		if got := fid.String(); got != want {
+			t.Errorf("String() = %s, want %s", got, want)
+		}
+		if _, want, _ := strings.Cut(want, ","); fid.GetNeedleIdCookie() != want {
+			t.Errorf("GetNeedleIdCookie() = %s, want %s", fid.GetNeedleIdCookie(), want)
+		}
+	}
+}
+
+func BenchmarkFileIdString(b *testing.B) {
+	fid := NewFileId(1234, 0x1a2b3c4d5e, 0x637037d6)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = fid.String()
 	}
 }

@@ -625,6 +625,44 @@ func TestLimitBucketBytesRejectsDeclaredOversizedPut(t *testing.T) {
 	}
 }
 
+// A write the breaker refuses gives back its count and its upload slot before
+// the error response drains the body, so other writes are not held up by it.
+func TestLimitRefusalReleasesBeforeDrain(t *testing.T) {
+	cb := newUploadLimitedCircuitBreaker(&S3ApiServerOption{ConcurrentUploadLimit: 1 << 30, MaxMB: 4, InflightUploadDataTimeout: time.Minute})
+	cb.Enabled = true
+	countKey := s3_constants.Concat("b", s3_constants.ACTION_WRITE, s3_constants.LimitTypeCount)
+	cb.limitations[countKey] = 10
+	cb.limitations[s3_constants.Concat("b", s3_constants.ACTION_WRITE, s3_constants.LimitTypeBytes)] = 16 << 20
+	body := &heldWhileDraining{cb: cb, countKey: countKey}
+	req := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/b/object", body), map[string]string{"bucket": "b"})
+	req.ContentLength = 64 << 20
+	h, _ := cb.Limit(func(w http.ResponseWriter, r *http.Request) { t.Fatal("refused write ran") }, s3_constants.ACTION_WRITE)
+	h(httptest.NewRecorder(), req)
+	if !body.read {
+		t.Fatal("refused body was not drained")
+	}
+	if body.count != 0 || body.uploads != 0 || body.budget != 0 {
+		t.Fatalf("held while draining: bucket count %d, uploads %d, upload budget %d", body.count, body.uploads, body.budget)
+	}
+}
+
+type heldWhileDraining struct {
+	cb                     *CircuitBreaker
+	countKey               string
+	read                   bool
+	count, uploads, budget int64
+}
+
+func (b *heldWhileDraining) Read(p []byte) (int, error) {
+	if !b.read {
+		b.read = true
+		b.count = atomic.LoadInt64(b.cb.counters[b.countKey])
+		b.uploads = b.cb.s3a.inFlightUploads.Load()
+		b.budget = b.cb.s3a.inFlightDataSize.Load()
+	}
+	return 0, io.EOF
+}
+
 func TestDeletingTheCircuitBreakerConfigResetsIt(t *testing.T) {
 	s3a := &S3ApiServer{cb: &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}}
 	entry := &filer_pb.Entry{
@@ -808,6 +846,73 @@ func TestLimitUploadSlotHandsTheChargeToTheUpload(t *testing.T) {
 			h(httptest.NewRecorder(), req)
 			if got != tc.want {
 				t.Fatalf("upload may hold %d chunk buffers, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// DeleteObject uploads nothing: with every upload slot taken it goes straight to
+// the other limits, while an upload, a DeleteObjects, whose body is read into
+// memory, and an abort, which comes in bursts, wait. A write count limit of 0
+// answers for the handlers, which would need a filer, and shows that limit still
+// applies.
+func TestDeleteObjectTakesNoUploadSlot(t *testing.T) {
+	const multiDelete = `<Delete><Object><Key>object</Key></Object></Delete>`
+	for _, tc := range []struct {
+		name, method, target, body string
+		waits                      bool
+	}{
+		{"DeleteObject", http.MethodDelete, "/bucket/object", "", false},
+		{"DeleteMultipleObjects", http.MethodPost, "/bucket?delete=", multiDelete, true},
+		{"AbortMultipartUpload", http.MethodDelete, "/bucket/object?uploadId=1", "", true},
+		{"PutObject", http.MethodPut, "/bucket/object", "x", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a := setupRoutingTestServer(t)
+			s3a.iam.isAuthEnabled = false
+			s3a.option.ConcurrentFileUploadLimit = 1 // and no wait timeout: a queued request stays queued
+			s3a.inFlightDataLimitCond = sync.NewCond(new(sync.Mutex))
+			s3a.inFlightUploads.Store(1)
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("bucket", &BucketConfig{Name: "bucket"})
+			s3a.cb = &CircuitBreaker{
+				Enabled:     true,
+				counters:    make(map[string]*int64),
+				limitations: map[string]int64{s3_constants.Concat(s3_constants.ACTION_WRITE, s3_constants.LimitTypeCount): 0},
+				s3a:         s3a,
+			}
+			router := mux.NewRouter()
+			s3a.registerRouter(router)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req := httptest.NewRequest(tc.method, "http://localhost:8333"+tc.target, strings.NewReader(tc.body)).WithContext(ctx)
+			rec, done := httptest.NewRecorder(), make(chan struct{})
+			go func() {
+				defer close(done)
+				router.ServeHTTP(rec, req)
+			}()
+
+			if tc.waits {
+				select {
+				case <-done:
+					t.Fatalf("answered %d %q without waiting for a slot", rec.Code, rec.Body.String())
+				case <-time.After(200 * time.Millisecond):
+				}
+				cancel()
+				<-done
+				return
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("waited for an upload slot")
+			}
+			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "SlowDown") {
+				t.Fatalf("got %d %q, want the write count limit's 503 SlowDown", rec.Code, rec.Body.String())
+			}
+			if n := s3a.inFlightUploads.Load(); n != 1 {
+				t.Fatalf("in-flight uploads %d, want 1", n)
 			}
 		})
 	}

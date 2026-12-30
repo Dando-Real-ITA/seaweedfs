@@ -126,11 +126,15 @@ func TestExclusiveCreateWhoseAnswerWasLostIsNotRefusedOverItsOwnFile(t *testing.
 		t.Fatalf("Create = %v, want OK: the file is this create's own", st)
 	}
 	fh := wfs.GetHandle(FileHandleId(out.Fh))
-	if fh == nil || fh.dirtyMetadata || fh.baseEntry.Load() == nil {
+	if fh == nil || fh.dirtyMetadata.Load() || fh.baseEntry.Load() == nil {
 		t.Fatal("the create should leave a clean handle over the stored entry")
 	}
 	if got := fh.baseEntry.Load().GetAttributes().GetInode(); got != fake.stored("/index.lock").GetAttributes().GetInode() {
 		t.Fatalf("handle base inode %d, want the stored one", got)
+	}
+	// The event was made up here: it does not tell whether the filer sends any.
+	if wfs.answersTell.Load() {
+		t.Error("an answer that was lost counts as one with an event")
 	}
 }
 

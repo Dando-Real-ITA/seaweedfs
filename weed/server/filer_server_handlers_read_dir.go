@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	ui "github.com/seaweedfs/seaweedfs/weed/server/filer_ui"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -36,7 +37,7 @@ func (fs *FilerServer) listDirectoryHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	limit, limitErr := strconv.Atoi(r.FormValue("limit"))
-	if limitErr != nil {
+	if limitErr != nil || limit <= 0 {
 		limit = fs.option.DirListingLimit
 	}
 
@@ -48,7 +49,11 @@ func (fs *FilerServer) listDirectoryHandler(w http.ResponseWriter, r *http.Reque
 
 	if err != nil {
 		glog.V(0).InfofCtx(ctx, "listDirectory %s %s %d: %s", path, lastFileName, limit, err)
-		w.WriteHeader(http.StatusNotFound)
+		status := http.StatusInternalServerError
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		w.WriteHeader(status)
 		return
 	}
 

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,7 +37,7 @@ type DiskLocation struct {
 	IdxDirectory           string
 	DiskType               types.DiskType
 	Tags                   []string
-	MaxVolumeCount         int32
+	MaxVolumeCount         int32 // Access atomically after initialization; MaybeAdjustVolumeMax updates it.
 	OriginalMaxVolumeCount int32
 	MinFreeSpace           util.MinFreeSpace
 	AvailableSpace         atomic.Uint64
@@ -47,8 +49,14 @@ type DiskLocation struct {
 	// to the master so balancing can see real disk fullness, not just slot counts.
 	diskTotalBytes atomic.Uint64
 	diskFreeBytes  atomic.Uint64
-	volumes        map[needle.VolumeId]*Volume
-	volumesLock    sync.RWMutex
+	// writeStalled: as of the last heartbeat, a write to one of the volumes had
+	// been running for longer than stalledWriteTime.
+	writeStalled atomic.Bool
+	volumes      map[needle.VolumeId]*Volume
+	volumesLock  sync.RWMutex
+
+	vidStamp        atomic.Value // string: the stamp Directory has
+	vidStampWriting atomic.Bool
 
 	// erasure coding
 	ecVolumes     map[needle.VolumeId]*erasure_coding.EcVolume
@@ -76,13 +84,21 @@ type DiskLocation struct {
 
 	isDiskSpaceLow atomic.Bool
 	// lowVerdict: last verdict from a reading with space values.
-	lowVerdict        atomic.Bool
+	lowVerdict atomic.Bool
+	// indexLowVerdict: the same for the disk of the index directory.
+	indexLowVerdict   atomic.Bool
 	isDiskUnavailable atomic.Bool
 	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
 	// read-only and the location offers no free slots. Fixed at startup.
 	readOnlyMount bool
-	syncBatch     SyncBatchOption
-	closeCh       chan struct{}
+	// turnedReadOnly: the filesystem of dir or idxDir became read-only while the
+	// server runs, as Linux does when it finds an error in one. The volumes are
+	// read as before and take no writes or deletes. It holds the number of the
+	// last time that was found, 0 once the disk takes writes, so that a check
+	// does not clear what was found after it had looked.
+	turnedReadOnly atomic.Uint64
+	syncBatch      SyncBatchOption
+	closeCh        chan struct{}
 }
 
 func GenerateDirUuid(dir string) (dirUuidString string, err error) {
@@ -124,7 +140,8 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 			glog.Fatalf("cannot create idx dir %s: %v", idxDir, err)
 		}
 	}
-	readOnlyMount := util.IsReadOnlyMount(dir) || util.IsReadOnlyMount(idxDir)
+	dirReadOnly := util.IsReadOnlyMount(dir)
+	readOnlyMount := dirReadOnly || util.IsReadOnlyMount(idxDir)
 	if readOnlyMount {
 		glog.V(0).Infof("%s is on a read-only filesystem: its volumes load read-only, no new volumes", dir)
 	}
@@ -180,7 +197,30 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 			}
 		}
 	}()
+	if config.Enabled && config.Interval > 0 && !dirReadOnly {
+		go location.probeDiskIO(config)
+	}
 	return location
+}
+
+// probeDiskIO writes to the disk at the configured interval. CheckDiskSpace
+// applies what comes out of it.
+func (l *DiskLocation) probeDiskIO(config stats.DiskIOProbeConfig) {
+	dir, err := filepath.Abs(l.Directory)
+	if err != nil {
+		return
+	}
+	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
+	ticker := time.NewTicker(config.Interval)
+	defer ticker.Stop()
+	for {
+		stats.ProbeDiskIO(dir, config)
+		select {
+		case <-l.closeCh:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func volumeIdFromFileName(filename string) (needle.VolumeId, string, error) {
@@ -459,10 +499,10 @@ func (l *DiskLocation) loadExistingVolumesWithId(needleMapKind NeedleMapKind, ld
 	l.reconcileCompactStates()
 
 	l.concurrentLoadingVolumes(needleMapKind, workerNum, ldbTimeout, diskId)
-	glog.V(2).Infof("Store started on dir: %s with %d volumes max %d (disk ID: %d)", l.Directory, len(l.volumes), l.MaxVolumeCount, diskId)
+	glog.V(2).Infof("Store started on dir: %s with %d volumes max %d (disk ID: %d)", l.Directory, l.VolumesLen(), atomic.LoadInt32(&l.MaxVolumeCount), diskId)
 
 	l.loadAllEcShards(l.ecShardNotifyHandler)
-	glog.V(2).Infof("Store started on dir: %s with %d ec shards (disk ID: %d)", l.Directory, len(l.ecVolumes), diskId)
+	glog.V(2).Infof("Store started on dir: %s with %d ec shards (disk ID: %d)", l.Directory, l.EcShardCount(), diskId)
 
 }
 
@@ -651,17 +691,39 @@ func (l *DiskLocation) DeleteVolume(vid needle.VolumeId, onlyEmpty bool, onlyGar
 	return err
 }
 
+// UnloadVolume closes a volume and takes it off the list. It waits for a running
+// compaction of the volume, but not under volumesLock: that can take minutes,
+// and every lookup of a volume on this disk needs the lock.
 func (l *DiskLocation) UnloadVolume(vid needle.VolumeId) error {
-	l.volumesLock.Lock()
-	defer l.volumesLock.Unlock()
-
-	v, ok := l.volumes[vid]
+	v, ok := l.FindVolume(vid)
 	if !ok {
 		return ErrVolumeNotFound
 	}
-	v.Close()
+	v.unloading.Store(true)
+	for {
+		unloaded, err := l.unloadUnlessCompacting(vid, v)
+		if unloaded || err != nil {
+			return err
+		}
+		time.Sleep(521 * time.Millisecond)
+		glog.Warningf("unload of volume %d waits for its compaction", vid)
+	}
+}
+
+// unloadUnlessCompacting unloads v only: while the caller waited, the volume may
+// have been unloaded and mounted again.
+func (l *DiskLocation) unloadUnlessCompacting(vid needle.VolumeId, v *Volume) (unloaded bool, err error) {
+	l.volumesLock.Lock()
+	defer l.volumesLock.Unlock()
+
+	if l.volumes[vid] != v {
+		return false, ErrVolumeNotFound
+	}
+	if !v.closeUnlessCompacting() {
+		return false, nil
+	}
 	delete(l.volumes, vid)
-	return nil
+	return true, nil
 }
 
 func (l *DiskLocation) unmountVolumeByCollection(collectionName string) map[needle.VolumeId]*Volume {
@@ -756,7 +818,8 @@ func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSiz
 			continue
 		}
 		if volumeSizeLimit > 0 {
-			if datSize, _, _ := v.FileStat(); datSize >= volumeSizeLimit {
+			// without waiting for a write in progress; a volume not read yet counts
+			if size, ok := v.peekDatSize(); ok && size >= volumeSizeLimit {
 				continue
 			}
 		}
@@ -838,19 +901,44 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 	return
 }
 
+// indexDiskSpaceLow tells whether the disk of the index directory is low on
+// space, if that is another one. No volume can take a write when its .idx cannot
+// grow.
+func (l *DiskLocation) indexDiskSpaceLow() (isLow bool, desc string) {
+	if onSameDisk(l.Directory, l.IdxDirectory) {
+		return false, ""
+	}
+	if s := diskStatusOf(l.IdxDirectory); s.All > 0 {
+		isLow, desc = l.MinFreeSpace.ForIndexDisk(s.All).IsLowFrom(l.indexLowVerdict.Load(), s.Free, s.All, s.PercentFree)
+		l.indexLowVerdict.Store(isLow)
+	}
+	return l.indexLowVerdict.Load(), "index dir " + l.IdxDirectory + " " + desc
+}
+
+// onSameDisk is a variable so that a test can have an index disk.
+var onSameDisk = sameFilesystem
+
 // updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
 // disk check goroutine writes the flag. A reading without space values (All
 // is 0) is judged by IsLow alone and leaves the remembered verdict alone.
 func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
 	if s.All == 0 {
 		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
-		l.isDiskSpaceLow.Store(isLow)
-		return isLow, desc
+	} else {
+		isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
+		l.lowVerdict.Store(isLow)
 	}
-	isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
-	l.lowVerdict.Store(isLow)
+	if indexIsLow, indexDesc := l.indexDiskSpaceLow(); indexIsLow && !isLow {
+		isLow, desc = true, indexDesc
+	}
 	l.isDiskSpaceLow.Store(isLow)
 	return isLow, desc
+}
+
+// IsUnavailable tells whether the last disk check found the disk failing. The
+// master hears of nothing on it, volumes or EC shards, until it works again.
+func (l *DiskLocation) IsUnavailable() bool {
+	return l.isDiskUnavailable.Load()
 }
 
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
@@ -885,5 +973,61 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 		}
 
 		glog.V(logLevel).Infof("dir %s %s", dir, desc)
+	}
+	l.checkReadOnly(false)
+}
+
+// isReadOnly reports whether the filesystem of the location takes no writes.
+func (l *DiskLocation) isReadOnly() bool {
+	return l.readOnlyMount || l.turnedReadOnly.Load() > 0
+}
+
+// checkReadOnly looks whether a filesystem turned read-only, or back. On newer
+// kernels ext4 does not say so when it has stopped the writes after an error.
+// If there is a reason to ask, it is tried out.
+func (l *DiskLocation) checkReadOnly(writeFailed bool) {
+	if l.readOnlyMount {
+		return
+	}
+	if util.IsReadOnlyMount(l.Directory) || util.IsReadOnlyMount(l.IdxDirectory) {
+		l.foundReadOnly()
+	} else if seen := l.turnedReadOnly.Load(); writeFailed || seen > 0 {
+		l.settleReadOnly(seen, errors.Join(tryNewFile(l.Directory), tryNewFile(l.IdxDirectory)))
+	}
+}
+
+// tryNewFile creates a file in dir and removes it. A full disk takes writes
+// again once there is room, so that is no failure.
+func tryNewFile(dir string) error {
+	f, err := os.CreateTemp(dir, ".takes_writes_*")
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return nil
+}
+
+// settleReadOnly takes in what trying has shown. Only a file that could be
+// created clears the mark, and only if nothing has found the disk read-only
+// since seen, before the try. Another error tells neither way.
+func (l *DiskLocation) settleReadOnly(seen uint64, tried error) {
+	if errors.Is(tried, syscall.EROFS) {
+		l.foundReadOnly()
+	} else if tried == nil && seen > 0 && l.turnedReadOnly.CompareAndSwap(seen, 0) {
+		glog.V(0).Infof("%s takes writes again", l.Directory)
+	}
+}
+
+// readOnlyFindings numbers the times a disk was found read-only. No number is
+// used twice.
+var readOnlyFindings atomic.Uint64
+
+func (l *DiskLocation) foundReadOnly() {
+	if l.turnedReadOnly.Swap(readOnlyFindings.Add(1)) == 0 {
+		glog.Errorf("%s turned read-only: its volumes take no writes, and no new volumes go there", l.Directory)
 	}
 }

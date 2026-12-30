@@ -49,7 +49,8 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 	util_http.EarnChunkReadHedge()
 
 	var refreshed bool
-	for waitTime := time.Second; ; waitTime += waitTime / 2 {
+	backoff := util.NewRetryBackoff()
+	for backoff.Retrying() {
 		select {
 		case <-ctx.Done():
 			return f.written, ctx.Err()
@@ -87,7 +88,13 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 		// transient failures must also retry when there is only one volume.
 		// A missing chunk can exist on another location, but repeatedly
 		// asking an unchanged 404 source is not transient I/O.
-		if !pass.retrySameVolume || waitTime >= util.RetryWaitTime {
+		if !pass.retrySameVolume {
+			return f.written, err
+		}
+		// Under a mount's -retryTimeLimit the wait honors the server's
+		// Retry-After; without one, give up before a wait no attempt follows.
+		waitTime, ok := backoff.Next(err)
+		if !ok || !backoff.Retrying() {
 			return f.written, err
 		}
 		glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
@@ -99,6 +106,7 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 		case <-timer.C:
 		}
 	}
+	return f.written, err
 }
 
 // chunkFetch is one chunk read, possibly spread over several requests.

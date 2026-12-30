@@ -7,6 +7,7 @@ package nvme
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -33,6 +34,27 @@ func NewReader(r io.Reader) *Reader {
 	return &Reader{rd: bufio.NewReader(r)}
 }
 
+// headerLengthFor returns the fixed HeaderLength of each PDU type that is
+// unmarshalled, or 0 for other types. Unmarshal indexes the whole header,
+// so a shorter one must be refused before Receive.
+func headerLengthFor(pduType uint8) uint8 {
+	switch pduType {
+	case pduICReq, pduICResp:
+		return commonHeaderSize + icBodySize
+	case pduCapsuleCmd:
+		return commonHeaderSize + capsuleCmdSize
+	case pduCapsuleResp:
+		return commonHeaderSize + capsuleRespSize
+	case pduH2CData:
+		return commonHeaderSize + h2cDataHdrSize
+	case pduC2HData:
+		return commonHeaderSize + c2hDataHdrSize
+	case pduR2T:
+		return commonHeaderSize + r2tHdrSize
+	}
+	return 0
+}
+
 // Dequeue reads the 8-byte CommonHeader and validates bounds.
 func (r *Reader) Dequeue() (*CommonHeader, error) {
 	if _, err := io.ReadFull(r.rd, r.header[:commonHeaderSize]); err != nil {
@@ -42,6 +64,9 @@ func (r *Reader) Dequeue() (*CommonHeader, error) {
 
 	if r.CH.HeaderLength < commonHeaderSize {
 		return nil, fmt.Errorf("nvme: HeaderLength %d < minimum %d", r.CH.HeaderLength, commonHeaderSize)
+	}
+	if want := headerLengthFor(r.CH.Type); want != 0 && r.CH.HeaderLength != want {
+		return nil, fmt.Errorf("%w: type 0x%x HeaderLength %d, want %d", ErrHeaderLength, r.CH.Type, r.CH.HeaderLength, want)
 	}
 	if r.CH.HeaderLength > maxHeaderSize {
 		return nil, fmt.Errorf("nvme: HeaderLength %d > maximum %d", r.CH.HeaderLength, maxHeaderSize)
@@ -61,6 +86,16 @@ func (r *Reader) Dequeue() (*CommonHeader, error) {
 	}
 	return &r.CH, nil
 }
+
+// ErrHeaderLength is PDU framing the reader rejects: a header length of 8
+// or more that is not the one defined for its type, for a type with a
+// defined header length. The PDU is not read further; its connection is ended.
+var ErrHeaderLength = errors.New("nvme: header length does not match the PDU type")
+
+// ErrInCapsuleData is a command capsule carrying more in-capsule data than
+// its queue allows (INV-NVME-CAPSULE-DATA-001). Nothing of it is read; its
+// connection is ended.
+var ErrInCapsuleData = errors.New("nvme: in-capsule data above the limit of its queue")
 
 // Receive reads the PDU-specific header (HeaderLength - 8 bytes)
 // and unmarshals it into pdu. Skips any padding before data.

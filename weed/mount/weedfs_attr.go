@@ -30,7 +30,7 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	inode := input.NodeId
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	path, fh, entry, status := wfs.maybeReadEntry(ctx, inode)
+	path, fh, entry, status := wfs.readNode(ctx, inode)
 	if status != fuse.OK {
 		return status
 	}
@@ -62,7 +62,33 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	return status
 }
 
-func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
+func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	_, sizeSet := input.GetSize()
+	_, byHandle := input.GetFh()
+	if !byHandle {
+		wfs.awaitMove(cancel, input.NodeId)
+	}
+	if !sizeSet || byHandle || !wfs.opensByPath() {
+		return wfs.setAttr(cancel, input, out, "")
+	}
+	// A truncate by path, or the one of an open with O_TRUNC, is for the file
+	// at the name.
+	since := time.Now()
+	name, _ := wfs.inodeToPath.GetPath(input.NodeId)
+	if wfs.resolvedLostName(&input.InHeader) {
+		return fuse.Status(syscall.ESTALE)
+	}
+	code := wfs.setAttr(cancel, input, out, name)
+	if code == nameLost {
+		code = wfs.awaitLostName(&input.InHeader, name, since)
+	}
+	return code
+}
+
+// setAttr returns nameLost, with nothing changed, when the size is to be set
+// only while the file has name and it lost it to another client.
+func (wfs *WFS) setAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut, name util.FullPath) (code fuse.Status) {
+	began := time.Now()
 	sseResized := false
 	if wfs.option.SSES3CSIWrite {
 		if size, ok := input.GetSize(); ok {
@@ -100,10 +126,11 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			if stamp, ok := input.GetMTime(); ok && input.Valid&fuse.FATTR_MTIME_NOW == 0 {
 				mtime = stamp.UTC().Format(time.RFC3339Nano)
 			}
-			if status := wfs.resizeCSIAtRevision(ctx, fh, size, nil, mtime); status != fuse.OK {
+			if status := wfs.resizeCSIAtRevision(withFlushName(ctx, name, nil), fh, size, nil, mtime); status != fuse.OK {
 				return status
 			}
 			sseResized = true
+			name = "" // the rest goes where the resized file goes
 			otherValid &^= fuse.FATTR_MTIME
 			// The publication adopts the filer's entry, which a peer may have changed.
 			if modeMatches() {
@@ -141,6 +168,15 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	// Deferred ahead of the unlock of the node so it runs after it: the save of
+	// the directory's times may wait for a rename that waits for the node.
+	var flushed *FileHandle
+	defer func() {
+		if flushed != nil {
+			flushed.awaitDirSaved()
+		}
+	}()
+	defer wfs.lockNode(input.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK || entry == nil {
 		return status
@@ -158,6 +194,20 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			}
 		}
 	}
+	// A size other than zero keeps bytes of the remote object, which a later
+	// cache would otherwise install over the new size.
+	if size, ok := input.GetSize(); ok && size != 0 && fh == nil && path != "" && entry.IsInRemoteOnly() {
+		cached, err := wfs.cacheRemoteOnlyEntry(ctx, path)
+		if err != nil {
+			glog.Errorf("setattr %v size=%v: %v", path, size, err)
+			return fuse.EIO
+		}
+		if !sameContentFile(cached, entry) {
+			glog.Errorf("setattr %v size=%v: the name holds another file now", path, size)
+			return fuse.EIO
+		}
+		entry = cached
+	}
 	// Without an open handle a size change is saved like the other attributes:
 	// the remembered entry may be one the filer no longer holds.
 	_, sizeSet := input.GetSize()
@@ -172,6 +222,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			defer unlock()
 		}
 	}
+	if name != "" && path != name {
+		return nameLost
+	}
 	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && (!sizeSet || fh == nil) && path != "" {
 		var grown uint64
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
@@ -180,6 +233,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			if size, ok := input.GetSize(); ok && (size == 0 || !isSSEAtSize(nil, next, size)) {
 				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
 					return fuse.EPERM
+				}
+				// The filer uncached the object after the cache above.
+				if size != 0 && next.IsInRemoteOnly() {
+					return fuse.Status(syscall.EAGAIN)
 				}
 				g, code := wfs.resizeEntry(ctx, input.NodeId, path, nil, next, size)
 				if code != fuse.OK {
@@ -197,6 +254,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// whose first answer was lost replays on the entry it already grew,
 		// and a failure after a lost answer may follow stored growth.
 		wfs.AddUncommittedBytes(int64(grown))
+		if name != "" && (status == fuse.ENOENT || status == fuse.Status(syscall.ESTALE)) {
+			return nameLost // the filer has another file at the name, or none
+		}
 		if status != fuse.OK {
 			return status
 		}
@@ -208,14 +268,16 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
-	if size, ok := input.GetSize(); ok && fh != nil && fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) {
+	if size, ok := input.GetSize(); ok && fh != nil && (fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) || name != "" && fh.dirtyMetadata.Load() && !wfs.option.WritebackCache) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before
-		// the entry locks below: the flush takes its own.
-		if flushStatus := wfs.doFlush(context.Background(), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
+		// the entry locks below: the flush takes its own. It also leaves only
+		// the truncate to undo when the file lost its name.
+		if flushStatus := wfs.doFlush(withFlushName(context.Background(), name, nil), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
+		flushed = fh
 	}
 	// A failure from here on can come after the reply's attributes were
 	// recorded: the kernel never gets them and keeps the ones it has. Those
@@ -229,6 +291,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}()
 	var quotaCut *overQuotaCut // a cut made over quota, set under the locks below
+	var cut truncateMark
 	if fh != nil {
 		if _, ok := input.GetSize(); ok && path != "" {
 			// A size change is stored before the reply, as it is without an
@@ -237,8 +300,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// Deferred ahead of the unlocks below so it runs after them: the
 			// flush takes these locks itself.
 			defer func() {
-				if code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
-					code = wfs.doFlush(withOverQuotaCut(context.Background(), quotaCut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+				if _, ok := input.GetSize(); ok && code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
+					code = wfs.doFlush(withFlushName(withOverQuotaCut(context.Background(), quotaCut), name, &cut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+					flushed = fh
 				}
 			}()
 		}
@@ -246,6 +310,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
 		if wfs.shuttingDown.Load() {
 			return fuse.EIO
+		}
+		// A size other than zero keeps bytes of the remote object, which a
+		// later cache would otherwise install over the new size.
+		if size, ok := input.GetSize(); ok && size != 0 {
+			if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+				glog.Errorf("setattr %v size=%v: %v", path, size, err)
+				return fuse.EIO
+			}
 		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
@@ -258,6 +330,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fh.entry.Lock()
 		defer fh.entry.Unlock()
 		entry = fh.entry.Entry
+		if cut.writes = fh.pageWrites.Load(); fh.dirtyMetadata.Load() {
+			name = "" // written to since: goes where the file goes
+		}
+		// The cache may show the object encrypted at the size asked for:
+		// nothing to change, as when that showed before it.
+		if size, ok := input.GetSize(); ok && size != 0 && isSSEAtSize(nil, entry, size) {
+			input.Valid &^= fuse.FATTR_SIZE
+		}
 	}
 
 	wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry)
@@ -267,7 +347,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if _, ok := input.GetSize(); ok && fh != nil && path != "" && wfs.IsOverQuotaWithUncommitted() {
 		// Over quota, the flush stores a cut but not the handle's other
 		// unstored changes: refused before anything is cut.
-		if fh.dirtyMetadata || fh.dirtyPages.HasPendingUploads() {
+		if fh.dirtyMetadata.Load() || fh.dirtyPages.HasPendingUploads() {
 			return fuse.Status(syscall.ENOSPC)
 		}
 		quotaCut = &overQuotaCut{}
@@ -282,6 +362,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// charge nothing; the growth is counted here or the quota never
 		// sees it. Matches Write and Fallocate.
 		wfs.AddUncommittedBytes(int64(grown))
+		if fh != nil {
+			cut.former = fh.former.Swap(nil)
+			fh.changedHere()
+		}
 	}
 
 	modeBefore := entry.GetAttributes().GetFileMode()
@@ -303,28 +387,30 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if includeSize {
 		// The flush or the save of the new size comes after the handle's
 		// locks: an open meanwhile serves it, and the kernel has the old one.
-		wfs.distrustKernelAttr(input.NodeId)
+		wfs.distrustKernelReply(input.NodeId, began)
 		resized = true
 	}
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		fh.attrChanges++
 		if entry.GetAttributes().GetFileMode() != modeBefore {
 			// a chown that cleared the set-id bits
 			fh.pendingAttrs |= fuse.FATTR_MODE
 		}
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		if includeSize {
 			fh.dirtyContent = true
 			if quotaCut != nil {
 				quotaCut.writes, quotaCut.size = fh.pageWrites.Load(), size
 			}
 		}
+		cut.attrs = fh.attrChanges
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was
 	// saved above. The remembered entry is all there is to update.
-	wfs.rememberRemovedDir(input.NodeId, entry)
+	wfs.updateRemovedDir(input.NodeId, entry)
 	return fuse.OK
 
 }
@@ -389,7 +475,7 @@ func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPat
 		}
 	}
 	if size > oldFileSize && fh != nil {
-		fh.noteGrow()
+		fh.noteGrow(size)
 	}
 	truncNow := time.Now()
 	entry.Attributes.Mtime = truncNow.Unix()
@@ -523,13 +609,9 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	out.Blocks = (out.Size + blockSize - 1) / blockSize
 	out.Mtime = uint64(entry.Attributes.Mtime)
 	out.Mtimensec = uint32(entry.Attributes.MtimeNs)
-	if entry.Attributes.Ctime != 0 {
-		out.Ctime = uint64(entry.Attributes.Ctime)
-		out.Ctimensec = uint32(entry.Attributes.CtimeNs)
-	} else {
-		out.Ctime = uint64(entry.Attributes.Mtime)
-		out.Ctimensec = uint32(entry.Attributes.MtimeNs)
-	}
+	ctime, ctimeNs := filer.CtimeOf(entry.Attributes)
+	out.Ctime = uint64(ctime)
+	out.Ctimensec = uint32(ctimeNs)
 	out.Atime = uint64(entry.Attributes.Mtime)
 	out.Atimensec = uint32(entry.Attributes.MtimeNs)
 	// In-memory atime overlay is applied by the caller via applyInMemoryAtime.
@@ -559,13 +641,9 @@ func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.E
 	out.Atimensec = uint32(entry.Attr.Mtime.Nanosecond())
 	out.Mtime = uint64(entry.Attr.Mtime.Unix())
 	out.Mtimensec = uint32(entry.Attr.Mtime.Nanosecond())
-	if !entry.Attr.Ctime.IsZero() {
-		out.Ctime = uint64(entry.Attr.Ctime.Unix())
-		out.Ctimensec = uint32(entry.Attr.Ctime.Nanosecond())
-	} else {
-		out.Ctime = uint64(entry.Attr.Mtime.Unix())
-		out.Ctimensec = uint32(entry.Attr.Mtime.Nanosecond())
-	}
+	ctime := entry.CtimeOrMtime()
+	out.Ctime = uint64(ctime.Unix())
+	out.Ctimensec = uint32(ctime.Nanosecond())
 	out.Mode = toSyscallMode(entry.Attr.Mode)
 	if entry.IsDirectory() {
 		out.Nlink = 2
@@ -602,24 +680,51 @@ func (wfs *WFS) outputFilerEntry(out *fuse.EntryOut, inode uint64, entry *filer.
 // writes. Otherwise they are saved to the filer in the background (dirTimes),
 // and the mount shows them meanwhile (dirMtimeOverlay).
 func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
+	wfs.touchDirFor(dirPath, nil)
+}
+
+// touchDirFor is touchDirMtimeCtimeBest for the create of the open file fh, or
+// with nil for a change that is on the filer already. With a filer that does
+// not run a rename again (renameRunsAgain), nothing is left to save by the time
+// other mounts can act on the change: once the operation returns, or for a file
+// whose entry the filer gets at its first flush, once that does (awaitDirSaved).
+func (wfs *WFS) touchDirFor(dirPath util.FullPath, fh *FileHandle) {
 	// The kernel holds the directory an operation changes an entry of, so the
 	// table knows it unless a rename moved it meanwhile.
-	inode, found := wfs.inodeToPath.GetInode(dirPath)
-	if !found {
+	inodes := wfs.inodeToPath.InodesOf(dirPath)
+	if len(inodes) == 0 {
 		return
+	}
+	if len(inodes) > 1 {
+		// The kernel drops what it keeps of the directory only for the inode
+		// the operation came by. Not waited for, as in invalidateKernelEntrySoon.
+		go wfs.invalidateKernelListingsOf(inodes)
 	}
 	now := time.Now()
 	if wfs.option.WritebackCache {
-		wfs.setDirMtime(inode, now)
+		for _, inode := range inodes {
+			wfs.setDirMtime(inode, now)
+		}
 		return
 	}
+	inode := inodes[0]
 	if string(dirPath) == wfs.option.FilerMountRootPath {
 		return // its times are the mount's own (setRootAttr), and never saved
 	}
-	// A WFS not made by NewSeaweedFileSystem has no background saves.
-	if wfs.dirTimes == nil || !wfs.dirTimes.touch(inode, dirPath, now) {
-		wfs.saveDirTimes(inode, dirPath, now)
+	switch {
+	case wfs.dirTimes == nil:
+		// A WFS not made by NewSeaweedFileSystem has no background saves.
+	case wfs.renameRunsAgain():
+		if wfs.dirTimes.touch(inode, dirPath, now) {
+			return
+		}
+	case fh != nil:
+		if saved := wfs.dirTimes.touchNow(inode, dirPath, now); saved != nil {
+			fh.dirSaved.Store(saved)
+			return
+		}
 	}
+	wfs.saveDirTimes(inode, dirPath, now)
 }
 
 // dirTimesCurrent is the status of a directory times save that found nothing
@@ -699,6 +804,23 @@ func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
 	glog.V(1).Infof("save times of directory %s: %v", path, status)
 }
 
+// saveDirTimesHeld is saveDirTimes for the background saves. It holds the
+// directory, and those above it, against a rename, as a create in it does: on a
+// store with transactions a save while the filer moves the directory makes one
+// of the two fail, and the lookup of the save could list the directory under
+// its new name before the filer has committed the move.
+func (wfs *WFS) saveDirTimesHeld(inode uint64, path util.FullPath, t time.Time) {
+	_, unlock, status := wfs.lockCreateDir(inode, "")
+	for status == fuse.EAGAIN { // renamed again and again meanwhile
+		_, unlock, status = wfs.lockCreateDir(inode, "")
+	}
+	if status != fuse.OK { // the kernel forgot it: held by the name it had
+		unlock, _ = filer.LockEntryPaths(wfs.dirRenameTable(), "Save times", "", path.Child(""))
+	}
+	defer unlock()
+	wfs.saveDirTimes(inode, path, t)
+}
+
 // changedBefore reports whether the entry records no change at t or later: its
 // ctime, or its mtime when it has no ctime, is before t. A later change of the
 // directory, by this mount or another, wins over one at t: a create or remove
@@ -710,10 +832,7 @@ func changedBefore(entry *filer_pb.Entry, t time.Time) bool {
 	if attr == nil {
 		return false
 	}
-	sec, nsec := attr.Ctime, attr.CtimeNs
-	if sec == 0 {
-		sec, nsec = attr.Mtime, attr.MtimeNs
-	}
+	sec, nsec := filer.CtimeOf(attr)
 	return t.After(time.Unix(sec, int64(nsec)))
 }
 
@@ -721,6 +840,17 @@ func changedBefore(entry *filer_pb.Entry, t time.Time) bool {
 // mount shows over its entry: kept in memory with -writebackCache or when its
 // save failed, otherwise until its save ends.
 func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
+	for _, same := range wfs.inodeToPath.SameDirectory(inode) {
+		if kept, found := wfs.inodeMtimeOverlay(same); found && (!ok || kept.After(t)) {
+			t, ok = kept, true
+		}
+	}
+	return t, ok
+}
+
+// inodeMtimeOverlay is dirMtimeOverlay for the changes noted for this inode, of
+// the several a directory can have.
+func (wfs *WFS) inodeMtimeOverlay(inode uint64) (t time.Time, ok bool) {
 	// The save first: a failed one keeps its time below before it ends.
 	if wfs.dirTimes != nil {
 		t, ok = wfs.dirTimes.latest(inode)
@@ -821,12 +951,12 @@ func (wfs *WFS) forgetInMemoryTimes(inode uint64) {
 // rememberRemovedDir keeps the last-known entry of a directory removed while
 // the kernel still references its inode. A directory has no file handle to
 // live on through, so this is what serves fstat/fchmod/f*xattr on a still-open
-// descriptor until the final forget. Mutations publish through here as well,
-// replacing the stored entry wholesale.
+// descriptor until the final forget. Mutations replace the stored entry wholesale
+// (updateRemovedDir).
 //
 // The final forget's cleanup cannot miss an insert: Rmdir inserts inside
 // RemovePath's callback, under the same inode table lock the forget releases
-// under, and a publish runs inside a request whose open descriptor keeps the
+// under, and an update runs inside a request whose open descriptor keeps the
 // kernel from issuing that forget at all.
 func (wfs *WFS) rememberRemovedDir(inode uint64, entry *filer_pb.Entry) {
 	wfs.removedDirMu.Lock()
@@ -835,6 +965,103 @@ func (wfs *WFS) rememberRemovedDir(inode uint64, entry *filer_pb.Entry) {
 	}
 	wfs.removedDirs[inode] = entry
 	wfs.removedDirMu.Unlock()
+}
+
+// updateRemovedDir publishes a change of the entry of a removed directory, unless
+// a later directory at its name was found or removed since the entry was read.
+func (wfs *WFS) updateRemovedDir(inode uint64, entry *filer_pb.Entry) {
+	wfs.removedDirMu.Lock()
+	defer wfs.removedDirMu.Unlock()
+	if known := wfs.removedDirs[inode]; known != nil && known.GetAttributes().GetInode() == entry.GetAttributes().GetInode() {
+		wfs.removedDirs[inode] = entry
+	}
+}
+
+// noteRemovedDir remembers a directory that another client removed at tsNs, before
+// the cache stops having it. Its inode keeps the name, by which nothing is found
+// any more, but a program here can have the directory open (see openRemovedDir).
+func (wfs *WFS) noteRemovedDir(dir util.FullPath, entry *filer_pb.Entry, tsNs int64) {
+	if entry.GetAttributes() == nil {
+		return
+	}
+	entry = proto.Clone(entry).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(entry)
+	wfs.inodeToPath.NoteRemoved(dir, entry, tsNs, func(inode uint64) { wfs.rememberRemovedDir(inode, entry) })
+}
+
+// foundDirAgain drops what noteRemovedDir remembered for an inode: a lookup, a
+// listing or a mkdir has a directory at its name now. If that is the removed one,
+// it is remembered, with what was changed in it since. removed is nil also when
+// the name was noted too long ago.
+func (wfs *WFS) foundDirAgain(inode, fileInode uint64, removed *filer_pb.Entry) {
+	if known := wfs.removedDirEntry(inode); fileInode != 0 && known.GetAttributes().GetInode() == fileInode {
+		return
+	}
+	if removed != nil {
+		wfs.rememberRemovedDir(inode, removed)
+		return
+	}
+	wfs.removedDirMu.Lock()
+	delete(wfs.removedDirs, inode)
+	wfs.removedDirMu.Unlock()
+}
+
+// openRemovedDir returns the entry of the directory that another client removed
+// from path while a program here has it open, and nil for any other inode. The
+// kernel asks for the attributes also before it looks up or removes a name in
+// the directory. On ESTALE, which has a call by path find that the name is gone,
+// one that goes by the open directory fails: two clients that run rm -rf on the
+// same tree would both give up on what the other has just removed, and leave
+// the directories above it.
+func (wfs *WFS) openRemovedDir(ctx context.Context, inode uint64, path util.FullPath) *filer_pb.Entry {
+	if wfs.dhMap == nil || !wfs.dhMap.hasOpen(inode) {
+		return nil
+	}
+	// The filer can say that the name is gone before the event says how.
+	for start := time.Now(); ; {
+		now, _ := wfs.inodeToPath.GetPath(inode) // before a removal by this mount is remembered
+		if entry := wfs.removedDirAt(inode, path); entry != nil {
+			return entry
+		}
+		if now != path || time.Since(start) > lostNameWait {
+			return nil // it was renamed, or nothing tells
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// removedDirAt returns the entry of the directory inode if it was removed from path.
+func (wfs *WFS) removedDirAt(inode uint64, path util.FullPath) *filer_pb.Entry {
+	if entry := wfs.removedDirEntry(inode); entry != nil {
+		if wfs.inodeToPath.IsOtherDirectory(inode, entry.GetAttributes().GetInode()) {
+			return nil
+		}
+		return entry
+	}
+	wfs.inodeToPath.RemovedFrom(path, inode, func(entry *filer_pb.Entry) {
+		if wfs.removedDirEntry(inode) == nil { // else noted or changed since
+			wfs.rememberRemovedDir(inode, entry)
+		}
+	})
+	return wfs.removedDirEntry(inode)
+}
+
+// mayMakeNameIn refuses to make a name in a directory that another client
+// removed: the kernel lets a program that has it open try, and the filer would
+// make the directory again.
+func (wfs *WFS) mayMakeNameIn(ctx context.Context, inode uint64, dir util.FullPath) fuse.Status {
+	if wfs.removedDirAt(inode, dir) == nil {
+		return fuse.OK
+	}
+	entry, _, status := wfs.maybeLoadEntry(ctx, dir) // it may be there again
+	if status == fuse.OK && !entry.IsDirectory {
+		return fuse.ENOENT // the filer would make the name below a file
+	}
+	return status
 }
 
 // removedDirEntry hands out a private copy: stored entries are never mutated

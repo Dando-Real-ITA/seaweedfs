@@ -23,7 +23,8 @@ that runs it.
 `info`). For the CLI, put the global flag before the subcommand:
 `sw-block --log-level debug ops workspace show ...`. This configures the DEBUG
 filter. HEAD writes and failed or working cut attempts remain INFO at both settings;
-successful cut no-ops without pending recovery or candidate/upload work appear only at DEBUG.
+successful cut no-ops without pending recovery or candidate/upload work, and each write and sync that goes to a
+replica or that it misses, appear only at DEBUG.
 An unsupported level is refused before the command runs.
 
 Standard log timestamps are UTC with six fractional digits, for example
@@ -313,10 +314,14 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
   its source snapshot: that snapshot and the source volume cannot be deleted until the target is deleted.
 
   Alert on local free space. On a full local disk, a Linux guest's writes fail after about 75 s with an I/O error
-  (EREMOTEIO), and the guest file system may then go read-only. Tell the two cases apart before acting:
+  (EREMOTEIO; seen in a test of a volume started with a `blockmaster`, not a deadline), and the guest file system
+  may then go read-only. A used-up disk quota counts as a full disk. While the volume runs, `LocalWrites.State` of its
+  entry in `GET /status/durable` says which case it is: `disk_full` is tried again and clears when a flush has written
+  its blocks; `retrying` is tried again too, for the cause in `LocalWrites.Cause`; `failed` does not clear, and the
+  second case below applies. Tell the two cases apart before acting:
   - **Refused before any store I/O** (the creation refusal above, which names both numbers): free space and start
     the unit again.
-  - **A write or sync to the local store failed** (kernel write errors on the disk, or an `io_error` status unless
+  - **A write or sync to the local store failed** (`LocalWrites.State` `failed`, kernel write errors on the disk, or an `io_error` status unless
     it meets the before-any-store-I/O conditions in [operations manual section 10](operations-manual.md#10-typed-errors-and-what-to-do)): freeing
     space does not show that a restart in the same boot is safe or that the store is still durable. Stop the
     application I/O, keep the volume from restarting by itself and save the logs. If the volume may have reopened
@@ -325,8 +330,10 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
     Otherwise resolve the storage fault, restart the host before reopening the volume, then verify the data. Both steps are in
     [after a local write or sync error](operations-manual.md#after-a-local-write-or-sync-error) and the
     [v1.1.4 notes](releases/v1.1.4.md#known-issue-restarting-a-volume-after-a-local-disk-write-error).
-- **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, background cuts
-  are refused (they fail closed); the seal at stop still runs.
+- **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, for
+  example because its disk is full, ordinary cuts are refused (they fail closed): the timer's and a scheduled
+  snapshot's checkpoints, and one started by hand, which answers `capture_refused` and names the file and the cause
+  (`no space left on device`). Guest I/O goes on, but nothing new reaches the store until there is space again.
 - **SeaweedFS space:** every cut and snapshot stores the chunks that changed since the previous one. Space comes
   back only by the holder's cleaning and then a SeaweedFS vacuum (below). An upload interrupted before its filer entry is
   created can leave an unreferenced needle; include this crash-window overhead in space accounting.
@@ -373,9 +380,13 @@ default) can expire the host's slots; keep host clocks synchronized.
     still fetching its chunks skips it.
 - **For a newer recovery point:** set `--chunk-capture-interval` (at least 5 minutes), or take a snapshot before
   risky work.
-- **What does not publish:** a stop, a lease revocation and a lease expiry publish nothing. Only a cut, a snapshot or
-  a seal (`ops chunk detach --plain`) does. `systemctl stop` of a volume does not cut: before a stop after which the
-  host might not come back (maintenance, an upgrade), run `sw-block ops chunk cut` first.
+- **What does not publish, for a volume without a name:** a stop, a lease revocation and a lease expiry publish
+  nothing. Only a cut, a snapshot or a seal (`ops chunk detach --plain`) does. `systemctl stop` of such a volume
+  does not cut: before a stop after which the host might not come back (maintenance, an upgrade), run
+  `sw-block ops chunk cut` first.
+  A stalled local disk can delay the drain during stop or detach. Neither a host timeout nor process exit proves
+  the drain completed. For a named volume, [README step 8](../README.md#quick-start) says what its last line
+  proves.
 - **When SeaweedFS is unavailable** (the filer or a volume server is down):
   - Guest I/O continues from the local disk; in the tests no guest command failed, and every answer came within the
     test's 20 s bound (about 2 s at the slowest in the one measured run; that run's record was not kept).
@@ -452,11 +463,10 @@ other volumes' cuts; retry with the same request id. With many volumes on a host
 measured up to 15 s at 32 volumes with the default 3 slots.
 
 A snapshot can answer `head_conflict` (HTTP 409, retryable): another write to the volume's HEAD, such as a snapshot
-delete, landed during its commit. Retry it with the same name. In this release, if that retry answers `internal`
-`snapshot "NAME" of VOL is not in HEAD after its commit`, retry once more. The volume's data is committed either way;
-the snapshot name exists only after a request for it succeeds (check with `sw-block ops chunk snapshots`)
-(`TestKnownDefectSnapshotRetryAfterAGenuineConflictCommitsTheDataUnnamed`). A retry that names the snapshot at once is
-planned for a later release.
+delete, landed during its commit. Retry it with the same name: a retry that succeeds names the snapshot
+(`TestSnapshotRetryAfterAGenuineConflictNamesTheSnapshotWithItsData`). A retry can meet another conflict; retry
+again. The snapshot name exists only after a request for it succeeded. If an answer never arrived, the snapshot may
+or may not exist: check with `sw-block ops chunk snapshots`.
 
 A snapshot delete can answer `head_conflict` (HTTP 409, retryable) too: another write to the volume's HEAD, such as the
 holder's cleaning beginning, landed between the delete's read of HEAD and its write. Nothing of the delete applied;
@@ -464,7 +474,8 @@ retry it (`TestSnapshotDeleteRacedByACleanBeginIsAHeadConflict`).
 
 On development builds with snapshot operations, the CLI prints an operation ID before admission. Keep that ID and pass `--request-id` on retries, including after interruption; `--no-wait` returns the typed handle without polling. After asynchronous admission, `--timeout` bounds individual calls, not total observation time. Interrupting observation does not cancel server-owned work. A retained operation answers its original outcome even after the snapshot name is removed or reused. The intended retention contract is: idempotent for the volume's most recent 4096 snapshot operations; a stalled operation is kept until it settles. The bound counts all receipt states. At capacity, admission retires the oldest terminal receipt; if every retained receipt is pending, it refuses retryably. Handles bind an immutable operation instance and sequence. Retired handles answer operation_retired (HTTP 410), including after the client ID is reused. Receipt retirement is implemented on the compact filer index; its native qualification and asynchronous delete remain under development, so this is not a release-branch guarantee. See [the index design and resource costs](design/snapshot-operation-index.md).
 
-The following request-timeout behavior describes released synchronous servers.
+The following request-timeout behavior describes released synchronous servers. Under 1.2 a retry differs: see
+[Coming from v1.1.x](../README.md#coming-from-v11x).
 
 A snapshot's time grows with the data changed since the volume's last cut. `sw-block ops chunk snapshot` waits 60 s by default, so pass `--timeout` above the expected time; the
 server bounds one request at 5 minutes whatever `--timeout` says. A request that runs
@@ -476,13 +487,20 @@ Rerun the snapshot with the same name and a larger `--timeout`: a name already i
 snapshot it names, so a rerun never takes a second one. A rerun keeps what a timed-out request already
 uploaded: it finds those chunks and sends only the rest. A large change can need more than one 5-minute
 request. With a
-`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot`, `cut` and `detach` repeat
-the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
+`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot` and a `detach` without
+`--plain` repeat the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
 answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour).
+
+A checkpoint started by hand (`sw-block ops chunk cut`) has no 5-minute bound and no total bound. Its `--timeout`,
+60 s by default, is a no-progress window: the checkpoint runs as long as it needs while its uploads and checks
+complete. When none has completed for that long, the holder ends it and answers `cut_stalled`, or the fuller cause
+it knows, such as `remote_full`. Give a slow store a longer `--timeout`. `--deadline` sets a total bound.
+`cut_stalled` is always the holder's own answer. When the command hears of no progress for that long and has no
+such answer, or `--deadline` ends, it says `outcome_unknown` (exit 3): the checkpoint may still have committed.
 
 With `--host-limit-dir` set (it is off by default), uploads are paced at `--host-limit-upload-bytes-sec` (64 MiB/s by
 default) shared by the host's 4 slots, about 16 MiB/s per volume. Only the bytes a cut sends are paced: a chunk
-already stored is not. A cut or snapshot with more than about 4.7 GiB changed does not finish within the 5 minutes;
+already stored is not. A snapshot with more than about 4.7 GiB changed does not finish within the 5 minutes;
 rerun it, and each rerun sends only the chunks not yet stored. In 1.0.0 the pacing was charged for stored chunks too,
 so such a rerun did not finish either.
 
@@ -627,6 +645,9 @@ What the guest sees:
   measured above; not run).
 - **Too short** (`--ctrl-loss-tmo` or `--fast_io_fail_tmo` below the wait): I/O errors reach the filesystem before
   the target serves again; ext4 mounted with `errors=remount-ro` turns read-only and must be remounted.
+- **A named volume of 1.2, its process restarted** (these values): measured on one machine, 3 kills and 3 polite
+  stops of the volume process under four writers on ext4, the process started again on the same directory each
+  time: the guest's writes waited about 4.6 s, then went on, with no error and no remount.
 
 A blockmaster outage longer than the lease stops the holders: a holder keeps serving until its lease ends (up to
 20 s after its last renewal) and serves again at least 50 s after blockmaster is back

@@ -40,10 +40,10 @@ import (
 // The append names the file it extends (must_exist, and the inode the handle
 // read): a file deleted, or deleted and created again, while open for append
 // is not written to; the flush is EIO and the handle keeps its bytes. The
-// inode is not a full identity: a mount gives a new file hash(path) + 37 x
-// the creation second (util.FullPath.AsInode), so a file created again at the
-// name within the same second as the first, by a mount that no longer holds
-// the old number, gets the same inode and takes the record.
+// inode is not a full identity: earlier filers gave a file created without one,
+// as earlier mounts gave theirs, hash(path) + 37 x the creation second
+// (util.FullPath.AsInode), so a file created again that way at the name within
+// the same second as the first gets the same inode and takes the record.
 //
 // The condition this rests on: one filer. AppendToEntry's own store write is
 // not conditional, so across filers a lapse of its cluster lock still goes
@@ -54,8 +54,9 @@ import (
 // after it. It reaches the application as EIO whatever it wraps (an
 // Unavailable maps to EAGAIN elsewhere, and a writer that retries on EAGAIN
 // would take the next, empty, flush for its record's). The record may or may
-// not be in the file, and it is never sent again (AppendToEntry has no request
-// id, so a second send after a lost reply places it twice): the handle gives
+// not be in the file, and it is not sent again (AppendToEntry has no request
+// id: only a filer that checks resend_chunks places it once, see
+// append_resend.go, and it was refused or not checked): the handle gives
 // its appended bytes up and takes the stored entry. A reader that must tell a
 // record placed twice by a writer's own retry dedupes by the record's own id.
 // No chunk is freed here: a placed record's chunks freed would read as an
@@ -198,6 +199,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if !ok {
 		return false, nil
 	}
+	opened := fh.openedToWrite.Load()
 	capCtx, end := commit.begin(ctx)
 	hasConditions, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendConditions)
 	end()
@@ -254,10 +256,18 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// the handle read (a delete and create at the name gets a new one). An
 	// entry without an inode is checked for existence only.
 	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail,
-		MustExist: true, ExpectedInode: base.GetAttributes().GetInode()}
-	callCtx, end := commit.begin(ctx)
-	resp, err := wfs.appendToEntryOnce(callCtx, request)
-	end()
+		MustExist: true, ExpectedInode: base.GetAttributes().GetInode(),
+		Signatures: []int32{wfs.signature}}
+	resp, kept, err := wfs.appendResending(ctx, fh, path, base, request, commit)
+	if kept {
+		glog.Errorf("append %s fh %d through the filer, kept for the next flush: %v", path, fh.fh, err)
+		return true, &appendRefusedError{err: err}
+	}
+	if filer_pb.IsNotWriteOwner(err) {
+		// Refused before anything was stored, while the filers' rings
+		// disagree on the entry's owner: the bytes stay for a retry.
+		return true, err
+	}
 	switch status.Code(err) {
 	case codes.Unimplemented:
 		// A filer without the call placed nothing: flush as before.
@@ -265,6 +275,9 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	case codes.NotFound, codes.FailedPrecondition:
 		// With conditions set the filer gives these codes for a refused
 		// condition only, before anything is stored.
+		if flushNameFrom(ctx).path != "" {
+			return true, errNameLost
+		}
 		glog.Errorf("append %s fh %d through the filer refused: %v", path, fh.fh, err)
 		return true, &appendRefusedError{err: err}
 	}
@@ -274,20 +287,21 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		err = errors.New("the filer did not check the append's conditions")
 	}
 
-	// From here the record may be in the file. Apart from the two condition
-	// codes above, AppendToEntryResponse carries no error code, so a refusal
+	// From here the record may be in the file. Apart from the refusals
+	// above, AppendToEntryResponse carries no error code, so a refusal
 	// (WORM, scope, a lost lock) cannot be told from a lost reply, and every
 	// other error is an unknown outcome. The bytes
 	// are given up whatever happens below, or a later flush would publish
 	// them again. The chunks of a record that was never placed are orphans.
-	fh.ResetDirtyPages()
-	wfs.dropKernelFileCache(fh.inode)
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
+		fh.givenUp.Add(1)
+	} else if request.ExpectedInode != 0 {
+		fh.openedToWrite.CompareAndSwap(opened, 0) // the filer had the file at the name
 	}
-	lookupCtx, end := commit.begin(ctx)
-	stored, version, lookupErr := wfs.lookupAppendedEntry(lookupCtx, path, base)
-	end()
+	fh.ResetDirtyPages()
+	wfs.dropKernelFileCache(fh.inode)
+	stored, version, lookupErr := wfs.appendedEntry(ctx, path, base, resp, err == nil, commit)
 	if lookupErr != nil {
 		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
 			// The record is placed, in the file the handle opened, which
@@ -314,11 +328,14 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
 		})
 		fh.chunkViewStale.Store(true)
+		// The append's event carries this mount's signature, so the
+		// subscription does not bring the record to the cache either.
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
 		// Every flush reads the stored entry first until one is adopted. The
 		// handle stays dirty so that the next flush, with or without writes
 		// since, gets there.
 		fh.appendUnsettled = true
-		fh.dirtyMetadata = true
+		fh.dirtyMetadata.Store(true)
 		fh.pendingAttrs = pending
 		if err == nil {
 			err = lookupErr
@@ -387,7 +404,7 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 		}
 	})
 	fh.pendingAttrs = pending
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 }
 
 // settleAppend reads the stored entry for a handle whose last append's outcome
@@ -408,6 +425,9 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
 	pending := fh.pendingAttrs
 	wrote := fh.dirtyContent || fh.nonAppendWrite
+	if wrote {
+		fh.givenUp.Add(1)
+	}
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
 	wfs.adoptAppendedEntry(fh, path, stored, version)
@@ -432,6 +452,19 @@ func appendAt(entry *filer_pb.Entry, offset int64, tail []*filer_pb.FileChunk) {
 	entry.Attributes.FileSize = uint64(offset)
 }
 
+// appendedEntry returns the entry that an append to base's file left: placed
+// says that it did, and then the reply has the entry. An earlier filer sends
+// none, nor does one that finds a resent record in the file.
+func (wfs *WFS) appendedEntry(ctx context.Context, path util.FullPath, base *filer_pb.Entry, resp *filer_pb.AppendToEntryResponse, placed bool, commit *commitBudget) (*filer_pb.Entry, entryVersion, error) {
+	if stored := resp.GetEntry(); placed && stored.GetAttributes() != nil {
+		wfs.mapPbIdFromFilerToLocal(stored)
+		return stored, entryVersion{tsNs: resp.GetLogTsNs(), signature: resp.GetLogSignature()}, nil
+	}
+	ctx, end := commit.begin(ctx)
+	defer end()
+	return wfs.lookupAppendedEntry(ctx, path, base)
+}
+
 var errAppendedFileReplaced = errors.New("another file has the name appended to")
 
 // lookupAppendedEntry reads the entry at path after an append to base's file.
@@ -446,7 +479,8 @@ func (wfs *WFS) lookupAppendedEntry(ctx context.Context, path util.FullPath, bas
 }
 
 // adoptAppendedEntry installs the entry the filer holds after an append as
-// the handle's entry and base.
+// the handle's entry and base, and applies it to the metadata cache as the
+// ordinary flush does: the append's own event refreshes no kernel attributes.
 func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *filer_pb.Entry, version entryVersion) {
 	filer_pb.AfterEntryDeserialization(stored.Chunks)
 	wfs.readAuth.Track(path, stored.Chunks)
@@ -462,12 +496,27 @@ func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *f
 	fh.setAuthoritativeBase(proto.Clone(stored).(*filer_pb.Entry))
 	fh.advanceEntryVersion(version.tsNs, version.signature)
 	fh.appendUnsettled = false
+
+	dir, _ := path.DirAndName()
+	if version.tsNs == 0 {
+		// Without the lookup's log position the apply has no version fence.
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+		return
+	}
+	event := metadataUpdateEvent(dir, stored)
+	event.TsNs = version.tsNs
+	wfs.mapPbIdFromLocalToFiler(event.EventNotification.NewEntry)
+	if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+		glog.Warningf("append %s: best-effort metadata apply failed: %v", path, err)
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+	}
 }
 
 // appendToEntryOnce sends request to one filer, once: withFilerClient retries
 // a transport error and moves on to the next filer, and a lost reply would
 // place the record twice.
 func (wfs *WFS) appendToEntryOnce(ctx context.Context, request *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(request.Directory, request.EntryName))()
 	i := atomic.LoadInt32(&wfs.option.filerIndex)
 	address := wfs.option.FilerAddresses[int(i)%len(wfs.option.FilerAddresses)].ToGrpcAddress()
 	var resp *filer_pb.AppendToEntryResponse
@@ -488,7 +537,15 @@ func (wfs *WFS) dropKernelFileCache(inode uint64) {
 	if server == nil {
 		return
 	}
-	go kernelInodeNotify(server, inode, 0, -1)
+	// One that has not been sent yet drops these pages as well.
+	if _, waiting := wfs.kernelNotifies.pages.LoadOrStore(inode, true); waiting {
+		return
+	}
+	notify := kernelInodeNotify
+	go wfs.sendKernelNotify(func() {
+		wfs.kernelNotifies.pages.Delete(inode)
+		notify(server, inode, 0, -1)
+	})
 }
 
 // waitForUploads waits, within what is left of the flush's budget, for the

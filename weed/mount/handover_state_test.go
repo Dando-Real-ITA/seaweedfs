@@ -74,7 +74,7 @@ func testEntry(name string, inode uint64) *filer_pb.Entry {
 			FileMode: 0o644, FileSize: 10, Inode: inode, Mtime: 5, Uid: 1000, Gid: 1000,
 		},
 		Chunks: []*filer_pb.FileChunk{
-			{FileId: "3,0102", Offset: 0, Size: 5},
+			{FileId: "3,0102", Offset: 0, Size: 5, ModifiedTsNs: 7},
 			{FileId: "3,0203", Offset: 5, Size: 5, IsChunkManifest: true},
 		},
 		Extended: map[string][]byte{"k": []byte("v")},
@@ -118,6 +118,8 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	fhA.isRenamed.Store(true)
 	fhA.nameTaken = true
 	fhA.linkRefresh = []byte("link-id")
+	fhA.linkedAt = "/dir/linked"
+	fhA.renamedTsNs.Store(333)
 	fhA.deleteEpoch = 3
 	fhA.noteTruncate(7)
 
@@ -125,7 +127,8 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	fhU, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.unlinked, testEntry("tmp", fx.unlinked), 222, 6, false)
 	fhU.RememberPath("/a/tmp")
 	fhU.isDeleted, fhU.deleteEpoch = true, 1
-	fhU.dirtyMetadata, fhU.dirtyContent = true, true
+	fhU.dirtyMetadata.Store(true)
+	fhU.dirtyContent = true
 	fhU.pendingAppend, fhU.pendingAppendOffset = true, 9
 	state, _ := wfs.writebackContentErrors.Load(fx.unlinked)
 	state.(*atomic.Bool).Store(true)
@@ -133,6 +136,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	// A directory handle mid-listing.
 	var dh *DirectoryHandle
 	fx.dirHandle, dh = wfs.AcquireDirectoryHandle()
+	dh.inode.Store(42)
 	dh.entryStreamOffset = 12
 	dh.lastListedName = "x2"
 	dh.snapshotTsNs = 4444
@@ -240,16 +244,20 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		if !proto.Equal(got.entry.Entry, want.entry.Entry) || !proto.Equal(got.baseEntry.Load(), want.baseEntry.Load()) {
 			t.Fatalf("inode %d: entry or base differs", inode)
 		}
-		if got.entryVersionTsNs.Load() != want.entryVersionTsNs.Load() || got.entryVersionSignature.Load() != want.entryVersionSignature.Load() {
-			t.Fatalf("inode %d: entry version differs", inode)
+		if got.entryVersionTsNs.Load() != want.entryVersionTsNs.Load() || got.entryVersionSignature.Load() != want.entryVersionSignature.Load() ||
+			got.renamedTsNs.Load() != want.renamedTsNs.Load() {
+			t.Fatalf("inode %d: entry version or the stamp of its rename differs", inode)
 		}
-		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
+		if got.lastKnownPath() != want.lastKnownPath() || got.contentType != want.contentType ||
 			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
-			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) ||
-			got.dirtyMetadata != want.dirtyMetadata || got.dirtyContent != want.dirtyContent ||
+			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) || got.linkedAt != want.linkedAt ||
+			got.dirtyMetadata.Load() != want.dirtyMetadata.Load() || got.dirtyContent != want.dirtyContent ||
 			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||
 			got.nonAppendWrite != want.nonAppendWrite {
 			t.Fatalf("inode %d: flags differ:\n got %+v\nwant %+v", inode, got, want)
+		}
+		if opened := time.Unix(0, got.openedToWrite.Load()); time.Since(opened) > time.Minute {
+			t.Fatalf("inode %d: counts as opened at %v, want the time of the import", inode, opened)
 		}
 		gm, wm := got.sinceBase.Load(), want.sinceBase.Load()
 		if (gm == nil) != (wm == nil) || gm != nil && (gm.truncatedTo != wm.truncatedTo || gm.rewrote != wm.rewrote || gm.base != got.baseEntry.Load()) {
@@ -265,6 +273,9 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 		}
 		if got.chunkViewStale.Load() != hasManifest {
 			t.Fatalf("inode %d: chunkViewStale %v, manifest %v", inode, got.chunkViewStale.Load(), hasManifest)
+		}
+		if after := filer.LatestModifiedTsNs(want.entry.Entry.Chunks); got.writeAfterTsNs.Load() != after {
+			t.Fatalf("inode %d: writes order after %d, want %d", inode, got.writeAfterTsNs.Load(), after)
 		}
 	}
 }
@@ -296,6 +307,9 @@ func TestHandoverRoundTrip(t *testing.T) {
 	srcDh, dstDh := src.dhMap.dir2inode[fx.dirHandle], dst.dhMap.dir2inode[fx.dirHandle]
 	if dstDh == nil || dstDh.entryStreamOffset != 12 || dstDh.lastListedName != "x2" || dstDh.snapshotTsNs != 4444 || !dstDh.isFinished || len(dstDh.entryStream) != 3 {
 		t.Fatalf("directory handle: %+v", dstDh)
+	}
+	if inode := dstDh.inode.Load(); inode == 0 || inode != srcDh.inode.Load() {
+		t.Fatalf("directory handle of inode %d, want %d", inode, srcDh.inode.Load())
 	}
 	for i, e := range srcDh.entryStream {
 		g := dstDh.entryStream[i]
@@ -391,7 +405,7 @@ func TestHandoverReexport(t *testing.T) {
 
 func TestRestoredFileHandleReadsThroughDownloadCache(t *testing.T) {
 	wfs := newHandoverWFS(t)
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 64, 1024*1024, nil)
+	cache := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 64, 1024*1024, nil)
 	t.Cleanup(cache.Shutdown)
 	wfs.downloadCache = &filer.DownloadCache{Cache: cache}
 	t.Cleanup(wfs.downloadCache.Close)
@@ -435,12 +449,12 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { fh.dirtyPages.Destroy() }
 		}, "dirty pages or uploads"},
 		{"dirty metadata", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/meta").dirtyMetadata = true
+			open(wfs, "/meta").dirtyMetadata.Store(true)
 			return func() {}
 		}, "unflushed changes"},
 		{"unpublished create", func(t *testing.T, wfs *WFS) func() {
 			fh := open(wfs, "/created")
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			fh.baseEntry.Store(nil)
 			return func() {}
 		}, "unpublished create"},
@@ -450,7 +464,7 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { fh.sseCreate = nil }
 		}, "SSE-S3 create awaiting first publication or close"},
 		{"deferred close flush", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/closed").asyncFlushPending = true
+			open(wfs, "/closed").asyncFlushPending.Store(true)
 			return func() {}
 		}, "close flush still deferred"},
 		{"operation in flight", func(t *testing.T, wfs *WFS) func() {
@@ -517,6 +531,9 @@ func TestHandoverExportRefusals(t *testing.T) {
 			wfs.metaFollowers.Add(1)
 			return func() { wfs.metaFollowers.Add(-1) }
 		}, "metadata subscription is still running"},
+		{"directory rename holding events", func(t *testing.T, wfs *WFS) func() {
+			return wfs.metaCache.HoldEventsOfRename("/renamed")
+		}, "directory rename holds metadata events"},
 		{"metadata event not yet applied", func(t *testing.T, wfs *WFS) func() {
 			wait := handoverEventSettleWait
 			handoverEventSettleWait = 20 * time.Millisecond
@@ -681,7 +698,8 @@ func TestHandoverExportCarriesUnlinkedDirtyHandle(t *testing.T) {
 	wfs := newHandoverWFS(t)
 	inode := wfs.inodeToPath.Lookup("/u", time.Now().Unix(), false, false, 0, true)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, testEntry("u", inode), 1, 1, false)
-	fh.isDeleted, fh.dirtyMetadata = true, true
+	fh.isDeleted = true
+	fh.dirtyMetadata.Store(true)
 	exportToBytes(t, wfs)
 }
 
@@ -806,6 +824,83 @@ func TestHandoverImportSkipsUnknownFields(t *testing.T) {
 	}
 }
 
+// The kernel resolves a path by a name another client took away until the
+// process before has told it. So the notes of these names cross, however long
+// the handover takes, and hold for a second from then. A thread told to look the path
+// up again is not told twice: its call would fail.
+func TestHandoverCarriesTheLostNames(t *testing.T) {
+	src, dst := newHandoverWFS(t), newHandoverWFS(t)
+	fx := populateForHandover(t, src)
+	it := src.inodeToPath
+	dir := it.Lookup("/b", time.Now().Unix(), true, false, 0, true)
+	it.LoseName(fx.file, dir)
+	if !it.OpenedByLostName(fx.file, 7) || !it.CreatedByLostName(dir, "x", 0) {
+		t.Fatal("the names are not lost before the handover")
+	}
+	ageLostNames(it)
+	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+
+	it = dst.inodeToPath
+	for _, c := range []struct {
+		what      string
+		got, want bool
+	}{
+		{"open by a thread that was told", it.OpenedByLostName(fx.file, 7), false},
+		{"open by another thread", it.OpenedByLostName(fx.file, 8), true},
+		{"its second open", it.OpenedByLostName(fx.file, 8), false},
+		{"open of a file that kept its name", it.OpenedByLostName(fx.unlinked, 8), false},
+		{"create of a name that was told of", it.CreatedByLostName(dir, "x", 0), false},
+		{"create of another name", it.CreatedByLostName(dir, "y", 0), true},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s: sent back to look up again: %v, want %v", c.what, c.got, c.want)
+		}
+	}
+	ageLostNames(it)
+	if it.OpenedByLostName(fx.file, 9) {
+		t.Error("the note does not end")
+	}
+}
+
+// ageLostNames has the notes be from a while ago.
+func ageLostNames(i *InodeToPath) {
+	i.Lock()
+	defer i.Unlock()
+	for inode, lost := range i.lostNames {
+		i.lostNames[inode] = lostName{lost.at.Add(-2 * lostNameWait), lost.refused}
+	}
+	i.lostNamesSwept = time.Time{}
+}
+
+// A note that was over before the handover does not cross. One from after its
+// begin stays, also when more names are lost later on, and counts again from
+// its end.
+func TestLostNamesWaitForAHandover(t *testing.T) {
+	it := newHandoverWFS(t).inodeToPath
+	now := time.Now().Unix()
+	before, during, later := it.Lookup("/x", now, false, false, 0, true), it.Lookup("/y", now, false, false, 0, true), it.Lookup("/z", now, false, false, 0, true)
+	it.LoseName(before)
+	ageLostNames(it)
+	it.KeepLostNames(true)
+	it.LoseName(during)
+	ageLostNames(it)
+	it.LoseName(later)
+	if _, found := it.lostNames[before]; found || len(it.lostNames) != 2 {
+		t.Fatalf("notes %v, want those of %d and %d", it.lostNames, during, later)
+	}
+	it.KeepLostNames(false)
+	if !it.OpenedByLostName(during, 7) {
+		t.Error("an open that waited during the handover is not told")
+	}
+	ageLostNames(it)
+	it.LoseName(later)
+	if _, found := it.lostNames[during]; found {
+		t.Error("the note does not end after the handover")
+	}
+}
+
 // Every field of the structures a handover touches has a place in the
 // classification written next to its type. Adding a field fails here until it
 // is classified in the code comment and in handover_*.go.
@@ -813,29 +908,30 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 	classified := map[string]map[string]string{
 		"FileHandle": {
 			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "entry": "crosses", "entryLock": "rebuilt",
-			"entryChunkGroup": "rebuilt", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
+			"entryChunkGroup": "rebuilt", "former": "dropped", "formerEnd": "dropped", "kernelSize": "dropped", "kernelSizeSince": "dropped", "kernelSizeReply": "dropped", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
-			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
-			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
-			"nameTaken": "crosses", "linkRefresh": "crosses", "pageWrites": "rebuilt", "entryVersionTsNs": "crosses",
+			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedPath": "crosses",
+			"isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
+			"nameTaken": "crosses", "truncatedBy": "dropped", "linkRefresh": "crosses", "linkedAt": "crosses", "followedRename": "dropped", "takenName": "dropped", "renamedTsNs": "crosses", "openedToWrite": "rebuilt", "pageWrites": "rebuilt", "givenUp": "rebuilt", "attrChanges": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",
-			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "nonAppendWrite": "crosses", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt",
+			"chunkViewStale": "rebuilt", "dlmLock": "empty", "appendUnsettled": "empty", "appendKept": "dropped", "nonAppendWrite": "crosses", "interruptedCopy": "dropped", "pendingAttrs": "empty", "remoteInstallMu": "rebuilt", "mirrorFile": "rebuilt", "dirSaved": "dropped", "writeAfterTsNs": "rebuilt", "takenOver": "rebuilt", "leftOutTsNs": "dropped", "growth": "dropped",
 		},
 		"InodeToPath": {
-			"RWMutex": "rebuilt", "nextInodeId": "unused", "forgotten": "crosses", "forgottenInodes": "crosses",
+			"RWMutex": "rebuilt", "inodes": "rebuilt", "forgotten": "crosses", "forgottenInodes": "crosses", "elsewhere": "dropped", "removedNames": "dropped", "onDirectoryFound": "rebuilt", "dirMoves": "dropped", "dirMoved": "dropped",
 			"cacheMetaTtlSec": "config", "inode2path": "crosses", "path2inode": "rebuilt", "dirStates": "crosses",
 			"dirPaths": "rebuilt", "wasCachedDirs": "dropped", "wasCachedOrder": "dropped", "wasCachedGen": "dropped",
+			"lostNames": "crosses", "lostNamesSwept": "dropped", "lostNamesKept": "dropped",
 		},
 		"InodeEntry": {"path": "crosses", "nlookup": "crosses", "extraPaths": "crosses"},
 		"dirState": {
-			"path": "crosses", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
+			"path": "crosses", "fileInode": "dropped", "fileInodeNs": "dropped", "moves": "dropped", "storedNs": "dropped", "isChildrenCached": "dropped", "readDirDirect": "dropped", "cachedExpiresTime": "dropped",
 			"lastAccess": "dropped", "lastRefresh": "dropped", "lastRebuildAttempt": "dropped",
-			"lastSectionAttempts": "dropped", "subdirCount": "crosses",
+			"lastSectionAttempts": "dropped", "subdirCount": "crosses", "sameAs": "dropped", "heldAs": "dropped",
 		},
 		"DirectoryHandle": {
-			"Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",
+			"inode": "crosses", "Mutex": "rebuilt", "isFinished": "crosses", "entryStream": "crosses", "entryStreamOffset": "crosses",
 			"lastListedName": "crosses", "snapshotTsNs": "crosses",
 		},
 		"inodeLocks": {"mu": "rebuilt", "locks": "crosses", "waiters": "empty", "wakeRefs": "empty", "dead": "rebuilt"},
@@ -953,8 +1049,10 @@ func TestHandoverContinuesListingInProgress(t *testing.T) {
 // its own start time and miss what happened in between.
 func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src := newHandoverWFS(t)
+	startFakeFiler(t, src, &positionFiler{})
 	before := time.Now().UnixNano()
-	started := src.metadataFollowStart().UnixNano()
+	startTime, _ := src.metadataFollowStart()
+	started := startTime.UnixNano()
 	if started < before {
 		t.Fatalf("subscription start %d is before now %d", started, before)
 	}
@@ -966,8 +1064,11 @@ func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
 		t.Fatal(err)
 	}
-	if got := dst.metadataFollowStart().UnixNano(); got != started {
-		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got, started)
+	if !dst.handoverMetaIsStreamPosition {
+		t.Fatal("the successor may leave out what comes after the predecessor's position")
+	}
+	if got, skipped := dst.metadataFollowStart(); got.UnixNano() != started || skipped {
+		t.Fatalf("the successor subscribes from %d, want the predecessor's start %d", got.UnixNano(), started)
 	}
 
 	// An event moves the position on, and it never moves back.
@@ -975,6 +1076,26 @@ func TestHandoverCarriesTheSubscriptionStart(t *testing.T) {
 	src.metaCache.NoteSubscribedTsNs(started + 10)
 	if got := src.metaCache.SubscribedTsNs(); got != started+1000 {
 		t.Fatalf("position %d, want %d", got, started+1000)
+	}
+}
+
+// A position that an older build handed over is passed on as such, until this
+// mount's own subscription starts.
+func TestHandoverMarksOnlyItsOwnPosition(t *testing.T) {
+	src := newHandoverWFS(t)
+	src.handoverMetaTsNs = 98765 // from an older build, which does not mark it
+	src.metaCache.NoteSubscribedTsNs(98765)
+	for _, started := range []bool{false, true} {
+		if started {
+			src.metadataFollowStart()
+		}
+		dst := newHandoverWFS(t)
+		if err := dst.ImportHandoverState(bytes.NewReader(exportToBytes(t, src))); err != nil {
+			t.Fatal(err)
+		}
+		if dst.handoverMetaIsStreamPosition != started {
+			t.Errorf("subscription started %v: position marked %v", started, dst.handoverMetaIsStreamPosition)
+		}
 	}
 }
 
@@ -1220,6 +1341,9 @@ func TestHandoverRecordWithoutAppendWordTakesOrdinaryFlush(t *testing.T) {
 		Entry: testEntry("log", 9), Base: testEntry("log", 9)})
 	if !fh.nonAppendWrite {
 		t.Fatal("a record without appends_only restored on the append path")
+	}
+	if !fh.takenOver[7] {
+		t.Fatal("a restored open is not marked as taken over")
 	}
 }
 

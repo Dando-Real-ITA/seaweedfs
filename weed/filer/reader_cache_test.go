@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -1246,5 +1248,75 @@ func TestReaderCacheServesCachedChunkPastCacheCutoff(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&lookups); got != 0 {
 		t.Fatalf("looked up the volume %d times for a cached chunk", got)
+	}
+}
+
+// Under a budget a download that moved to fresh locations and failed there is
+// not fetched from them again by the fallback, under a second budget.
+func TestChunkDownloadWithinBudgetFallbackSkipsTriedLocations(t *testing.T) {
+	withRetryTimes(t, 6*time.Second, 30*time.Second)
+	fileId := "3077,02c3475d67aaf564"
+	lookup := &stagedLookup{
+		staleUrls: []string{"http://stale/" + fileId},
+		freshUrls: []string{"http://fresh/" + fileId},
+	}
+	rc := NewReaderCache(10, newMockChunkCacheForReaderCache(), lookup.lookup, &countingInvalidator{})
+	defer rc.destroy()
+
+	var fetches [][]string
+	rc.fetchChunkDataFn = func(ctx context.Context, buffer []byte, urlStrings []string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, fileId string, refreshUrls util_http.RefreshUrlsFunc) (int, error) {
+		fetches = append(fetches, urlStrings)
+		if refreshUrls != nil {
+			refreshUrls()
+		}
+		return 0, util_http.ErrTooManyRequests
+	}
+
+	var stream chunkStream
+	_, err := rc.readChunkAt(context.Background(), &stream, make([]byte, 100), fileId, nil, true, 0, 4<<20, false)
+	rc.releaseStream(&stream)
+	assert.ErrorIs(t, err, util_http.ErrTooManyRequests)
+	assert.Equal(t, [][]string{lookup.staleUrls}, fetches)
+}
+
+// A range that every known location refuses is read from fresh locations, as a
+// whole chunk is, but not again from locations the read already moved to.
+func TestFetchChunkRangeRetriesFreshLocations(t *testing.T) {
+	fileId := "3077,02c3475d67aaf564"
+	for _, tc := range []struct {
+		name      string
+		refreshes bool // the read itself moves to the fresh locations and fails there
+		fetches   int
+	}{{"refused", false, 2}, {"moved already", true, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := &stagedLookup{
+				staleUrls: []string{"http://stale/" + fileId},
+				freshUrls: []string{"http://fresh/" + fileId},
+			}
+			rc := NewReaderCache(10, newMockChunkCacheForReaderCache(), lookup.lookup, &countingInvalidator{})
+			defer rc.destroy()
+			refused := fmt.Errorf("403 Forbidden")
+			fetches := 0
+			rc.fetchChunkDataFn = func(_ context.Context, buffer []byte, urlStrings []string, _ []byte, _ bool, _ bool, _ int64, _ string, refreshUrls util_http.RefreshUrlsFunc) (int, error) {
+				fetches++
+				if tc.refreshes {
+					refreshUrls()
+					return 0, refused
+				}
+				if urlStrings[0] != lookup.freshUrls[0] {
+					return 0, refused
+				}
+				return len(buffer), nil
+			}
+
+			n, err := rc.fetchChunkRange(context.Background(), make([]byte, 100), &ChunkView{FileId: fileId}, 0)
+			if tc.refreshes {
+				assert.ErrorIs(t, err, refused)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, 100, n)
+			}
+			assert.Equal(t, tc.fetches, fetches)
+		})
 	}
 }

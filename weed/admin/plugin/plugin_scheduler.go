@@ -407,6 +407,9 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 		OccurredAt: timeToPtr(time.Now().UTC()),
 	})
 	r.recordSchedulerDetectionSuccess(jobType, len(proposals))
+	if scanErr := report.Complete.GetErrorMessage(); scanErr != "" {
+		r.recordSchedulerDetectionError(jobType, errors.New(scanErr))
+	}
 
 	detected := len(proposals) > 0
 
@@ -888,6 +891,11 @@ func (r *Plugin) dispatchScheduledProposals(
 	jobsRequireLock := LaneRequiresLock(JobTypeLane(jobType))
 
 	jobs := make([]*plugin_pb.JobSpec, 0, len(proposals))
+	defer func() {
+		for _, job := range jobs {
+			r.setDispatching(job.JobId, nil)
+		}
+	}()
 	for index, proposal := range proposals {
 		select {
 		case <-r.shutdownCh:
@@ -901,6 +909,7 @@ func (r *Plugin) dispatchScheduledProposals(
 		if !r.schedulerExt().admitJob(job) {
 			continue
 		}
+		r.setDispatching(job.JobId, ctx)
 		r.trackExecutionQueued(job)
 		jobs = append(jobs, job)
 	}
@@ -991,6 +1000,7 @@ func (r *Plugin) dispatchScheduledProposals(
 					releaseJobLock, lockErr = r.acquireAdminLock(fmt.Sprintf("plugin scheduler %s job %s", jobType, item.job.JobId))
 					if lockErr != nil {
 						release()
+						r.setDispatching(item.job.JobId, nil)
 						statsMu.Lock()
 						errorCount++
 						statsMu.Unlock()
@@ -1024,6 +1034,7 @@ func (r *Plugin) dispatchScheduledProposals(
 					}
 					continue
 				}
+				r.setDispatching(item.job.JobId, nil)
 				if err != nil {
 					if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 						r.cancelQueuedJob(item.job, err)
@@ -1689,6 +1700,29 @@ func (r *Plugin) countWaitingTrackedJobs(jobType string) int {
 	return waiting
 }
 
+// setDispatching records that the dispatch with the context ctx will run the job. A nil
+// ctx records that it will not run the job any more.
+func (r *Plugin) setDispatching(jobID string, ctx context.Context) {
+	r.jobsMu.Lock()
+	defer r.jobsMu.Unlock()
+	if ctx != nil {
+		r.dispatchingJobs[jobID] = ctx
+	} else {
+		delete(r.dispatchingJobs, jobID)
+	}
+}
+
+// isDispatchingLocked reports whether a dispatch will still run the job. The state of a job
+// that a full worker sent back, or that is retried, is "failed" until it starts again.
+func (r *Plugin) isDispatchingLocked(jobID string) bool {
+	ctx, ok := r.dispatchingJobs[jobID]
+	return ok && ctx.Err() == nil
+}
+
+// clearWaitingJobQueue cancels the waiting jobs that are in no queue any more, such as
+// those from before a restart of the admin. A job that is still in a queue will run, so it
+// stays waiting, which keeps detection from proposing the same work again. Its dispatch
+// may end before it gets to the job, so the next detection is brought forward.
 func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 	normalizedJobType := strings.TrimSpace(jobType)
 	if normalizedJobType == "" {
@@ -1697,6 +1731,7 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 
 	jobIDs := make([]string, 0)
 	seen := make(map[string]struct{})
+	kept := false
 
 	r.jobsMu.RLock()
 	for _, job := range r.jobs {
@@ -1706,7 +1741,12 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 		if strings.TrimSpace(job.JobType) != normalizedJobType {
 			continue
 		}
-		if !isWaitingTrackedJobState(job.State) {
+		waiting := isWaitingTrackedJobState(job.State)
+		if r.isDispatchingLocked(job.JobID) {
+			kept = kept || waiting || !isActiveTrackedJobState(job.State)
+			continue
+		}
+		if !waiting {
 			continue
 		}
 		jobID := strings.TrimSpace(job.JobID)
@@ -1721,6 +1761,9 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 	}
 	r.jobsMu.RUnlock()
 
+	if kept {
+		r.bringDetectionForward(normalizedJobType, capacityGiveUpRedetectDelay)
+	}
 	if len(jobIDs) == 0 {
 		return 0
 	}
@@ -1880,7 +1923,7 @@ func (r *Plugin) filterProposalsWithActiveJobs(jobType string, proposals []*plug
 		if strings.TrimSpace(job.JobType) != strings.TrimSpace(jobType) {
 			continue
 		}
-		if !isActiveTrackedJobState(job.State) {
+		if !isActiveTrackedJobState(job.State) && !r.isDispatchingLocked(job.JobID) {
 			continue
 		}
 

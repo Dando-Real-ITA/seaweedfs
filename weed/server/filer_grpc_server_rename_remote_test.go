@@ -75,6 +75,14 @@ func newRenameRemoteTestServer(t *testing.T, client remote_storage.RemoteStorage
 	t.Helper()
 	store := newRenameTestStore()
 	f := newRenameTestFiler(t, store)
+	mountTestRemote(t, f, store, client)
+	return &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}, store
+}
+
+// mountTestRemote mounts /buckets/b, /buckets/c and /data/m of f, a filer on
+// store, on r1, through client.
+func mountTestRemote(t *testing.T, f *filer.Filer, store *renameTestStore, client remote_storage.RemoteStorageClient) {
+	t.Helper()
 	f.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
 		return client, nil
 	}
@@ -95,7 +103,6 @@ func newRenameRemoteTestServer(t *testing.T, client remote_storage.RemoteStorage
 	for _, dir := range []string{"/buckets", "/buckets/b", "/buckets/b/src", "/buckets/b/dst", "/buckets/c", "/data", "/data/m"} {
 		store.entries[dir] = newDirectoryEntry(dir, 2)
 	}
-	return &FilerServer{filer: f, option: &FilerOption{}, entryLockTable: util.NewLockTable[util.FullPath]()}, store
 }
 
 func remoteOnlyRenameEntry(path string, inode uint64) *filer.Entry {
@@ -445,4 +452,26 @@ func TestDeletingTagsKeepsThePendingSourceMarker(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, x.Extended["Seaweed-Album"])
 	assert.Equal(t, "/buckets/b/src/x.jpg", string(x.Extended[filer.ExtRemoteRenameSourceKey]), "the marker is not a tag")
+}
+
+func TestRenameCachedEntryIsNoLongerSynced(t *testing.T) {
+	// the old key goes with the rename and the new one holds nothing until
+	// remote.sync uploads the local copy: remote.uncache must not drop it
+	client := copyingRenameRemoteClient{&renameRemoteClient{}}
+	server, store := newRenameRemoteTestServer(t, client)
+	entry := remoteOnlyRenameEntry("/buckets/b/src/a.jpg", 101)
+	entry.Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}}
+	entry.Remote.LastLocalSyncTsNs = entry.Mtime.UnixNano() + 1
+	store.entries["/buckets/b/src/a.jpg"] = entry
+
+	require.NoError(t, renameFile(server, "/buckets/b/src/a.jpg", "/buckets/b/dst/a.jpg"))
+
+	dst, err := store.FindEntry(context.Background(), "/buckets/b/dst/a.jpg")
+	require.NoError(t, err)
+	require.NotNil(t, dst.Remote)
+	assert.Zero(t, dst.Remote.LastLocalSyncTsNs)
+	assert.Equal(t, `"orig"`, dst.Remote.RemoteETag)
+	assert.Len(t, dst.GetChunks(), 1)
+	assert.NotZero(t, entry.Remote.LastLocalSyncTsNs, "the source entry's stamp is not touched")
+	assert.Equal(t, []string{"delete origin/src/a.jpg"}, client.recorded())
 }

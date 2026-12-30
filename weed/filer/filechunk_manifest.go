@@ -100,8 +100,9 @@ func cutToManifestSpan(manifest *filer_pb.FileChunk, held []*filer_pb.FileChunk)
 // ResolveChunkManifestWithFilerJwt is ResolveChunkManifest that signs proxied
 // manifest downloads with filerJwtFn instead of the process-wide filer read
 // key, for readers carrying per-source credentials.
-func ResolveChunkManifestWithFilerJwt(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
+func ResolveChunkManifestWithFilerJwt(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator, cutToSpan bool) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
 	resolver := newChunkManifestResolver(ctx, lookupFileIdFn, invalidator, filerJwtFn)
+	resolver.cutToSpan = cutToSpan
 	defer resolver.close()
 	return resolver.resolve(chunks, startOffset, stopOffset)
 }
@@ -431,13 +432,25 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 		glog.ErrorfCtx(ctx, "operation LookupFileId %s failed, err: %v", fileId, err)
 		return err
 	}
-	var jwt string
-	if filerJwtFn != nil && len(urlStrings) > 0 && util_http.IsProxyChunkUrl(urlStrings[0]) {
-		jwt = string(filerJwtFn(false))
-	} else {
-		jwt = ChunkReadJwt(urlStrings, fileId)
+	proxy := filerJwtFn != nil && len(urlStrings) > 0 && util_http.IsProxyChunkUrl(urlStrings[0])
+	selectJwt := func() string {
+		if proxy {
+			return string(filerJwtFn(false))
+		}
+		return ChunkReadJwt(urlStrings, fileId)
 	}
-	if _, err = retriedStreamFetchChunkData(ctx, bytesBuffer, urlStrings, jwt, cipherKey, isGzipped, true, 0, 0, refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)); err == nil {
+	refresh := refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)
+	if lookup := refresh; lookup != nil {
+		// the fallback below must not refetch from servers this read moved to
+		refresh = func() []string {
+			fresh := lookup()
+			if len(fresh) > 0 {
+				urlStrings = fresh
+			}
+			return fresh
+		}
+	}
+	if _, err = fetchChunkDataWithRetry(ctx, bytesBuffer, urlStrings, selectJwt, cipherKey, isGzipped, true, 0, 0, refresh); err == nil {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {

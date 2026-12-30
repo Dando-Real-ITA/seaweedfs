@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
 func init() {
@@ -48,6 +50,9 @@ func (c *CollectionInfo) LogicalSize() float64 {
 }
 
 func (c *commandCollectionList) Do(args []string, commandEnv *CommandEnv, writer io.Writer) (err error) {
+	if handleHelpRequest(c, args, writer) {
+		return nil
+	}
 
 	collections, err := ListCollectionNames(commandEnv, true, true)
 
@@ -94,6 +99,26 @@ func ListCollectionNames(commandEnv *CommandEnv, includeNormalVolumes, includeEc
 		collections = append(collections, c.Name)
 	}
 	return
+}
+
+// printCollectionsWithoutVolumes says which names in a -collection value no
+// volume belongs to, as a mistyped one does. Wildcard and regex entries are not
+// names.
+func printCollectionsWithoutVolumes(commandEnv *CommandEnv, writer io.Writer, filter string) error {
+	names, err := wildcard.ExpandCollectionFilter(filter, nil)
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	collections, err := ListCollectionNames(commandEnv, true, true)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name != "" && !slices.Contains(collections, name) {
+			fmt.Fprintf(writer, "no volume belongs to collection %q\n", name)
+		}
+	}
+	return nil
 }
 
 // volumeKey uniquely identifies a volume for per-collection dedupe. Volume

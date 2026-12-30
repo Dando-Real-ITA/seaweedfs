@@ -471,6 +471,29 @@ func TestAtomicRenameEntryEmitsLogicalRenameEvent(t *testing.T) {
 	}
 }
 
+// Entries from before numbers were stored keep the one mounts show for them.
+func TestRenameKeepsTheNumberMountsShow(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/dir"] = newDirectoryEntry("/dir", 0)
+	store.entries["/dir/file"] = newFileEntry("/dir/file", 0)
+	want := map[string]uint64{"/moved": store.entries["/dir"].ShownInode(), "/moved/file": store.entries["/dir/file"].ShownInode()}
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	if _, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "dir", NewDirectory: "/", NewName: "moved",
+	}); err != nil {
+		t.Fatalf("AtomicRenameEntry: %v", err)
+	}
+	for path, inode := range want {
+		moved, err := store.FindEntry(context.Background(), util.FullPath(path))
+		if err != nil {
+			t.Fatalf("find %s: %v", path, err)
+		}
+		if moved.Attr.Inode != inode {
+			t.Errorf("%s has inode %d, want %d", path, moved.Attr.Inode, inode)
+		}
+	}
+}
+
 func TestAtomicRenameEntryOverwriteEmitsDeleteThenRename(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
@@ -538,6 +561,7 @@ func TestAtomicRenameEntryOverwriteEmitsDeleteThenRename(t *testing.T) {
 func TestAtomicRenameEntryDoesNotEmitEventOnDeleteFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.deleteErr = errors.New("delete failed")
 
 	queue := &captureQueue{}
@@ -562,6 +586,7 @@ func TestAtomicRenameEntryDoesNotEmitEventOnDeleteFailure(t *testing.T) {
 func TestAtomicRenameEntryDoesNotEmitEventOnCommitFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.commitErr = errors.New("commit failed")
 
 	queue := &captureQueue{}
@@ -747,6 +772,58 @@ func replayCapturedEvents(t *testing.T, peer *filer.Filer, queue *captureQueue) 
 	return keys
 }
 
+// The events are replayed with the stamps this filer gave them: the replaced
+// entry's delete has a newer one than the move that follows it.
+func TestAtomicRenameEntryOverExistingReachesPeer(t *testing.T) {
+	ctx := context.Background()
+	for _, tt := range []struct {
+		name string
+		seed []*filer.Entry
+		want util.FullPath
+	}{
+		{"file", []*filer.Entry{newFileEntry("/new", 101), newFileEntry("/f", 102)}, "/f"},
+		{"directory", []*filer.Entry{newDirectoryEntry("/new", 101), newDirectoryEntry("/f", 102), newFileEntry("/new/x", 103)}, "/f/x"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store, peerStore := newRenameTestStore(), newRenameTestStore()
+			for _, entry := range tt.seed {
+				store.entries[string(entry.FullPath)] = entry
+				peerStore.entries[string(entry.FullPath)] = entry.ShallowClone()
+			}
+			f, peer := newRenameTestFiler(t, store), newRenameTestFiler(t, peerStore)
+			server := &FilerServer{filer: f, entryLockTable: util.NewLockTable[util.FullPath]()}
+			if _, err := server.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+				OldDirectory: "/", OldName: "new", NewDirectory: "/", NewName: "f",
+			}); err != nil {
+				t.Fatalf("AtomicRenameEntry: %v", err)
+			}
+			buf, _, _, err := f.LocalMetaLogBuffer.ReadFromBuffer(log_buffer.NewMessagePosition(1, 0))
+			if err != nil || buf == nil {
+				t.Fatalf("read the log: %v, %v", buf, err)
+			}
+			for data := buf.Bytes(); len(data) > 4; {
+				size := util.BytesToUint32(data[:4])
+				logEntry, event := &filer_pb.LogEntry{}, &filer_pb.SubscribeMetadataResponse{}
+				if err := proto.Unmarshal(data[4:4+size], logEntry); err != nil {
+					t.Fatal(err)
+				}
+				data = data[4+size:]
+				if err := proto.Unmarshal(logEntry.Data, event); err != nil {
+					t.Fatal(err)
+				}
+				if err := peer.Replay(event); err != nil {
+					t.Fatalf("replay: %v", err)
+				}
+			}
+			for _, p := range []util.FullPath{"/f", tt.want} {
+				if _, err := peer.Store.FindEntry(ctx, p); err != nil {
+					t.Errorf("%s on the peer: %v", p, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAtomicRenameEntryAnnouncesPromotedParent(t *testing.T) {
 	seed := func() *renameTestStore {
 		store := newRenameTestStore()
@@ -797,6 +874,7 @@ func TestAtomicRenameEntryAnnouncesPromotedParent(t *testing.T) {
 func TestAtomicRenameReleasesCreatedParentStampsOnCommitFailure(t *testing.T) {
 	store := newRenameTestStore()
 	store.entries["/src.txt"] = newFileEntry("/src.txt", 101)
+	store.strictTx = true // rolls back
 	store.commitErr = errors.New("commit failed")
 
 	queue := &captureQueue{}
@@ -818,5 +896,136 @@ func TestAtomicRenameReleasesCreatedParentStampsOnCommitFailure(t *testing.T) {
 	now := time.Now().UnixNano()
 	if got := f.LocalDeliveredThroughTsNs(now); got != now {
 		t.Fatalf("LocalDeliveredThroughTsNs = %d, want %d: a leaked parent stamp still caps the claim", got, now)
+	}
+}
+
+// A WORM-protected file keeps its enforcement time when its directory moves,
+// so the rule at the new path still protects it.
+func TestAtomicRenameEntryKeepsWormEnforcement(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/a"] = newDirectoryEntry("/a", 10)
+	retained := newFileEntry("/a/f.txt", 11)
+	retained.WORMEnforcedAtTsNs = 1700000000123456789
+	store.entries["/a/f.txt"] = retained
+
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	if _, err := server.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "a", NewDirectory: "/", NewName: "b",
+	}); err != nil {
+		t.Fatalf("AtomicRenameEntry: %v", err)
+	}
+	moved, err := store.FindEntry(context.Background(), "/b/f.txt")
+	if err != nil {
+		t.Fatalf("find /b/f.txt: %v", err)
+	}
+	if moved.WORMEnforcedAtTsNs != retained.WORMEnforcedAtTsNs {
+		t.Fatalf("WORM enforcement time = %d, want %d", moved.WORMEnforcedAtTsNs, retained.WORMEnforcedAtTsNs)
+	}
+}
+
+// A rename onto a path whose storage rule would refuse a create there is
+// refused and moves nothing; moving out of such a folder is not.
+func TestRenameObeysTheStorageRuleOfItsTarget(t *testing.T) {
+	rules := []*filer_pb.FilerConf_PathConf{
+		{LocationPrefix: "/frozen/", ReadOnly: true},
+		{LocationPrefix: "/short/", MaxFileNameLength: 8},
+		{LocationPrefix: "/long/", MaxFileNameLength: 64},
+	}
+	cases := []struct {
+		name, from, to string
+		refused        error
+	}{
+		{"into a read-only folder", "/open/a", "/frozen/a", filer_pb.ErrReadOnly},
+		{"over a file in a read-only folder", "/open/a", "/frozen/kept", filer_pb.ErrReadOnly},
+		{"within a read-only folder", "/frozen/kept", "/frozen/renamed", filer_pb.ErrReadOnly},
+		{"a folder onto a read-only one", "/open/dir", "/frozen", filer_pb.ErrReadOnly},
+		{"out of a read-only folder", "/frozen/kept", "/open/kept", nil},
+		{"a longer name than the rule allows", "/open/a", "/short/a-long-name", filer_pb.ErrEntryNameTooLong},
+		{"a name the rule allows", "/open/a", "/short/a", nil},
+		{"a longer name than the filer allows", "/open/a", "/open/a-name-of-24-characters", filer_pb.ErrEntryNameTooLong},
+		{"a name only the rule allows", "/open/a", "/long/a-name-of-24-characters", nil},
+		{"a folder with a longer name in it", "/open/dir", "/short/dir", nil},
+		{"a folder holding a name only its rule allows", "/long/dir", "/open/moved", nil},
+	}
+	renames := map[string]func(*FilerServer, util.FullPath, util.FullPath) error{
+		"atomic": func(fs *FilerServer, from, to util.FullPath) error {
+			fromDir, fromName := from.DirAndName()
+			toDir, toName := to.DirAndName()
+			_, err := fs.AtomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: fromDir, OldName: fromName, NewDirectory: toDir, NewName: toName})
+			return err
+		},
+		"stream": func(fs *FilerServer, from, to util.FullPath) error {
+			fromDir, fromName := from.DirAndName()
+			toDir, toName := to.DirAndName()
+			return fs.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{OldDirectory: fromDir, OldName: fromName, NewDirectory: toDir, NewName: toName}, &renameTestStream{})
+		},
+	}
+	for kind, rename := range renames {
+		for _, tc := range cases {
+			t.Run(kind+" "+tc.name, func(t *testing.T) {
+				store := newRenameTestStore()
+				for i, dir := range []string{"/open", "/open/dir", "/frozen", "/short", "/long", "/long/dir"} {
+					store.entries[dir] = newDirectoryEntry(dir, uint64(10+i))
+				}
+				store.entries["/open/a"] = newFileEntry("/open/a", 101)
+				store.entries["/open/dir/a-long-name"] = newFileEntry("/open/dir/a-long-name", 103)
+				store.entries["/frozen/kept"] = newFileEntry("/frozen/kept", 102)
+				store.entries["/long/dir/a-name-of-24-characters"] = newFileEntry("/long/dir/a-name-of-24-characters", 104)
+				swapNotificationQueue(t, &captureQueue{})
+				fs := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+				fs.filer.MaxFilenameLength = 16
+				for _, rule := range rules {
+					if err := fs.filer.FilerConf.SetLocationConf(rule); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				err := rename(fs, util.FullPath(tc.from), util.FullPath(tc.to))
+
+				_, sourceErr := store.FindEntry(context.Background(), util.FullPath(tc.from))
+				if tc.refused == nil {
+					if err != nil || !errors.Is(sourceErr, filer_pb.ErrNotFound) {
+						t.Fatalf("rename %s => %s: %v, source lookup %v", tc.from, tc.to, err, sourceErr)
+					}
+					return
+				}
+				if err == nil || !strings.HasSuffix(err.Error(), tc.to+": "+tc.refused.Error()) {
+					t.Fatalf("rename %s => %s: %v, want %q refused with %v", tc.from, tc.to, err, tc.to, tc.refused)
+				}
+				if sourceErr != nil {
+					t.Fatalf("source %s is gone: %v", tc.from, sourceErr)
+				}
+			})
+		}
+	}
+}
+
+// A folder rename checks its target again under the path locks, name and
+// contents against one generation of filer.conf, so a reload after the first
+// check cannot let through a name the rules now refuse.
+func TestFolderRenameRechecksItsTargetUnderOneRuleGeneration(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/open"] = newDirectoryEntry("/open", 10)
+	store.entries["/open/dir"] = newDirectoryEntry("/open/dir", 11)
+	store.entries["/long"] = newDirectoryEntry("/long", 12)
+	swapNotificationQueue(t, &captureQueue{})
+	fs := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
+	fs.filer.MaxFilenameLength = 16
+	if err := fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/long/", MaxFileNameLength: 64}); err != nil {
+		t.Fatal(err)
+	}
+	reload := func(ctx context.Context, oldEntry *filer.Entry) error {
+		fs.filer.FilerConf.DeleteLocationConf("/long/")
+		return nil
+	}
+
+	_, err := fs.atomicRenameEntry(context.Background(), &filer_pb.AtomicRenameEntryRequest{OldDirectory: "/open", OldName: "dir", NewDirectory: "/long", NewName: "a-name-of-24-characters"}, false, reload)
+
+	if err == nil || !strings.HasSuffix(err.Error(), "/long/a-name-of-24-characters: "+filer_pb.ErrEntryNameTooLong.Error()) {
+		t.Fatalf("rename after the reload: %v, want %v", err, filer_pb.ErrEntryNameTooLong)
+	}
+	if _, err := store.FindEntry(context.Background(), "/open/dir"); err != nil {
+		t.Fatalf("source /open/dir is gone: %v", err)
 	}
 }

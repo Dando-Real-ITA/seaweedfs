@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
@@ -156,6 +159,25 @@ type EvaluationContext struct {
 
 	// RequestContext contains additional request information
 	RequestContext map[string]interface{} `json:"requestContext,omitempty"`
+}
+
+// contextValue returns the value of a condition key, read only under the
+// spelling that the server stores it under: a claim spelled like the policy
+// must not stand in for a key the request did not set.
+func (c *EvaluationContext) contextValue(key string) (interface{}, bool) {
+	value, exists := c.RequestContext[policy_engine.CanonicalConditionKey(key)]
+	return value, exists
+}
+
+// withoutObjectTags returns the context of the same request for an object that
+// has no tags.
+func (c *EvaluationContext) withoutObjectTags() *EvaluationContext {
+	untagged := *c
+	untagged.RequestContext = maps.Clone(c.RequestContext)
+	maps.DeleteFunc(untagged.RequestContext, func(key string, _ interface{}) bool {
+		return strings.HasPrefix(key, policy_engine.ExistingObjectTagPrefix) && key != policy_engine.ExistingObjectTagPrefix
+	})
+	return &untagged
 }
 
 // EvaluationResult contains the result of policy evaluation
@@ -426,6 +448,7 @@ func (e *PolicyEngine) Evaluate(ctx context.Context, filerAddress string, evalCt
 
 		// Evaluate each statement in the policy
 		for _, statement := range policy.Statement {
+			e.noteObjectTagUse(ctx, &statement, evalCtx)
 			if e.statementMatches(&statement, evalCtx) {
 				match := StatementMatch{
 					PolicyName:   policyName,
@@ -559,6 +582,7 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 	hasAllow := false
 
 	for _, statement := range policyDoc.Statement {
+		e.noteObjectTagUse(ctx, &statement, evalCtx)
 		if e.statementMatches(&statement, evalCtx) {
 			match := StatementMatch{
 				PolicyName:   policyName,
@@ -589,6 +613,26 @@ func (e *PolicyEngine) EvaluatePolicyDocument(ctx context.Context, evalCtx *Eval
 
 // statementMatches checks if a statement matches the evaluation context
 func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *EvaluationContext) bool {
+	if !e.statementApplies(statement, evalCtx) || !e.matchesConditions(statement.Condition, evalCtx) {
+		return false
+	}
+	// The tags of an object do not grant s3:PutObject and others that
+	// IsExistingObjectTagAction leaves out: an Allow has to hold for an object
+	// without tags too. They can keep the caller from any action.
+	return statement.Effect != "Allow" || !policy_engine.HasExistingObjectTagKey(statement.Condition) ||
+		policy_engine.IsExistingObjectTagAction(evalCtx.Action) || e.matchesConditions(statement.Condition, evalCtx.withoutObjectTags())
+}
+
+// noteObjectTagUse tells the caller when a statement that applies to the
+// request decides on the tags of the object.
+func (e *PolicyEngine) noteObjectTagUse(ctx context.Context, statement *Statement, evalCtx *EvaluationContext) {
+	if policy_engine.HasExistingObjectTagKey(statement.Condition) && e.statementApplies(statement, evalCtx) {
+		policy_engine.NoteObjectTagUse(ctx)
+	}
+}
+
+// statementApplies checks the principal, action and resource of a statement.
+func (e *PolicyEngine) statementApplies(statement *Statement, evalCtx *EvaluationContext) bool {
 	// Check principal match (for trust policies)
 	// If Principal field is present, it must match
 	if statement.Principal != nil {
@@ -606,19 +650,68 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 	// ARN spellings resolve to one role, so an sts: Deny matches every role.
 	// An sts: Allow is scoped only by the role it assumes.
 	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
-	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || utils.ExtractRoleNameFromArn(evalCtx.Resource) == "")
-	if !skipResource && len(statement.Resource) > 0 {
-		if !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
-			return false
-		}
-	}
-
-	// Check conditions
-	if !e.matchesConditions(statement.Condition, evalCtx) {
+	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
+	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || roleName == "")
+	if !skipResource && len(statement.Resource) > 0 && !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
 		return false
 	}
+	checkNotResource := !stsAction || (statement.Principal == nil && roleName != "")
+	return !checkNotResource || len(statement.NotResource) == 0 || !e.excludedByNotResource(statement, evalCtx)
+}
 
-	return true
+// excludedByNotResource reports whether NotResource takes the resource out of
+// the statement. An Allow whose NotResource names a variable the request does
+// not supply grants nothing. Several role ARN spellings resolve to one role,
+// so an sts: action compares role names, and a pattern that names no role or
+// an unsupplied variable excludes only an Allow.
+func (e *PolicyEngine) excludedByNotResource(statement *Statement, evalCtx *EvaluationContext) bool {
+	allow := statement.Effect == "Allow"
+	if allow && hasUnresolvedVariable(statement.NotResource, evalCtx) {
+		return true
+	}
+	if !strings.HasPrefix(evalCtx.Action, "sts:") {
+		return e.matchesResources(statement.NotResource, evalCtx.Resource, evalCtx)
+	}
+	roleName := utils.ExtractRoleNameFromArn(evalCtx.Resource)
+	for _, pattern := range statement.NotResource {
+		patternRole := roleNamePattern(pattern)
+		if patternRole == "" || hasUnresolvedVariable([]string{pattern}, evalCtx) {
+			if allow {
+				return true
+			}
+			continue
+		}
+		if awsIAMResourceMatch(patternRole, roleName, evalCtx) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnresolvedVariable reports whether a pattern names a variable the request
+// does not supply.
+func hasUnresolvedVariable(patterns []string, evalCtx *EvaluationContext) bool {
+	for _, pattern := range patterns {
+		for _, variable := range policyVariablePattern.FindAllString(pattern, -1) {
+			if expandPolicyVariables(variable, evalCtx) == variable {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// roleNamePattern extracts the role name pattern from a role ARN pattern. A
+// colon inside a policy variable such as ${aws:username} does not separate
+// ARN fields. A pattern holding the NUL used as the mask names no role.
+func roleNamePattern(pattern string) string {
+	if strings.Contains(pattern, "\x00") {
+		return ""
+	}
+	masked := policyVariablePattern.ReplaceAllStringFunc(pattern, func(variable string) string {
+		return strings.ReplaceAll(variable, ":", "\x00")
+	})
+	return strings.ReplaceAll(utils.ExtractRoleNameFromArn(masked), "\x00", ":")
 }
 
 // multipartActionSet contains lowercased S3 multipart upload actions that are
@@ -653,7 +746,7 @@ func (e *PolicyEngine) matchesActions(actions []string, requestedAction string, 
 // matchesResources checks if any resource in the list matches the requested resource
 func (e *PolicyEngine) matchesResources(resources []string, requestedResource string, evalCtx *EvaluationContext) bool {
 	for _, resource := range resources {
-		if awsIAMResourceMatch(resource, requestedResource, evalCtx) {
+		if awsIAMResourceMatch(policy_engine.CanonicalIAMResource(resource), requestedResource, evalCtx) {
 			return true
 		}
 	}
@@ -807,14 +900,32 @@ func (e *PolicyEngine) matchesConditions(conditions map[string]map[string]interf
 // evaluateConditionBlock evaluates a single condition block
 func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	// Parse set operators (prefixes)
+	forAnyValue := strings.HasPrefix(conditionType, "ForAnyValue:")
 	forAllValues := false
 	if strings.HasPrefix(conditionType, "ForAllValues:") {
 		forAllValues = true
 		conditionType = strings.TrimPrefix(conditionType, "ForAllValues:")
-	} else if strings.HasPrefix(conditionType, "ForAnyValue:") {
+	} else if forAnyValue {
 		conditionType = strings.TrimPrefix(conditionType, "ForAnyValue:")
 		// ForAnyValue is the default behavior (Any context value matches Any condition value),
 		// so we just strip the prefix
+	}
+
+	if base, ifExists := policy_engine.CutIfExists(conditionType); ifExists {
+		if _, err := policy_engine.GetConditionEvaluator(base); err != nil {
+			return false
+		}
+		// Keys the request does not carry match, so only the others are compared.
+		// The tags of an object are not missing before they are read.
+		_, tagsRead := evalCtx.contextValue(policy_engine.ExistingObjectTagPrefix)
+		present := make(map[string]interface{}, len(block))
+		for key, value := range block {
+			_, exists := evalCtx.contextValue(key)
+			if exists || !tagsRead && strings.HasPrefix(policy_engine.CanonicalConditionKey(key), policy_engine.ExistingObjectTagPrefix) {
+				present[key] = value
+			}
+		}
+		conditionType, block = base, present
 	}
 
 	switch conditionType {
@@ -823,6 +934,12 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 		return e.evaluateIPCondition(block, evalCtx, true, forAllValues)
 	case "NotIpAddress":
 		return e.evaluateIPCondition(block, evalCtx, false, forAllValues)
+
+	// ARN conditions; AWS defines Equals and Like alike.
+	case "ArnEquals", "ArnLike":
+		return evaluateArnCondition(block, evalCtx, false, forAllValues, forAnyValue)
+	case "ArnNotEquals", "ArnNotLike":
+		return evaluateArnCondition(block, evalCtx, true, forAllValues, forAnyValue)
 
 	// String conditions
 	case "StringEquals":
@@ -884,10 +1001,68 @@ func (e *PolicyEngine) evaluateConditionBlock(conditionType string, block map[st
 	}
 }
 
+// evaluateArnCondition evaluates ARN conditions. A key without a value matches
+// ForAllValues, never ForAnyValue, and without either only a negated operator.
+func evaluateArnCondition(block map[string]interface{}, evalCtx *EvaluationContext, negated, forAllValues, forAnyValue bool) bool {
+	for key, patterns := range block {
+		contextValue, _ := evalCtx.contextValue(key)
+		values, matching := conditionStrings(contextValue), 0
+		for _, value := range values {
+			if slices.ContainsFunc(conditionStrings(patterns), func(pattern string) bool {
+				return policy_engine.MatchArn(pattern, value, func(pattern, value string) bool {
+					return awsIAMResourceMatch(pattern, value, evalCtx)
+				})
+			}) {
+				matching++
+			}
+		}
+		var satisfied bool
+		switch {
+		case forAnyValue && negated:
+			satisfied = matching < len(values)
+		case negated:
+			satisfied = matching == 0
+		case forAllValues:
+			satisfied = matching == len(values)
+		default:
+			satisfied = matching > 0
+		}
+		if !satisfied {
+			return false
+		}
+	}
+	return true
+}
+
+// conditionStrings returns a value of the policy or of the request as strings,
+// and none for a missing, null or empty one.
+func conditionStrings(value interface{}) []string {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		return []string{v}
+	case []string:
+		return v
+	case []interface{}:
+		var values []string
+		for _, item := range v {
+			switch item.(type) {
+			case map[string]interface{}, []interface{}: // nothing to compare
+			default:
+				values = append(values, conditionStrings(item)...)
+			}
+		}
+		return values
+	default:
+		return []string{fmt.Sprintf("%v", v)}
+	}
+}
+
 // evaluateIPCondition evaluates IP address conditions
 func (e *PolicyEngine) evaluateIPCondition(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, forAllValues bool) bool {
 	for conditionKey, conditionValue := range block {
-		contextValue, exists := evalCtx.RequestContext[conditionKey]
+		contextValue, exists := evalCtx.contextValue(conditionKey)
 		if !exists {
 			// If missing key: fails positive match, skips negative match
 			if shouldMatch {
@@ -1024,7 +1199,7 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 	// Iterate through all condition keys in the block
 	for conditionKey, conditionValue := range block {
 		// Get the context values for this condition key
-		contextValues, exists := evalCtx.RequestContext[conditionKey]
+		contextValues, exists := evalCtx.contextValue(conditionKey)
 		if !exists {
 			// If the context key doesn't exist, condition fails for positive match
 			if shouldMatch {
@@ -1202,7 +1377,7 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 
 	// Trust policies don't require Resource field, but resource policies do
 	if policyType == "resource" {
-		if len(statement.Resource) == 0 {
+		if len(statement.Resource) == 0 && len(statement.NotResource) == 0 {
 			return fmt.Errorf("at least one resource is required")
 		}
 	} else if policyType == "trust" {
@@ -1250,7 +1425,7 @@ func expandPolicyVariables(pattern string, evalCtx *EvaluationContext) string {
 	// Use pre-compiled regexp for efficient single-pass substitution
 	result := policyVariablePattern.ReplaceAllStringFunc(pattern, func(match string) string {
 		// Extract variable name from ${variable}
-		variable := match[2 : len(match)-1]
+		variable := policy_engine.CanonicalConditionKey(match[2 : len(match)-1])
 
 		// Only substitute if the variable is in the allowlist or is a dynamic
 		// identity-claim variable (jwt:/saml:/oidc:)
@@ -1326,7 +1501,7 @@ func stringifyClaimValue(value interface{}) (string, bool) {
 // evaluateStringConditionIgnoreCase evaluates string conditions with case insensitivity
 func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interface{}, evalCtx *EvaluationContext, shouldMatch bool, useWildcard bool, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			if !shouldMatch {
 				continue // For NotEquals, missing key is OK
@@ -1483,7 +1658,7 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 // evaluateNumericCondition evaluates numeric conditions
 func (e *PolicyEngine) evaluateNumericCondition(block map[string]interface{}, evalCtx *EvaluationContext, operator string, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			return false
 		}
@@ -1643,7 +1818,7 @@ func (e *PolicyEngine) evaluateNumericCondition(block map[string]interface{}, ev
 // evaluateDateCondition evaluates date conditions
 func (e *PolicyEngine) evaluateDateCondition(block map[string]interface{}, evalCtx *EvaluationContext, operator string, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			return false
 		}
@@ -1788,7 +1963,7 @@ func (e *PolicyEngine) evaluateDateCondition(block map[string]interface{}, evalC
 // evaluateBoolCondition evaluates boolean conditions
 func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalCtx *EvaluationContext, forAllValues bool) bool {
 	for key, expectedValues := range block {
-		contextValue, exists := evalCtx.RequestContext[key]
+		contextValue, exists := evalCtx.contextValue(key)
 		if !exists {
 			return false
 		}
@@ -1907,7 +2082,8 @@ func (e *PolicyEngine) evaluateBoolCondition(block map[string]interface{}, evalC
 // evaluateNullCondition evaluates null conditions
 func (e *PolicyEngine) evaluateNullCondition(block map[string]interface{}, evalCtx *EvaluationContext) bool {
 	for key, expectedValues := range block {
-		_, exists := evalCtx.RequestContext[key]
+		value, _ := evalCtx.contextValue(key)
+		exists := len(conditionStrings(value)) > 0
 
 		expectedNull := false
 		switch v := expectedValues.(type) {

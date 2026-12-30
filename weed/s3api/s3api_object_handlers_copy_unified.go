@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 )
@@ -49,23 +50,40 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 		sizeCalc.EncryptionOverhead, sizeCalc.CanPreallocate)
 
 	// Execute strategy
+	var dstChunks []*filer_pb.FileChunk
+	var dstMetadata map[string][]byte
 	switch strategy {
 	case CopyStrategyDirect:
-		chunks, err := s3a.copyChunks(r.Context(), entry, dstPath)
-		return chunks, nil, err
+		dstChunks, err = s3a.copyChunks(r.Context(), entry, dstPath)
 
 	case CopyStrategyKeyRotation, CopyStrategyReencrypt:
-		return s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
+		dstChunks, dstMetadata, err = s3a.executeReencryptCopy(entry, r, state, dstBucket, dstPath)
 
 	case CopyStrategyEncrypt:
-		return s3a.executeEncryptCopy(entry, r, state, dstBucket, dstPath)
+		dstChunks, dstMetadata, err = s3a.executeEncryptCopy(entry, r, state, dstBucket, dstPath)
 
 	case CopyStrategyDecrypt:
-		return s3a.executeDecryptCopy(entry, r, state, dstPath)
+		dstChunks, dstMetadata, err = s3a.executeDecryptCopy(entry, r, state, dstPath)
 
 	default:
-		return nil, nil, fmt.Errorf("unknown unified copy strategy: %v", strategy)
+		err = fmt.Errorf("unknown unified copy strategy: %v", strategy)
 	}
+	if err != nil {
+		return nil, nil, err
+	}
+	keepChunkPrecedence(dstChunks, entry.GetChunks())
+	return dstChunks, dstMetadata, nil
+}
+
+// isDirectCopy reports whether executeUnifiedCopyStrategy will copy the chunks as
+// they are stored, under the data keys they have.
+func (s3a *S3ApiServer) isDirectCopy(entry *filer_pb.Entry, r *http.Request, srcBucket, srcObject, dstBucket, dstObject string) bool {
+	srcPath := fmt.Sprintf("%s/%s", s3a.bucketDir(srcBucket), srcObject)
+	dstPath := fmt.Sprintf("%s/%s", s3a.bucketDir(dstBucket), dstObject)
+	state := DetectEncryptionStateWithEntry(entry, r, srcPath, dstPath)
+	s3a.applyCopyBucketDefaultEncryption(state, dstBucket)
+	strategy, err := DetermineUnifiedCopyStrategy(state, entry.Extended, r)
+	return err == nil && strategy == CopyStrategyDirect
 }
 
 // mapCopyErrorToS3Error maps various copy errors to appropriate S3 error codes
@@ -104,9 +122,12 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	if isAssignOutOfCapacity(err) {
 		return s3err.ErrTooManyRequest
 	}
+	if operation.IsStorageFullError(err) {
+		return s3err.ErrStorageFull
+	}
 
 	var kmsErr *kms.KMSError
-	if errors.As(err, &kmsErr) {
+	if errors.As(err, &kmsErr) || errors.Is(err, s3_sse.ErrEncryptionNotConfigured) {
 		return MapKMSErrorToS3Error(err)
 	}
 

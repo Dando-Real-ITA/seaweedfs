@@ -1,6 +1,7 @@
 package nvme_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 
@@ -48,7 +49,7 @@ func newANAHarness(t *testing.T, p nvme.ANAProvider) (*nvme.Target, *nvmeClient)
 
 func TestNVMeANALogPage_NoProviderRejected(t *testing.T) {
 	_, cli := newANAHarness(t, nil)
-	status, data := cli.adminGetLogPage(t, 0x0C, 9)
+	status, data := cli.adminGetLogPage(t, 0x0C, 12)
 	if status == 0 {
 		t.Fatal("ANA log page succeeded without ANA provider")
 	}
@@ -81,16 +82,57 @@ func TestNVMeSMARTLogPage_ReturnsMinimalHealthLog(t *testing.T) {
 	}
 }
 
+// Error Information and Firmware Slot are mandatory log pages (NVMe 1.3 §5.14).
+func TestNVMeErrorAndFirmwareSlotLogPages(t *testing.T) {
+	_, cli := newANAHarness(t, nil)
+
+	status, errorLog := cli.adminGetLogPage(t, 0x01, 15) // 16 dwords = one entry.
+	expectStatusSuccess(t, status, "GetLogPage(Error Information)")
+	if !bytes.Equal(errorLog, make([]byte, 64)) {
+		t.Fatalf("error log=%x want one unused entry", errorLog)
+	}
+
+	status, fwLog := cli.adminGetLogPage(t, 0x03, 127)
+	expectStatusSuccess(t, status, "GetLogPage(Firmware Slot)")
+	_, identify := cli.adminIdentify(t, 0x01, 0)
+	if len(fwLog) != 512 || fwLog[0] != 1 || !bytes.Equal(fwLog[8:16], identify[64:72]) {
+		t.Fatalf("firmware slot log len=%d, want slot 1 active with revision %q: %x", len(fwLog), identify[64:72], fwLog)
+	}
+}
+
+// A read past the end of a page gets the length it asked for, up to MDTS.
+func TestNVMeLogPageReadLengths(t *testing.T) {
+	_, cli := newANAHarness(t, nil)
+
+	status, errorLog := cli.adminGetLogPage(t, 0x01, 31) // 32 dwords = two entries.
+	expectStatusSuccess(t, status, "GetLogPage(Error Information, two entries)")
+	if !bytes.Equal(errorLog, make([]byte, 128)) {
+		t.Fatalf("error log=%x want 128 zero bytes", errorLog)
+	}
+
+	_, identify := cli.adminIdentify(t, 0x01, 0)
+	mdtsDwords := uint32(4096<<identify[77]) / 4
+	status, smart := cli.adminGetLogPage(t, 0x02, mdtsDwords-1)
+	expectStatusSuccess(t, status, "GetLogPage(SMART, MDTS)")
+	if len(smart) != int(mdtsDwords*4) {
+		t.Fatalf("SMART read of MDTS returned %d bytes, want %d", len(smart), mdtsDwords*4)
+	}
+	status, data := cli.adminGetLogPage(t, 0x02, mdtsDwords)
+	if sct, sc := uint8((status>>9)&0x07), uint8((status>>1)&0xFF); sct != nvme.SCTGeneric || sc != nvme.SCInvalidField || len(data) != 0 {
+		t.Fatalf("read past MDTS: status=0x%04x, %d bytes; want Invalid Field and no data", status, len(data))
+	}
+}
+
 func TestNVMeANALogPage_ReportsProviderState(t *testing.T) {
 	_, cli := newANAHarness(t, testANAProvider{
 		state:       nvme.ANANonOptimized,
 		groupID:     1,
 		changeCount: 42,
 	})
-	status, data := cli.adminGetLogPage(t, 0x0C, 9) // 10 dwords = 40 bytes.
+	status, data := cli.adminGetLogPage(t, 0x0C, 12) // 13 dwords = 52 bytes, what Linux asks for.
 	expectStatusSuccess(t, status, "GetLogPage(ANA)")
-	if len(data) != 40 {
-		t.Fatalf("ANA log len=%d want 40", len(data))
+	if len(data) != 52 {
+		t.Fatalf("ANA log len=%d want 52", len(data))
 	}
 	if got := binary.LittleEndian.Uint64(data[0:8]); got != 42 {
 		t.Fatalf("ANA CHGCNT=%d want 42", got)
@@ -110,7 +152,12 @@ func TestNVMeANALogPage_ReportsProviderState(t *testing.T) {
 	if got := data[32]; got != byte(nvme.ANANonOptimized) {
 		t.Fatalf("ANA state=0x%02x want 0x%02x", got, byte(nvme.ANANonOptimized))
 	}
-	if got := binary.LittleEndian.Uint32(data[36:40]); got != 1 {
+	for i, b := range data[33:48] {
+		if b != 0 {
+			t.Fatalf("ANA reserved byte %d=0x%02x want 0", 33+i, b)
+		}
+	}
+	if got := binary.LittleEndian.Uint32(data[48:52]); got != 1 {
 		t.Fatalf("ANA NSID=%d want 1", got)
 	}
 }
@@ -126,7 +173,7 @@ func TestNVMeANAIdentifyAndLogGroupIDsAreConsistent(t *testing.T) {
 	expectStatusSuccess(t, status, "Identify Controller")
 	status, ns := cli.adminIdentify(t, 0x00, 1)
 	expectStatusSuccess(t, status, "Identify Namespace")
-	status, logData := cli.adminGetLogPage(t, 0x0C, 9)
+	status, logData := cli.adminGetLogPage(t, 0x0C, 12)
 	expectStatusSuccess(t, status, "GetLogPage(ANA)")
 
 	anaGrpMax := binary.LittleEndian.Uint32(ctrl[344:348])

@@ -624,11 +624,8 @@ func TestReplicatedDeleteFailsAtTheBoundWhenAReplicaNeverAnswers(t *testing.T) {
 	defer func(d time.Duration) { replicaRequestTimeout = d }(replicaRequestTimeout)
 	replicaRequestTimeout = 300 * time.Millisecond
 
-	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
-		locations: []*master_pb.Location{{Url: strings.TrimPrefix(replica.URL, "http://")}},
-	})
+	replicas := []operation.Location{{Url: strings.TrimPrefix(replica.URL, "http://")}}
 	volumeId := needle.VolumeId(1)
-	operation.InvalidateVolumeIdLocationCache(volumeId.String())
 	r := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/1,01637037d6", nil)
 	if err := r.ParseForm(); err != nil {
 		t.Fatal(err)
@@ -638,7 +635,7 @@ func TestReplicatedDeleteFailsAtTheBoundWhenAReplicaNeverAnswers(t *testing.T) {
 	timeouts := stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpDelete, stats.FailureTimeout)
 	timeoutsBefore := testutil.ToFloat64(timeouts)
 	start := time.Now()
-	_, err := ReplicatedDelete(masterFn, dialOption, &storage.Store{}, volumeId, n, r, true)
+	_, err := ReplicatedDelete(&storage.Store{}, volumeId, n, r, replicas, true)
 	elapsed := time.Since(start)
 	select {
 	case <-received:
@@ -683,20 +680,17 @@ func TestReplicatedDeleteStillReachesAReplicaAfterAnotherFails(t *testing.T) {
 	defer other.Close()
 	defer release()
 
-	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
-		locations: []*master_pb.Location{
-			{Url: strings.TrimPrefix(failing.URL, "http://")},
-			{Url: strings.TrimPrefix(other.URL, "http://")},
-		},
-	})
+	replicas := []operation.Location{
+		{Url: strings.TrimPrefix(failing.URL, "http://")},
+		{Url: strings.TrimPrefix(other.URL, "http://")},
+	}
 	volumeId := needle.VolumeId(1)
-	operation.InvalidateVolumeIdLocationCache(volumeId.String())
 	r := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/1,01637037d6", nil)
 	if err := r.ParseForm(); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := ReplicatedDelete(masterFn, dialOption, &storage.Store{}, volumeId, &needle.Needle{Id: 1}, r, true); err == nil {
+	if _, err := ReplicatedDelete(&storage.Store{}, volumeId, &needle.Needle{Id: 1}, r, replicas, true); err == nil {
 		t.Fatal("a replica that failed the delete cannot ack it")
 	}
 	select {
@@ -707,6 +701,60 @@ func TestReplicatedDeleteStillReachesAReplicaAfterAnotherFails(t *testing.T) {
 	release()
 	if err := <-gaveUp; err != nil {
 		t.Fatalf("the delete to the other replica was given up when the first replica failed: %v", err)
+	}
+}
+
+// TestReplicatedDeleteRefusesInsecureAuthorizationBeforeTheLocalDelete: a
+// delete whose JWT may not go to the replicas over plain HTTP fails before the
+// needle is deleted here, so no copy goes on one side only.
+func TestReplicatedDeleteRefusesInsecureAuthorizationBeforeTheLocalDelete(t *testing.T) {
+	var replicaDeletes atomic.Int32
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		replicaDeletes.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer replica.Close()
+	replicas := []operation.Location{{Url: strings.TrimPrefix(replica.URL, "http://")}}
+	store := newReplicateTestStore(t, t.TempDir())
+	vid := needle.VolumeId(27)
+	if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("delete me")
+	stored := &needle.Needle{Id: 1, Cookie: 0x37d6, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+	if _, err := store.WriteVolumeNeedle(vid, stored, false, false); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("http://127.0.0.1:8080/%d,01000037d6", vid), nil)
+	r.AddCookie(&http.Cookie{Name: "AT", Value: "token"})
+	if err := r.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := ReplicatedDelete(store, vid, &needle.Needle{Id: 1, Cookie: 0x37d6}, r, replicas, false)
+	if err == nil || !strings.Contains(err.Error(), "without HTTPS") {
+		t.Fatalf("ReplicatedDelete = %v, want the HTTPS refusal", err)
+	}
+	if got := replicaDeletes.Load(); got != 0 {
+		t.Errorf("replica received %d deletes", got)
+	}
+	if _, err := store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1, Cookie: 0x37d6}, nil, nil); err != nil {
+		t.Errorf("the local needle is gone after a refused delete: %v", err)
+	}
+}
+
+// TestDeleteAuthorizationRefusal: only a delete that carries a JWT and has a
+// remote replica to forward it to is refused without verified HTTPS.
+func TestDeleteAuthorizationRefusal(t *testing.T) {
+	replicas := []operation.Location{{Url: "127.0.0.1:8081"}}
+	if err := DeleteAuthorizationRefusal("", replicas); err != nil {
+		t.Errorf("delete without a JWT refused: %v", err)
+	}
+	if err := DeleteAuthorizationRefusal("token", nil); err != nil {
+		t.Errorf("delete with no remote replica refused: %v", err)
+	}
+	if err := DeleteAuthorizationRefusal("token", replicas); err == nil || !strings.Contains(err.Error(), "without HTTPS") {
+		t.Errorf("DeleteAuthorizationRefusal = %v, want the HTTPS refusal", err)
 	}
 }
 
@@ -953,5 +1001,86 @@ func TestReplicatedWriteWaitsForCancelledForwards(t *testing.T) {
 		if strings.Contains(string(stacks), "topology.replicateTo(") {
 			t.Fatalf("write %d returned while a forward was still sending its data", i)
 		}
+	}
+}
+
+// TestReplicatedWriteOrdersUpdatesOfOneNeedle holds the first forward of a
+// needle: a second write of it must not reach the replica before that one is
+// answered, and a write of another needle must not wait.
+func TestReplicatedWriteOrdersUpdatesOfOneNeedle(t *testing.T) {
+	forwarded := make(chan string, 4)
+	release := make(chan struct{})
+	releaseFirst := sync.OnceFunc(func() { close(release) })
+	replica := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		ts := r.URL.Query().Get("ts")
+		forwarded <- ts
+		if ts == "1" {
+			<-release
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"size":1}`))
+	}))
+	defer replica.Close()
+	defer releaseFirst()
+	masterFn, dialOption := startMockMasterServer(t, &mockMasterServer{
+		locations: []*master_pb.Location{{Url: "127.0.0.1:8080"}, {Url: strings.TrimPrefix(replica.URL, "http://")}},
+	})
+	store := newReplicateTestStore(t, t.TempDir())
+	vid := needle.VolumeId(27)
+	operation.InvalidateVolumeIdLocationCache(vid.String())
+	if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "001", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(id types.NeedleId, ts uint64) chan error {
+		data := []byte(fmt.Sprintf("content %d", ts))
+		n := &needle.Needle{Id: id, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL, LastModified: ts}
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/27,01637037d6", nil)
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := ReplicatedWrite(context.Background(), masterFn, dialOption, store, vid, n, r, nil, "", "")
+			done <- err
+		}()
+		return done
+	}
+	next := func(want string) {
+		t.Helper()
+		select {
+		case got := <-forwarded:
+			if got != want {
+				t.Fatalf("replica received write %s, want %s", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("replica never received write %s", want)
+		}
+	}
+
+	first := write(1, 1)
+	next("1")
+	second := write(1, 2)
+	other := write(2, 3)
+	next("3")
+	if err := <-other; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-forwarded:
+		t.Fatalf("write %s was forwarded before the first was answered", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	releaseFirst()
+	next("2")
+	for _, done := range []chan error{first, second} {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored := &needle.Needle{Id: 1}
+	if _, err := store.ReadVolumeNeedle(vid, stored, nil, nil); err != nil || string(stored.Data) != "content 2" {
+		t.Errorf("local copy holds %q, %v; want the write forwarded last", stored.Data, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"sync"
 	"time"
@@ -65,17 +66,33 @@ var diskLayerNames = [3]string{"c0_2", "c1_3", "c2_2"}
 // whether the disk holding it went under it. A test may shorten it.
 var giveBackInterval = 5 * time.Second
 
-// NewTieredChunkCache keeps up to maxEntries small chunks in memory (zero disables
-// that tier) and chunks in up to
+// MemoryBytesForEntries is the memory budget of entries chunks of up to
+// unitSize, the largest chunk the memory tier of a TieredChunkCache with that
+// unitSize keeps. It is how an entry-count flag maps to the byte budget.
+func MemoryBytesForEntries(entries, unitSize int64) int64 {
+	if entries <= 0 || unitSize <= 0 {
+		return 0
+	}
+	if entries > math.MaxInt64/unitSize {
+		return math.MaxInt64
+	}
+	return entries * unitSize
+}
+
+// NewTieredChunkCache keeps up to memoryBytes of chunks in memory and up to
 // diskSizeInUnit*unitSize bytes of files in dir. A non-nil minFreeSpace also
 // keeps that much of the disk holding dir free: the disk cache shrinks to fit
 // above it, possibly to nothing, takes new disk space only while the space
 // above it covers the write, and gives back its oldest chunks while the disk
 // is under it.
-func NewTieredChunkCache(maxEntries int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
+func NewTieredChunkCache(memoryBytes int64, dir string, diskSizeInUnit int64, unitSize int64, minFreeSpace *util.MinFreeSpace) *TieredChunkCache {
 
+	unlock := lockDir(dir)
+	defer unlock()
+	boot := currentBootId()
+	earlierBoot := hasEarlierBoot(dir, boot)
 	c := &TieredChunkCache{
-		memCache:  NewChunkCacheInMemory(maxEntries),
+		memCache:  NewChunkCacheInMemory(memoryBytes),
 		diskSpace: newDiskSpaceGuard(dir, minFreeSpace),
 	}
 	diskSizeInUnit = c.diskSpace.capacity(diskSizeInUnit*unitSize) / unitSize
@@ -88,6 +105,11 @@ func NewTieredChunkCache(maxEntries int64, dir string, diskSizeInUnit int64, uni
 	c.diskCaches[2] = NewOnDiskCacheLayer(dir, diskLayerNames[2], diskSizeInUnit*unitSize/2, 2, c.diskSpace)
 	c.maxFilePartSizeInCache = uint64(unitSize*diskSizeInUnit) / 4
 
+	// The files are emptied after they opened, which locks them: those that
+	// another process has open are not touched.
+	if (!earlierBoot || c.emptyDiskFiles(dir)) && c.holdsDiskFiles() {
+		noteBoot(dir, boot)
+	}
 	if c.diskSpace != nil && c.holdsDiskFiles() {
 		c.stopGivingBack = make(chan struct{})
 		c.givingBackDone = make(chan struct{})
@@ -286,7 +308,7 @@ func (c *TieredChunkCache) SetChunkFromReader(fileId string, r io.Reader, size i
 	}
 
 	var memoryData []byte
-	cacheInMemory := c.memCache.enabled && size >= 0 && uint64(size) <= c.onDiskCacheSizeLimit0
+	cacheInMemory := c.memCache.enabled() && size >= 0 && uint64(size) <= c.onDiskCacheSizeLimit0
 	if cacheInMemory {
 		memoryData, err = io.ReadAll(io.LimitReader(r, size+1))
 		if err != nil {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strings"
 	"testing"
 	"time"
 
@@ -435,6 +436,34 @@ func TestRetriedFetchChunkDataKeepsBackoffWhenLocationsAreUnchanged(t *testing.T
 	}
 }
 
+// A range answered with fewer bytes than asked for is read from another
+// location, and fails if none has them all: the caller would take the rest of
+// its buffer for data.
+func TestRetriedFetchChunkDataRejectsAShortRange(t *testing.T) {
+	forgetUnreachable(t)
+	payload := []byte("chunk contents")
+	serve := func(data []byte) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+		}))
+	}
+	whole, short := serve(payload), serve(payload[:8])
+	defer whole.Close()
+	defer short.Close()
+
+	buffer := make([]byte, 10)
+	n, err := RetriedFetchChunkData(context.Background(), buffer, []string{short.URL + "/3,abc", whole.URL + "/3,abc"}, nil, false, false, 4, "3,abc", nil)
+	if err != nil || string(buffer[:n]) != string(payload[4:]) {
+		t.Errorf("got %q, %v; want %q", buffer[:n], err, payload[4:])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if n, err = RetriedFetchChunkData(ctx, buffer, []string{short.URL + "/3,abc"}, nil, false, false, 4, "3,abc", nil); err == nil {
+		t.Errorf("a range short of %d bytes was read without an error", len(buffer)-n)
+	}
+}
+
 // TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure covers a read
 // that fails on a cached dead replica and succeeds on the next one: the read
 // itself is fine, but the list it came from is stale and must be refreshed so
@@ -476,6 +505,41 @@ func TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure(t *testing.T
 		if refreshed != 0 {
 			t.Fatalf("fullChunk=%v: refresh called %d times without a failure, want none", isFullChunk, refreshed)
 		}
+	}
+}
+
+// A replica that answers with less than the chunk is skipped for the next one.
+func TestRetriedFetchChunkDataShortBody(t *testing.T) {
+	setRetryBudget(t, time.Millisecond, 0)
+	payload := bytes.Repeat([]byte("chunk contents "), 1000)
+	zipped, err := util.GzipData(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(header http.Header) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for k := range header {
+				w.Header().Set(k, header.Get(k))
+			}
+			w.Write(zipped)
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	damaged := serve(http.Header{"Content-Type": {"application/octet-stream"}})
+	intact := serve(http.Header{"Content-Encoding": {"gzip"}})
+
+	for _, isFullChunk := range []bool{true, false} {
+		buffer := make([]byte, len(payload))
+		if _, err := RetriedFetchChunkData(context.Background(), buffer, []string{damaged.URL + "/3,abc"}, nil, true, isFullChunk, 0, "3,abc", nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("fullChunk=%v: got %v, want %v", isFullChunk, err, io.ErrUnexpectedEOF)
+		}
+	}
+
+	buffer := make([]byte, len(payload))
+	n, err := RetriedFetchChunkData(context.Background(), buffer, []string{damaged.URL + "/3,abc", intact.URL + "/3,abc"}, nil, true, true, 0, "3,abc", nil)
+	if err != nil || !bytes.Equal(buffer[:n], payload) {
+		t.Fatalf("got %d bytes, %v; want the %d bytes of the intact replica", n, err, len(payload))
 	}
 }
 
@@ -791,6 +855,92 @@ func TestRetriedFetchChunkDataNotFoundEverywhere(t *testing.T) {
 				if err == nil || errors.Is(err, ErrNotFound) {
 					t.Errorf("one 404, one 503 (%v): err = %v, want an error that is not ErrNotFound", order, err)
 				}
+			}
+		})
+	}
+}
+
+func TestReadsRejectARedirectTheClientDidNotFollow(t *testing.T) {
+	InitGlobalHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, r.URL.Path, http.StatusMovedPermanently)
+	}))
+	defer server.Close()
+
+	if _, _, rc, err := DownloadFile(server.URL+"/3,01637037d6", ""); err == nil || !strings.Contains(err.Error(), "301") {
+		CloseResponse(rc)
+		t.Errorf("DownloadFile: got %v, want the 301", err)
+	}
+	if _, retryable, err := GetAuthenticated(context.Background(), server.URL+"/3,01637037d6", ""); err == nil || !strings.Contains(err.Error(), "301") || !retryable {
+		t.Errorf("GetAuthenticated: got %v retryable %v, want a retryable 301", err, retryable)
+	}
+}
+
+func TestDownloadFileRangeNotFoundWrapsErrNotFound(t *testing.T) {
+	InitGlobalHttpClient()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	_, _, resp, err := DownloadFileWithClient(GetGlobalHttpClient(), server.URL+"/3,01637037d6", "", 10)
+	CloseResponse(resp)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("resumed range 404: err = %v, want ErrNotFound", err)
+	}
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("resumed range 404: err = %v, want HTTPStatusError with status 404", err)
+	}
+}
+
+// A 404's headers tell whether a volume server not holding the volume caused
+// it; DownloadFile must return them with ErrNotFound.
+func TestDownloadFileNotFoundReturnsHeaders(t *testing.T) {
+	InitGlobalHttpClient()
+
+	for _, tc := range []struct {
+		name   string
+		marked bool
+		offset int64
+	}{
+		{"marked 404", true, 0},
+		{"unmarked 404", false, 0},
+		{"marked 404 with offset", true, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.marked {
+					w.Header().Set(VolumeNotLocalHeader, "true")
+				}
+				http.Error(w, "not found", http.StatusNotFound)
+			}))
+			defer server.Close()
+
+			var (
+				filename string
+				header   http.Header
+				resp     *http.Response
+				err      error
+			)
+			if tc.offset > 0 {
+				filename, header, resp, err = DownloadFile(server.URL+"/3,01637037d6", "", tc.offset)
+			} else {
+				filename, header, resp, err = DownloadFile(server.URL+"/3,01637037d6", "")
+			}
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("err = %v, want ErrNotFound", err)
+			}
+			if filename != "" || resp != nil {
+				t.Errorf("filename %q and response %v, want neither alongside the error", filename, resp)
+			}
+			want := ""
+			if tc.marked {
+				want = "true"
+			}
+			if got := header.Get(VolumeNotLocalHeader); got != want {
+				t.Errorf("%s = %q, want %q", VolumeNotLocalHeader, got, want)
 			}
 		})
 	}

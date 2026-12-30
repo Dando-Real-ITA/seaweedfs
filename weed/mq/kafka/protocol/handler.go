@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/consumer_offset"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
+	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
 	mqschema "github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -28,26 +29,49 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/mem"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+// maxRequestSize bounds one Kafka request, like socket.request.max.bytes, whose default it is.
+const maxRequestSize = 100 << 20
+
+// readRequest grows the buffer as the bytes arrive, so a size header alone cannot reserve maxRequestSize.
+func readRequest(r io.Reader, size int) ([]byte, error) {
+	buf := make([]byte, 0, min(size, 1<<20))
+	for {
+		n, err := io.ReadFull(r, buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			return nil, err
+		}
+		if len(buf) == size {
+			return buf, nil
+		}
+		grown := make([]byte, len(buf), min(size, 2*cap(buf)))
+		copy(grown, buf)
+		buf = grown
+	}
+}
 
 // GetAdvertisedAddress returns the host:port that should be advertised to clients
 // This handles the Docker networking issue where internal IPs aren't reachable by external clients
 func (h *Handler) GetAdvertisedAddress(gatewayAddr string) (string, int) {
 	host, port := "localhost", 9093
+	if _, gatewayPort, err := net.SplitHostPort(gatewayAddr); err == nil {
+		if parsed, err := strconv.Atoi(gatewayPort); err == nil {
+			port = parsed
+		}
+	}
 
 	// First, check for environment variable override
 	if advertisedHost := os.Getenv("KAFKA_ADVERTISED_HOST"); advertisedHost != "" {
 		host = advertisedHost
 		glog.V(2).Infof("Using KAFKA_ADVERTISED_HOST: %s", advertisedHost)
 	} else if gatewayAddr != "" {
-		// Try to parse the gateway address to extract hostname and port
-		parsedHost, gatewayPort, err := net.SplitHostPort(gatewayAddr)
+		// Try to parse the gateway address to extract hostname
+		parsedHost, _, err := net.SplitHostPort(gatewayAddr)
 		if err == nil {
-			// Successfully parsed host:port
-			if gatewayPortInt, err := strconv.Atoi(gatewayPort); err == nil {
-				port = gatewayPortInt
-			}
 			// Use the parsed host if it's not 0.0.0.0 or empty
 			if parsedHost != "" && parsedHost != "0.0.0.0" {
 				host = parsedHost
@@ -115,6 +139,10 @@ const (
 	connContextKey contextKey = "connectionContext"
 )
 
+// errCloseConnection ends the connection without a reply, as Kafka does for a request it cannot
+// read: no reply of the request's layout would tell the client that
+var errCloseConnection = errors.New("closing the connection")
+
 // kafkaRequest represents a Kafka API request to be processed
 type kafkaRequest struct {
 	correlationID uint32
@@ -171,12 +199,11 @@ type SeaweedMQHandlerInterface interface {
 	ListTopics() []string
 	CreateTopic(topic string, partitions int32) error
 	CreateTopicWithSchemas(name string, partitions int32, keyRecordType *schema_pb.RecordType, valueRecordType *schema_pb.RecordType) error
-	DeleteTopic(topic string) error
 	GetTopicInfo(topic string) (*integration.KafkaTopicInfo, bool)
 	InvalidateTopicExistsCache(topic string)
 	// Ledger methods REMOVED - SMQ handles Kafka offsets natively
-	ProduceRecord(ctx context.Context, topicName string, partitionID int32, key, value []byte) (int64, error)
-	ProduceRecordValue(ctx context.Context, topicName string, partitionID int32, key []byte, recordValueBytes []byte) (int64, error)
+	// ProduceRecords stores the records of a batch in order and returns the offset of the first
+	ProduceRecords(ctx context.Context, topicName string, partitionID int32, records []*mq_pb.DataMessage) (int64, error)
 	// GetStoredRecords retrieves records from SMQ storage (optional - for advanced implementations)
 	// ctx is used to control the fetch timeout (should match Kafka fetch request's MaxWaitTime)
 	GetStoredRecords(ctx context.Context, topic string, partition int32, fromOffset int64, maxRecords int) ([]integration.SMQRecord, error)
@@ -222,11 +249,17 @@ type TopicSchemaConfig struct {
 	// Value schema configuration
 	ValueSchemaID     uint32
 	ValueSchemaFormat schema.Format
+	// which message of a Protobuf schema the topic's producers send, as their message-index list says;
+	// nil when they send none
+	ValueMessageIndexes []int
 
 	// Key schema configuration (optional)
 	KeySchemaID     uint32
 	KeySchemaFormat schema.Format
 	HasKeySchema    bool // indicates if key schema is configured
+
+	// the ID is the registry's latest, recorded by a Fetch: the next produce still registers its schema
+	valueFromRegistry, keyFromRegistry bool
 }
 
 // Legacy accessors for backward compatibility
@@ -322,7 +355,7 @@ func NewHandler() *Handler {
 func NewTestHandlerWithMock(mockHandler SeaweedMQHandlerInterface) *Handler {
 	return &Handler{
 		seaweedMQHandler:      mockHandler,
-		consumerOffsetStorage: nil, // Unit tests don't need offset storage
+		consumerOffsetStorage: newOffsetStorageAdapter(consumer_offset.NewMemoryStorage()),
 		groupCoordinator:      consumer.NewGroupCoordinator(),
 		registeredSchemas:     make(map[string]bool),
 		topicSchemaConfigs:    make(map[string]*TopicSchemaConfig),
@@ -572,7 +605,8 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 	// Track consecutive read timeouts to detect stale/CLOSE_WAIT connections
 	consecutiveTimeouts := 0
-	const maxConsecutiveTimeouts = 3 // Give up after 3 timeouts in a row
+	// Kafka's default for connections.max.idle.ms. Clients report a connection closed earlier as a lost broker.
+	maxConsecutiveTimeouts := int(10 * time.Minute / timeoutConfig.ReadTimeout)
 
 	// Separate control plane from data plane
 	// Control plane: Metadata, Heartbeat, JoinGroup, etc. (must be fast, never block)
@@ -626,6 +660,12 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 					// Send this response
 					var respBody []byte
+					if errors.Is(readyResp.err, errCloseConnection) {
+						glog.Warningf("[%s] correlation=%d: %v", connectionID, readyResp.correlationID, readyResp.err)
+						conn.Close() // the request reader ends with this
+						correlationQueueMu.Unlock()
+						return
+					}
 					if readyResp.err != nil {
 						glog.Errorf("[%s] Error processing correlation=%d: %v", connectionID, readyResp.correlationID, readyResp.err)
 						// Build an API-versioned error response so the body matches
@@ -825,6 +865,8 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 		// Close input channels to stop accepting new requests
 		close(controlChan)
 		close(dataChan)
+		// A response write to a client that stopped reading would otherwise hold wg.Wait() forever.
+		_ = conn.SetWriteDeadline(time.Now().Add(timeoutConfig.WriteTimeout))
 		// Wait for worker goroutines to finish processing and sending responses
 		wg.Wait()
 		// NOW close responseChan (safe — all senders have exited)
@@ -876,7 +918,7 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 
 		// Successfully read the message size
 		size := binary.BigEndian.Uint32(sizeBytes[:])
-		if size == 0 || size > 1024*1024 { // 1MB limit
+		if size == 0 || size > maxRequestSize {
 			// Use standardized error for message size limit
 			// Send error response for message too large
 			errorResponse := BuildErrorResponse(0, ErrorCodeMessageTooLarge) // correlation ID 0 since we can't parse it yet
@@ -889,21 +931,11 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 		if err := conn.SetReadDeadline(time.Now().Add(timeoutConfig.ReadTimeout)); err != nil {
 		}
 
-		// Read the message into a pooled buffer, then copy to owned memory
-		// and return the pool buffer immediately.  The previous code used
-		// defer mem.Free which accumulated one deferred free per iteration,
-		// leaking pool buffers for the connection lifetime and risking
-		// use-after-free when the defers ran before processing goroutines
-		// finished draining.
-		poolBuf := mem.Allocate(int(size))
-		if _, err := io.ReadFull(r, poolBuf); err != nil {
-			mem.Free(poolBuf)
+		messageBuf, err := readRequest(r, int(size))
+		if err != nil {
 			_ = HandleTimeoutError(err, "read") // errorCode
 			return fmt.Errorf("read message: %w", err)
 		}
-		messageBuf := make([]byte, int(size))
-		copy(messageBuf, poolBuf)
-		mem.Free(poolBuf)
 
 		// Parse at least the basic header to get API key and correlation ID
 		if len(messageBuf) < 8 {
@@ -1118,13 +1150,13 @@ func (h *Handler) processRequestSync(req *kafkaRequest) ([]byte, error) {
 		response, err = h.handleMetadata(req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyListOffsets:
-		response, err = h.handleListOffsets(req.correlationID, req.apiVersion, req.requestBody)
+		response, err = h.handleListOffsets(req.ctx, req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyCreateTopics:
 		response, err = h.handleCreateTopics(req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyDeleteTopics:
-		response, err = h.handleDeleteTopics(req.correlationID, req.requestBody)
+		response, err = h.handleDeleteTopics(req.correlationID, req.apiVersion, req.requestBody)
 
 	case APIKeyProduce:
 		response, err = h.handleProduce(req.ctx, req.correlationID, req.apiVersion, req.requestBody)
@@ -1197,7 +1229,7 @@ type ApiKeyInfo struct {
 var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyApiVersions, 0, 4},     // ApiVersions - support up to v4 for Kafka 8.0.0 compatibility
 	{APIKeyMetadata, 0, 7},        // Metadata - support up to v7
-	{APIKeyProduce, 0, 7},         // Produce
+	{APIKeyProduce, 0, 7},         // Produce: librdkafka before 2.11.1 turns off gzip, snappy and lz4 unless v0 is advertised
 	{APIKeyFetch, 0, 7},           // Fetch
 	{APIKeyListOffsets, 0, 2},     // ListOffsets
 	{APIKeyCreateTopics, 0, 5},    // CreateTopics
@@ -1205,12 +1237,12 @@ var SupportedApiKeys = []ApiKeyInfo{
 	{APIKeyFindCoordinator, 0, 3}, // FindCoordinator - v3+ supports flexible responses
 	{APIKeyJoinGroup, 0, 6},       // JoinGroup
 	{APIKeySyncGroup, 0, 5},       // SyncGroup
-	{APIKeyOffsetCommit, 0, 2},    // OffsetCommit
+	{APIKeyOffsetCommit, 2, 2},    // OffsetCommit: v0 and v1 lay their requests out differently
 	{APIKeyOffsetFetch, 0, 5},     // OffsetFetch
 	{APIKeyHeartbeat, 0, 4},       // Heartbeat
 	{APIKeyLeaveGroup, 0, 4},      // LeaveGroup
-	{APIKeyDescribeGroups, 0, 5},  // DescribeGroups
-	{APIKeyListGroups, 0, 4},      // ListGroups
+	{APIKeyDescribeGroups, 0, 4},  // DescribeGroups: v5 is flexible, which the handler does not speak
+	{APIKeyListGroups, 0, 2},      // ListGroups: v3+ is flexible
 	{APIKeyDescribeConfigs, 0, 4}, // DescribeConfigs
 	{APIKeyInitProducerId, 0, 4},  // InitProducerId - support up to v4 for transactional producers
 	{APIKeyDescribeCluster, 0, 1}, // DescribeCluster - for AdminClient compatibility (KIP-919)
@@ -1313,16 +1345,7 @@ func (h *Handler) HandleMetadataV0(correlationID uint32, requestBody []byte) ([]
 	glog.V(3).Infof("[METADATA v0] Requested topics: %v (empty=all)", requestedTopics)
 
 	// Determine topics to return using SeaweedMQ handler
-	var topicsToReturn []string
-	if len(requestedTopics) == 0 {
-		topicsToReturn = h.seaweedMQHandler.ListTopics()
-	} else {
-		for _, name := range requestedTopics {
-			if h.ensureTopicExists(name, h.GetDefaultPartitions()) {
-				topicsToReturn = append(topicsToReturn, name)
-			}
-		}
-	}
+	topicsToReturn := h.metadataTopics(requestedTopics)
 
 	// Topics array length (4 bytes)
 	topicsCountBytes := make([]byte, 4)
@@ -1330,9 +1353,11 @@ func (h *Handler) HandleMetadataV0(correlationID uint32, requestBody []byte) ([]
 	response = append(response, topicsCountBytes...)
 
 	// Topic entries
-	for _, topicName := range topicsToReturn {
-		// error_code(2) = 0
-		response = append(response, 0, 0)
+	for _, topic := range topicsToReturn {
+		topicName := topic.name
+
+		// error_code(2)
+		response = binary.BigEndian.AppendUint16(response, uint16(topic.errorCode))
 
 		// name (STRING)
 		nameBytes := []byte(topicName)
@@ -1340,12 +1365,7 @@ func (h *Handler) HandleMetadataV0(correlationID uint32, requestBody []byte) ([]
 		response = append(response, byte(nameLen>>8), byte(nameLen))
 		response = append(response, nameBytes...)
 
-		// Get actual partition count from topic info
-		topicInfo, exists := h.seaweedMQHandler.GetTopicInfo(topicName)
-		partitionCount := h.GetDefaultPartitions() // Use configurable default
-		if exists && topicInfo != nil {
-			partitionCount = topicInfo.Partitions
-		}
+		partitionCount := topic.partitions
 
 		// partitions array length (4 bytes)
 		partitionsBytes := make([]byte, 4)
@@ -1388,16 +1408,7 @@ func (h *Handler) HandleMetadataV1(correlationID uint32, requestBody []byte) ([]
 	glog.V(3).Infof("[METADATA v1] Requested topics: %v (empty=all)", requestedTopics)
 
 	// Determine topics to return using SeaweedMQ handler
-	var topicsToReturn []string
-	if len(requestedTopics) == 0 {
-		topicsToReturn = h.seaweedMQHandler.ListTopics()
-	} else {
-		for _, name := range requestedTopics {
-			if h.ensureTopicExists(name, h.GetDefaultPartitions()) {
-				topicsToReturn = append(topicsToReturn, name)
-			}
-		}
-	}
+	topicsToReturn := h.metadataTopics(requestedTopics)
 
 	// Build response using same approach as v0 but with v1 additions
 	response := make([]byte, 0, 256)
@@ -1447,9 +1458,11 @@ func (h *Handler) HandleMetadataV1(correlationID uint32, requestBody []byte) ([]
 	response = append(response, topicsCountBytes...)
 
 	// Topics
-	for _, topicName := range topicsToReturn {
+	for _, topic := range topicsToReturn {
+		topicName := topic.name
+
 		// error_code (2 bytes)
-		response = append(response, 0, 0)
+		response = binary.BigEndian.AppendUint16(response, uint16(topic.errorCode))
 
 		// topic name (STRING: 2 bytes length + bytes)
 		topicLen := uint16(len(topicName))
@@ -1459,12 +1472,7 @@ func (h *Handler) HandleMetadataV1(correlationID uint32, requestBody []byte) ([]
 		// is_internal (1 byte) - v1 addition
 		response = append(response, 0) // false
 
-		// Get actual partition count from topic info
-		topicInfo, exists := h.seaweedMQHandler.GetTopicInfo(topicName)
-		partitionCount := h.GetDefaultPartitions() // Use configurable default
-		if exists && topicInfo != nil {
-			partitionCount = topicInfo.Partitions
-		}
+		partitionCount := topic.partitions
 
 		// partitions array length (4 bytes)
 		partitionsBytes := make([]byte, 4)
@@ -1506,16 +1514,7 @@ func (h *Handler) HandleMetadataV2(correlationID uint32, requestBody []byte) ([]
 	glog.V(3).Infof("[METADATA v2] Requested topics: %v (empty=all)", requestedTopics)
 
 	// Determine topics to return using SeaweedMQ handler
-	var topicsToReturn []string
-	if len(requestedTopics) == 0 {
-		topicsToReturn = h.seaweedMQHandler.ListTopics()
-	} else {
-		for _, name := range requestedTopics {
-			if h.ensureTopicExists(name, h.GetDefaultPartitions()) {
-				topicsToReturn = append(topicsToReturn, name)
-			}
-		}
-	}
+	topicsToReturn := h.metadataTopics(requestedTopics)
 
 	var buf bytes.Buffer
 
@@ -1562,9 +1561,11 @@ func (h *Handler) HandleMetadataV2(correlationID uint32, requestBody []byte) ([]
 	// Topics array (4 bytes length + topics)
 	binary.Write(&buf, binary.BigEndian, int32(len(topicsToReturn)))
 
-	for _, topicName := range topicsToReturn {
+	for _, topic := range topicsToReturn {
+		topicName := topic.name
+
 		// ErrorCode (2 bytes)
-		binary.Write(&buf, binary.BigEndian, int16(0))
+		binary.Write(&buf, binary.BigEndian, topic.errorCode)
 
 		// Name (STRING: 2 bytes length + data)
 		binary.Write(&buf, binary.BigEndian, int16(len(topicName)))
@@ -1573,12 +1574,7 @@ func (h *Handler) HandleMetadataV2(correlationID uint32, requestBody []byte) ([]
 		// IsInternal (1 byte) - v1+ addition
 		buf.WriteByte(0) // false
 
-		// Get actual partition count from topic info
-		topicInfo, exists := h.seaweedMQHandler.GetTopicInfo(topicName)
-		partitionCount := h.GetDefaultPartitions() // Use configurable default
-		if exists && topicInfo != nil {
-			partitionCount = topicInfo.Partitions
-		}
+		partitionCount := topic.partitions
 
 		// Partitions array (4 bytes length + partitions)
 		binary.Write(&buf, binary.BigEndian, partitionCount)
@@ -1614,16 +1610,7 @@ func (h *Handler) HandleMetadataV3V4(correlationID uint32, requestBody []byte) (
 	glog.V(3).Infof("[METADATA v3/v4] Requested topics: %v (empty=all)", requestedTopics)
 
 	// Determine topics to return using SeaweedMQ handler
-	var topicsToReturn []string
-	if len(requestedTopics) == 0 {
-		topicsToReturn = h.seaweedMQHandler.ListTopics()
-	} else {
-		for _, name := range requestedTopics {
-			if h.ensureTopicExists(name, h.GetDefaultPartitions()) {
-				topicsToReturn = append(topicsToReturn, name)
-			}
-		}
-	}
+	topicsToReturn := h.metadataTopics(requestedTopics)
 
 	var buf bytes.Buffer
 
@@ -1673,9 +1660,11 @@ func (h *Handler) HandleMetadataV3V4(correlationID uint32, requestBody []byte) (
 	// Topics array (4 bytes length + topics)
 	binary.Write(&buf, binary.BigEndian, int32(len(topicsToReturn)))
 
-	for _, topicName := range topicsToReturn {
+	for _, topic := range topicsToReturn {
+		topicName := topic.name
+
 		// ErrorCode (2 bytes)
-		binary.Write(&buf, binary.BigEndian, int16(0))
+		binary.Write(&buf, binary.BigEndian, topic.errorCode)
 
 		// Name (STRING: 2 bytes length + data)
 		binary.Write(&buf, binary.BigEndian, int16(len(topicName)))
@@ -1684,12 +1673,7 @@ func (h *Handler) HandleMetadataV3V4(correlationID uint32, requestBody []byte) (
 		// IsInternal (1 byte) - v1+ addition
 		buf.WriteByte(0) // false
 
-		// Get actual partition count from topic info
-		topicInfo, exists := h.seaweedMQHandler.GetTopicInfo(topicName)
-		partitionCount := h.GetDefaultPartitions() // Use configurable default
-		if exists && topicInfo != nil {
-			partitionCount = topicInfo.Partitions
-		}
+		partitionCount := topic.partitions
 
 		// Partitions array (4 bytes length + partitions)
 		binary.Write(&buf, binary.BigEndian, partitionCount)
@@ -1749,31 +1733,8 @@ func (h *Handler) handleMetadataV5ToV8(correlationID uint32, requestBody []byte,
 	glog.V(3).Infof("[METADATA v%d] Requested topics: %v (empty=all)", apiVersion, requestedTopics)
 
 	// Determine topics to return using SeaweedMQ handler
-	var topicsToReturn []string
-	if len(requestedTopics) == 0 {
-		topicsToReturn = h.seaweedMQHandler.ListTopics()
-	} else {
-		// FIXED: Proper topic existence checking (removed the hack)
-		// Now that CreateTopics v5 works, we use proper Kafka workflow:
-		// 1. Check which requested topics actually exist
-		// 2. Auto-create system topics if they don't exist
-		// 3. Only return existing topics in metadata
-		// 4. Client will call CreateTopics for non-existent topics
-		// 5. Then request metadata again to see the created topics
-		for _, topic := range requestedTopics {
-			partitions := h.GetDefaultPartitions()
-			if isSystemTopic(topic) {
-				// System topics use a single partition. ensureTopicExists tolerates
-				// the auto-create race, so a false result means the topic genuinely
-				// does not exist - don't advertise it with error_code=0.
-				partitions = 1
-			}
-			if h.ensureTopicExists(topic, partitions) {
-				topicsToReturn = append(topicsToReturn, topic)
-			}
-		}
-		glog.V(3).Infof("[METADATA v%d] Returning topics: %v (requested: %v)", apiVersion, topicsToReturn, requestedTopics)
-	}
+	topicsToReturn := h.metadataTopics(requestedTopics)
+	glog.V(3).Infof("[METADATA v%d] Returning topics: %v (requested: %v)", apiVersion, topicsToReturn, requestedTopics)
 
 	var buf bytes.Buffer
 
@@ -1823,9 +1784,11 @@ func (h *Handler) handleMetadataV5ToV8(correlationID uint32, requestBody []byte,
 	// Topics array (4 bytes length + topics)
 	binary.Write(&buf, binary.BigEndian, int32(len(topicsToReturn)))
 
-	for _, topicName := range topicsToReturn {
+	for _, topic := range topicsToReturn {
+		topicName := topic.name
+
 		// ErrorCode (2 bytes)
-		binary.Write(&buf, binary.BigEndian, int16(0))
+		binary.Write(&buf, binary.BigEndian, topic.errorCode)
 
 		// Name (STRING: 2 bytes length + data)
 		binary.Write(&buf, binary.BigEndian, int16(len(topicName)))
@@ -1834,12 +1797,7 @@ func (h *Handler) handleMetadataV5ToV8(correlationID uint32, requestBody []byte,
 		// IsInternal (1 byte) - v1+ addition
 		buf.WriteByte(0) // false
 
-		// Get actual partition count from topic info
-		topicInfo, exists := h.seaweedMQHandler.GetTopicInfo(topicName)
-		partitionCount := h.GetDefaultPartitions() // Use configurable default
-		if exists && topicInfo != nil {
-			partitionCount = topicInfo.Partitions
-		}
+		partitionCount := topic.partitions
 
 		// Partitions array (4 bytes length + partitions)
 		binary.Write(&buf, binary.BigEndian, partitionCount)
@@ -1941,7 +1899,9 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 	return topics
 }
 
-func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+func (h *Handler) handleListOffsets(ctx context.Context, correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+	searchCtx, cancelSearch := context.WithTimeout(ctx, listOffsetsLookupTimeout)
+	defer cancelSearch()
 
 	// Parse minimal request to understand what's being asked (header already stripped)
 	offset := 0
@@ -1951,14 +1911,12 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 		maxBytes = 64
 	}
 
-	// v1+ has replica_id(4)
-	if apiVersion >= 1 {
-		if len(requestBody) < offset+4 {
-			return nil, fmt.Errorf("ListOffsets v%d request missing replica_id", apiVersion)
-		}
-		_ = int32(binary.BigEndian.Uint32(requestBody[offset : offset+4])) // replicaID
-		offset += 4
+	// replica_id(4)
+	if len(requestBody) < offset+4 {
+		return nil, fmt.Errorf("ListOffsets v%d request missing replica_id", apiVersion)
 	}
+	_ = int32(binary.BigEndian.Uint32(requestBody[offset : offset+4])) // replicaID
+	offset += 4
 
 	// v2+ adds isolation_level(1)
 	if apiVersion >= 2 {
@@ -2025,31 +1983,44 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 		response = append(response, partitionsCountBytes...)
 
 		// Process each partition
-		for j := uint32(0); j < partitionsCount && offset+12 <= len(requestBody); j++ {
+		partitionSize := 12
+		if apiVersion == 0 {
+			partitionSize = 16 // v0 adds max_num_offsets(4)
+		}
+		for j := uint32(0); j < partitionsCount && offset+partitionSize <= len(requestBody); j++ {
 			// Parse partition request: partition_id(4) + timestamp(8)
 			partitionID := binary.BigEndian.Uint32(requestBody[offset : offset+4])
 			timestamp := int64(binary.BigEndian.Uint64(requestBody[offset+4 : offset+12]))
-			offset += 12
+			var maxNumOffsets int32
+			if apiVersion == 0 {
+				maxNumOffsets = int32(binary.BigEndian.Uint32(requestBody[offset+12 : offset+16]))
+			}
+			offset += partitionSize
 
 			// Response: partition_id(4) + error_code(2) + timestamp(8) + offset(8)
+			// v0: partition_id(4) + error_code(2) + offsets array
 			partitionIDBytes := make([]byte, 4)
 			binary.BigEndian.PutUint32(partitionIDBytes, partitionID)
 			response = append(response, partitionIDBytes...)
 
-			// Error code (0 = no error)
+			// Error code, filled in below
+			errorCodeOffset := len(response)
 			response = append(response, 0, 0)
+			errorCode := ErrorCodeNone
 
 			// Use direct SMQ reading - no ledgers needed
 			// SMQ handles offset management internally
 			var responseTimestamp int64
 			var responseOffset int64
 
+			// A failed lookup is NOT_LEADER_OR_FOLLOWER, which clients retry: offset 0 would send a
+			// consumer that starts at the latest offset back to the first message.
 			switch timestamp {
 			case -2: // earliest offset
 				// Get the actual earliest offset from SMQ
 				earliestOffset, err := h.seaweedMQHandler.GetEarliestOffset(string(topicName), int32(partitionID))
 				if err != nil {
-					responseOffset = 0 // fallback to 0
+					responseOffset, errorCode = 0, ErrorCodeNotLeaderOrFollower
 				} else {
 					responseOffset = earliestOffset
 				}
@@ -2062,22 +2033,38 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 				} else {
 					latestOffset, err := h.seaweedMQHandler.GetLatestOffset(string(topicName), int32(partitionID))
 					if err != nil {
-						responseOffset = 0 // fallback to 0
+						responseOffset, errorCode = 0, ErrorCodeNotLeaderOrFollower
 					} else {
 						responseOffset = latestOffset
 					}
 				}
 				responseTimestamp = 0 // No specific timestamp for latest
-			default: // specific timestamp - find offset by timestamp
-				// For timestamp-based lookup, we need to implement this properly
-				// For now, return 0 as fallback
-				responseOffset = 0
-				responseTimestamp = timestamp
+			default: // the first record stamped at or after timestamp
+				var end int64
+				var err error
+				responseOffset, responseTimestamp, end, err = h.offsetForTimestamp(searchCtx, string(topicName), int32(partitionID), timestamp)
+				// v0 asks for offsets before the time: with no record that late, the end of the log
+				if err == nil && apiVersion == 0 && responseOffset < 0 {
+					responseOffset = end
+				}
+				if err != nil {
+					errorCode = ErrorCodeNotLeaderOrFollower
+				}
 			}
 
-			// Ensure we never return a timestamp as offset - this was the bug!
-			if responseOffset > 1000000000 { // If offset looks like a timestamp
-				responseOffset = 0
+			if errorCode != ErrorCodeNone {
+				responseTimestamp, responseOffset = -1, -1
+				binary.BigEndian.PutUint16(response[errorCodeOffset:], uint16(errorCode))
+			}
+
+			if apiVersion == 0 {
+				if errorCode != ErrorCodeNone || maxNumOffsets <= 0 {
+					response = binary.BigEndian.AppendUint32(response, 0)
+				} else {
+					response = binary.BigEndian.AppendUint32(response, 1)
+					response = binary.BigEndian.AppendUint64(response, uint64(responseOffset))
+				}
+				continue
 			}
 
 			timestampBytes := make([]byte, 8)
@@ -2110,6 +2097,45 @@ func (h *Handler) handleListOffsets(correlationID uint32, apiVersion uint16, req
 
 }
 
+// listOffsetsLookupTimeout bounds the timestamp lookups of one ListOffsets request, which run
+// on the connection's control worker ahead of its heartbeats and commits.
+const listOffsetsLookupTimeout = 5 * time.Second
+
+// offsetForTimestamp returns the offset and time (ms) of the first record stamped at or after
+// timestamp, or -1 and -1 when there is none before end, the end of the log it searched. The
+// broker stamps records in offset order, so it halves the log, reading one record at a time.
+func (h *Handler) offsetForTimestamp(ctx context.Context, topic string, partition int32, timestamp int64) (offset, recordTime, end int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return -1, -1, -1, err
+	}
+	low, err := h.seaweedMQHandler.GetEarliestOffset(topic, partition)
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	end, err = h.seaweedMQHandler.GetLatestOffset(topic, partition)
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	offset, recordTime = -1, -1
+	high := end
+	for low < high {
+		mid := low + (high-low)/2
+		records, err := h.seaweedMQHandler.GetStoredRecords(ctx, topic, partition, mid, 1)
+		if err != nil {
+			return -1, -1, -1, err
+		}
+		if len(records) == 0 {
+			return -1, -1, -1, fmt.Errorf("no record at offset %d of %s[%d], below its high water mark", mid, topic, partition)
+		}
+		if ms := records[0].GetTimestamp() / 1000000; ms < timestamp {
+			low = records[0].GetOffset() + 1
+		} else {
+			offset, recordTime, high = records[0].GetOffset(), ms, mid
+		}
+	}
+	return offset, recordTime, end, nil
+}
+
 func (h *Handler) handleCreateTopics(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 
 	if len(requestBody) < 2 {
@@ -2119,7 +2145,7 @@ func (h *Handler) handleCreateTopics(correlationID uint32, apiVersion uint16, re
 	// Parse based on API version
 	switch apiVersion {
 	case 0, 1:
-		response, err := h.handleCreateTopicsV0V1(correlationID, requestBody)
+		response, err := h.handleCreateTopicsV0V1(correlationID, apiVersion, requestBody)
 		return response, err
 	case 2, 3, 4:
 		// kafka-go sends v2-4 in regular format, not compact
@@ -2260,8 +2286,9 @@ func (h *Handler) handleCreateTopicsV2To4(correlationID uint32, requestBody []by
 		offset += 4
 	}
 	// validate_only (boolean)
+	validateOnly := false
 	if len(requestBody) >= offset+1 {
-		_ = requestBody[offset]
+		validateOnly = requestBody[offset] != 0
 		offset += 1
 	}
 
@@ -2292,7 +2319,7 @@ func (h *Handler) handleCreateTopicsV2To4(correlationID uint32, requestBody []by
 			errCode = 38 // INVALID_REPLICATION_FACTOR
 		} else {
 			// Use schema-aware topic creation
-			if err := h.createTopicWithSchemaSupport(t.name, int32(t.partitions)); err != nil {
+			if err := h.createTopicWithSchemaSupport(t.name, int32(t.partitions), validateOnly); err != nil {
 				errCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 			}
 		}
@@ -2306,13 +2333,16 @@ func (h *Handler) handleCreateTopicsV2To4(correlationID uint32, requestBody []by
 	return response, nil
 }
 
-func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byte) ([]byte, error) {
+func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 
 	if len(requestBody) < 4 {
 		return nil, fmt.Errorf("CreateTopics v0/v1 request too short")
 	}
 
 	offset := 0
+
+	// validate_only is the last byte, added in v1
+	validateOnly := apiVersion >= 1 && requestBody[len(requestBody)-1] != 0
 
 	// Parse topics array (regular array format: count + topics)
 	topicsCount := binary.BigEndian.Uint32(requestBody[offset : offset+4])
@@ -2422,7 +2452,7 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byt
 			errorCode = 36 // TOPIC_ALREADY_EXISTS
 		} else {
 			// Create the topic in SeaweedMQ with schema support
-			if err := h.createTopicWithSchemaSupport(topicName, int32(numPartitions)); err != nil {
+			if err := h.createTopicWithSchemaSupport(topicName, int32(numPartitions), validateOnly); err != nil {
 				errorCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 			}
 		}
@@ -2431,17 +2461,15 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byt
 		errorCodeBytes := make([]byte, 2)
 		binary.BigEndian.PutUint16(errorCodeBytes, errorCode)
 		response = append(response, errorCodeBytes...)
+		if apiVersion >= 1 {
+			response = append(response, 0xFF, 0xFF) // error_message = null
+		}
 	}
 
 	// Parse timeout_ms (4 bytes) - at the end of request
 	if len(requestBody) >= offset+4 {
 		_ = binary.BigEndian.Uint32(requestBody[offset : offset+4]) // timeoutMs
 		offset += 4
-	}
-
-	// Parse validate_only (1 byte) - only in v1
-	if len(requestBody) >= offset+1 {
-		_ = requestBody[offset] != 0 // validateOnly
 	}
 
 	return response, nil
@@ -2453,20 +2481,14 @@ func (h *Handler) handleCreateTopicsV0V1(correlationID uint32, requestBody []byt
 func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
 	offset := 0
 
-	// ADMIN CLIENT COMPATIBILITY FIX:
-	// AdminClient's CreateTopics v5 request DOES start with top-level tagged fields (usually empty)
-	// Parse them first, then the topics compact array
-
-	// Parse top-level tagged fields first (usually 0x00 for empty)
-	_, consumed, err := DecodeTaggedFields(requestBody[offset:])
-	if err != nil {
-		// Don't fail - AdminClient might not always include tagged fields properly
-		// Just log and continue with topics parsing
-	} else {
-		offset += consumed
+	// The request header's empty tagged fields may still be in front of the body as one zero
+	// byte, which cannot start the topics array. Anything else is the topic count: parsing it
+	// as tagged fields succeeds by chance once enough topics follow.
+	if len(requestBody) > 0 && requestBody[0] == 0 {
+		offset++
 	}
 
-	// Topics (compact array) - Now correctly positioned after tagged fields
+	// Topics (compact array)
 	topicsCount, consumed, err := DecodeCompactArrayLength(requestBody[offset:])
 	if err != nil {
 		return nil, fmt.Errorf("CreateTopics v%d: decode topics compact array: %w", apiVersion, err)
@@ -2697,7 +2719,7 @@ func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint
 			errCode = 0 // SUCCESS - AdminClient can handle this gracefully
 		} else {
 			// Use corrected values for error checking and topic creation with schema support
-			if err := h.createTopicWithSchemaSupport(t.name, int32(actualPartitions)); err != nil {
+			if err := h.createTopicWithSchemaSupport(t.name, int32(actualPartitions), validateOnly); err != nil {
 				errCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 			}
 		}
@@ -2762,93 +2784,87 @@ func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint
 	return response, nil
 }
 
-func (h *Handler) handleDeleteTopics(correlationID uint32, requestBody []byte) ([]byte, error) {
-	// Parse minimal DeleteTopics request
-	// Request format: client_id + timeout(4) + topics_array
-
-	if len(requestBody) < 6 { // client_id_size(2) + timeout(4)
-		return nil, fmt.Errorf("DeleteTopics request too short")
+// handleDeleteTopics refuses every deletion, as Kafka does with delete.topic.enable=false: the
+// gateway has no way to delete a topic.
+func (h *Handler) handleDeleteTopics(correlationID uint32, apiVersion uint16, requestBody []byte) ([]byte, error) {
+	names, err := parseDeleteTopicsNames(apiVersion, requestBody)
+	if err != nil {
+		return nil, err
 	}
 
-	// Skip client_id
-	clientIDSize := binary.BigEndian.Uint16(requestBody[0:2])
-	offset := 2 + int(clientIDSize)
-
-	if len(requestBody) < offset+8 { // timeout(4) + topics_count(4)
-		return nil, fmt.Errorf("DeleteTopics request missing data")
+	// v0-v2 clients do not know TOPIC_DELETION_DISABLED
+	errorCode := ErrorCodeTopicDeletionDisabled
+	if apiVersion < 3 {
+		errorCode = ErrorCodeInvalidRequest
 	}
+	flexible := apiVersion >= 4
 
-	// Skip timeout
-	offset += 4
-
-	topicsCount := binary.BigEndian.Uint32(requestBody[offset : offset+4])
-	offset += 4
-
-	response := make([]byte, 0, 256)
-
-	// NOTE: Correlation ID is handled by writeResponseWithHeader
-	// Do NOT include it in the response body
-
-	// Throttle time (4 bytes, 0 = no throttling)
-	response = append(response, 0, 0, 0, 0)
-
-	// Topics count (same as request)
-	topicsCountBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(topicsCountBytes, topicsCount)
-	response = append(response, topicsCountBytes...)
-
-	// Process each topic (using SeaweedMQ handler)
-
-	for i := uint32(0); i < topicsCount && offset < len(requestBody); i++ {
-		if len(requestBody) < offset+2 {
-			break
-		}
-
-		// Parse topic name
-		topicNameSize := binary.BigEndian.Uint16(requestBody[offset : offset+2])
-		offset += 2
-
-		if len(requestBody) < offset+int(topicNameSize) {
-			break
-		}
-
-		topicName := string(requestBody[offset : offset+int(topicNameSize)])
-		offset += int(topicNameSize)
-
-		// Response: topic_name + error_code(2) + error_message
-		response = append(response, byte(topicNameSize>>8), byte(topicNameSize))
-		response = append(response, []byte(topicName)...)
-
-		// Check if topic exists and delete it
-		var errorCode uint16 = 0
-		var errorMessage string = ""
-
-		// Use SeaweedMQ integration
-		if !h.seaweedMQHandler.TopicExists(topicName) {
-			errorCode = 3 // UNKNOWN_TOPIC_OR_PARTITION
-			errorMessage = "Unknown topic"
+	var response []byte
+	if apiVersion >= 1 {
+		response = append(response, 0, 0, 0, 0) // throttle_time_ms
+	}
+	if flexible {
+		response = append(response, CompactArrayLength(uint32(len(names)))...)
+	} else {
+		response = binary.BigEndian.AppendUint32(response, uint32(len(names)))
+	}
+	for _, name := range names {
+		if flexible {
+			response = append(response, CompactStringLength(len(name))...)
 		} else {
-			// Delete the topic from SeaweedMQ
-			if err := h.seaweedMQHandler.DeleteTopic(topicName); err != nil {
-				errorCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
-				errorMessage = err.Error()
-			}
+			response = binary.BigEndian.AppendUint16(response, uint16(len(name)))
 		}
-
-		// Error code
-		response = append(response, byte(errorCode>>8), byte(errorCode))
-
-		// Error message (nullable string)
-		if errorMessage == "" {
-			response = append(response, 0xFF, 0xFF) // null string
-		} else {
-			errorMsgLen := uint16(len(errorMessage))
-			response = append(response, byte(errorMsgLen>>8), byte(errorMsgLen))
-			response = append(response, []byte(errorMessage)...)
+		response = append(response, name...)
+		response = binary.BigEndian.AppendUint16(response, uint16(errorCode))
+		if flexible {
+			response = append(response, 0) // tagged fields
 		}
 	}
-
+	if flexible {
+		response = append(response, 0) // tagged fields
+	}
 	return response, nil
+}
+
+// parseDeleteTopicsNames returns the topic names of a DeleteTopics request; v4 is flexible
+func parseDeleteTopicsNames(apiVersion uint16, data []byte) ([]string, error) {
+	flexible := apiVersion >= 4
+	var count uint32
+	var offset int
+	if flexible {
+		_, tagged, err := DecodeTaggedFields(data) // the request header's
+		if err != nil {
+			return nil, fmt.Errorf("DeleteTopics header tagged fields: %w", err)
+		}
+		length, consumed, err := DecodeCompactArrayLength(data[tagged:])
+		if err != nil {
+			return nil, fmt.Errorf("DeleteTopics topics: %w", err)
+		}
+		count, offset = length, tagged+consumed
+	} else {
+		if len(data) < 4 {
+			return nil, fmt.Errorf("DeleteTopics request too short")
+		}
+		count, offset = binary.BigEndian.Uint32(data), 4
+	}
+
+	var names []string
+	for range count {
+		if flexible {
+			name, consumed, err := DecodeFlexibleString(data[offset:])
+			if err != nil {
+				return nil, fmt.Errorf("DeleteTopics topic name: %w", err)
+			}
+			names, offset = append(names, name), offset+consumed
+			continue
+		}
+		if len(data) < offset+2 || len(data) < offset+2+int(binary.BigEndian.Uint16(data[offset:])) {
+			return nil, fmt.Errorf("DeleteTopics topic name truncated")
+		}
+		end := offset + 2 + int(binary.BigEndian.Uint16(data[offset:]))
+		names, offset = append(names, string(data[offset+2:end])), end
+	}
+	return names, nil
 }
 
 // validateAPIVersion checks if we support the requested API version
@@ -2864,12 +2880,12 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 		APIKeyFindCoordinator: {0, 3}, // FindCoordinator: v0-v3 (v3+ uses flexible format)
 		APIKeyJoinGroup:       {0, 6}, // JoinGroup: cap to v6 (first flexible version)
 		APIKeySyncGroup:       {0, 5}, // SyncGroup: v0-v5
-		APIKeyOffsetCommit:    {0, 2}, // OffsetCommit: v0-v2
+		APIKeyOffsetCommit:    {2, 2}, // OffsetCommit: v2, which every client since Kafka 0.9 has
 		APIKeyOffsetFetch:     {0, 5}, // OffsetFetch: v0-v5 (updated to match implementation)
 		APIKeyHeartbeat:       {0, 4}, // Heartbeat: v0-v4
 		APIKeyLeaveGroup:      {0, 4}, // LeaveGroup: v0-v4
-		APIKeyDescribeGroups:  {0, 5}, // DescribeGroups: v0-v5
-		APIKeyListGroups:      {0, 4}, // ListGroups: v0-v4
+		APIKeyDescribeGroups:  {0, 4}, // DescribeGroups: v0-v4
+		APIKeyListGroups:      {0, 2}, // ListGroups: v0-v2
 		APIKeyDescribeConfigs: {0, 4}, // DescribeConfigs: v0-v4
 		APIKeyInitProducerId:  {0, 4}, // InitProducerId: v0-v4
 		APIKeyDescribeCluster: {0, 1}, // DescribeCluster: v0-v1 (KIP-919, AdminClient compatibility)
@@ -2889,6 +2905,15 @@ func (h *Handler) validateAPIVersion(apiKey, apiVersion uint16) error {
 
 // buildUnsupportedVersionResponse creates a proper Kafka error response
 func (h *Handler) buildUnsupportedVersionResponse(correlationID uint32, apiKey, apiVersion uint16) ([]byte, error) {
+	// A client newer than the gateway opens with an ApiVersions version unknown here and can only
+	// read the v0 layout then: the error and the versions there are, to ask again (KIP-511)
+	if APIKey(apiKey) == APIKeyApiVersions {
+		response, err := h.handleApiVersions(correlationID, 0)
+		if err == nil {
+			binary.BigEndian.PutUint16(response, uint16(ErrorCodeUnsupportedVersion))
+		}
+		return response, err
+	}
 	errorMsg := fmt.Sprintf("Unsupported version %d for API key", apiVersion)
 	return BuildErrorResponseWithMessage(correlationID, ErrorCodeUnsupportedVersion, errorMsg), nil
 }
@@ -3445,6 +3470,12 @@ func (h *Handler) parseDescribeConfigsRequest(requestBody []byte, apiVersion uin
 					configNames = append(configNames, configName)
 				}
 			}
+
+			_, consumed, err = DecodeTaggedFields(requestBody[offset:])
+			if err != nil {
+				return nil, fmt.Errorf("decode resource tagged fields: %w", err)
+			}
+			offset += consumed
 		} else {
 			// Regular array: length is int32
 			if offset+4 > len(requestBody) {
@@ -3852,7 +3883,7 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 	// InitProducerId Request Format (varies by version):
 	// v0-v1: transactional_id(NULLABLE_STRING) + transaction_timeout_ms(INT32)
 	// v2+: transactional_id(NULLABLE_STRING) + transaction_timeout_ms(INT32) + producer_id(INT64) + producer_epoch(INT16)
-	// v4+: Uses flexible format with tagged fields
+	// v2+: Uses flexible format with tagged fields
 
 	maxBytes := len(requestBody)
 	if maxBytes > 64 {
@@ -3863,7 +3894,7 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 
 	// Parse transactional_id (NULLABLE_STRING or COMPACT_NULLABLE_STRING for flexible versions)
 	var transactionalId *string
-	if apiVersion >= 4 {
+	if apiVersion >= 2 {
 		// Flexible version - use compact nullable string
 		if len(requestBody) < offset+1 {
 			return nil, fmt.Errorf("InitProducerId request too short for transactional_id")
@@ -3941,10 +3972,8 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 	// throttle_time_ms(INT32) + error_code(INT16) + producer_id(INT64) + producer_epoch(INT16)
 	// + tagged_fields (for flexible versions)
 
-	// Throttle time (4 bytes) - v1+
-	if apiVersion >= 1 {
-		response = append(response, 0, 0, 0, 0) // No throttling
-	}
+	// Throttle time (4 bytes)
+	response = append(response, 0, 0, 0, 0) // No throttling
 
 	// Error code (2 bytes) - SUCCESS
 	response = append(response, 0, 0) // No error
@@ -3959,8 +3988,8 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 	// Producer epoch (2 bytes) - start with epoch 0
 	response = append(response, 0, 0) // Epoch 0
 
-	// For flexible versions (v4+), add response body tagged fields
-	if apiVersion >= 4 {
+	// For flexible versions (v2+), add response body tagged fields
+	if apiVersion >= 2 {
 		response = append(response, 0x00) // Empty response body tagged fields
 	}
 
@@ -3971,8 +4000,61 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 	return response, nil
 }
 
-// ensureTopicExists reports whether the named topic exists, auto-creating it
-// when missing (matching auto.create.topics.enable=true).
+// metadataTopic is a topic as Metadata answers it: its partitions, or the error that hides them.
+type metadataTopic struct {
+	name       string
+	partitions int32
+	errorCode  int16
+}
+
+// metadataTopics resolves the requested topics, or all topics when none are requested, creating
+// missing ones. A topic that cannot be created is left out, but one the brokers cannot answer for,
+// or that exists anyway, is LEADER_NOT_AVAILABLE: clients retry that, while a missing topic or a
+// guessed partition count makes consumers drop partitions that still hold messages.
+func (h *Handler) metadataTopics(requested []string) []metadataTopic {
+	names := requested
+	if len(requested) == 0 {
+		names = h.seaweedMQHandler.ListTopics()
+	}
+	topics := make([]metadataTopic, 0, len(names))
+	for _, name := range names {
+		if len(requested) > 0 {
+			partitions := h.GetDefaultPartitions()
+			if isSystemTopic(name) {
+				partitions = 1
+			}
+			if err := h.ensureTopic(name, partitions); err != nil {
+				if !isBrokerUnavailable(err) {
+					if _, found := h.seaweedMQHandler.GetTopicInfo(name); !found {
+						continue
+					}
+				}
+				topics = append(topics, metadataTopic{name: name, errorCode: ErrorCodeLeaderNotAvailable})
+				continue
+			}
+		}
+		topic := metadataTopic{name: name, errorCode: ErrorCodeLeaderNotAvailable}
+		if info, found := h.seaweedMQHandler.GetTopicInfo(name); found && info != nil {
+			topic.partitions, topic.errorCode = info.Partitions, ErrorCodeNone
+		}
+		topics = append(topics, topic)
+	}
+	return topics
+}
+
+// isBrokerUnavailable reports whether a topic request failed for want of a broker that can answer:
+// none is reachable, or none holds the balancer lock yet, which is NotFound.
+func isBrokerUnavailable(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.NotFound:
+		return true
+	}
+	return false
+}
+
+// ensureTopic returns nil when the named topic exists, auto-creating it
+// when missing (matching auto.create.topics.enable=true), and otherwise why
+// it could not be created.
 //
 // TopicExists can return a transient false negative for a topic that is in fact
 // present: a broker/filer blip, or a just-created topic whose existence cache is
@@ -3980,36 +4062,44 @@ func (h *Handler) handleInitProducerId(correlationID uint32, apiVersion uint16, 
 // ErrTopicAlreadyExists - which confirms the topic exists. Treating that as
 // success (rather than dropping the topic) is what keeps producers from getting
 // a spurious UNKNOWN_TOPIC_OR_PARTITION right after the topic was created.
-func (h *Handler) ensureTopicExists(topicName string, partitions int32) bool {
+func (h *Handler) ensureTopic(topicName string, partitions int32) error {
 	if h.seaweedMQHandler.TopicExists(topicName) {
-		return true
+		return nil
 	}
 	// Existence cache may be stale right after creation; force a fresh broker check.
 	h.seaweedMQHandler.InvalidateTopicExistsCache(topicName)
 	if h.seaweedMQHandler.TopicExists(topicName) {
-		return true
+		return nil
 	}
-	if err := h.createTopicWithSchemaSupport(topicName, partitions); err != nil {
+	if err := h.createTopicWithSchemaSupport(topicName, partitions, false); err != nil {
 		if errors.Is(err, integration.ErrTopicAlreadyExists) {
 			// The topic exists; the recheck above just cached a stale negative.
 			// Clear it so direct TopicExists callers don't see the false negative.
 			h.seaweedMQHandler.InvalidateTopicExistsCache(topicName)
-			return true
+			return nil
 		}
 		glog.V(2).Infof("[METADATA] Failed to auto-create topic %s: %v", topicName, err)
-		return false
+		return err
 	}
 	// Topic just created - clear the negative cache so callers see it immediately.
 	h.seaweedMQHandler.InvalidateTopicExistsCache(topicName)
-	return true
+	return nil
 }
 
 // createTopicWithSchemaSupport creates a topic with optional schema integration
 // This function creates topics with schema support when schema management is enabled
-func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int32) error {
+// With validateOnly it checks the schema, and creates nothing.
+func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int32, validateOnly bool) error {
+	// the limit of the broker, which a dry run does not ask
+	if partitions < 1 || partitions > pub_balancer.MaxPartitionCount {
+		return fmt.Errorf("partition count %d is not between 1 and %d", partitions, pub_balancer.MaxPartitionCount)
+	}
 
 	// For system topics like _schemas, __consumer_offsets, etc., use default schema
 	if isSystemTopic(topicName) {
+		if validateOnly {
+			return nil
+		}
 		return h.createTopicWithDefaultFlexibleSchema(topicName, partitions)
 	}
 
@@ -4038,6 +4128,9 @@ func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int3
 		}
 
 		if keyRecordType != nil || valueRecordType != nil {
+			if validateOnly {
+				return nil
+			}
 			// Create topic with schema from Schema Registry
 			return h.seaweedMQHandler.CreateTopicWithSchemas(topicName, partitions, keyRecordType, valueRecordType)
 		}
@@ -4046,6 +4139,9 @@ func (h *Handler) createTopicWithSchemaSupport(topicName string, partitions int3
 		return fmt.Errorf("schema is required for topic %s but no schema found in Schema Registry", topicName)
 	}
 
+	if validateOnly {
+		return nil
+	}
 	// Schema Registry URL not configured - create topic without schema (backward compatibility)
 	return h.seaweedMQHandler.CreateTopic(topicName, partitions)
 }

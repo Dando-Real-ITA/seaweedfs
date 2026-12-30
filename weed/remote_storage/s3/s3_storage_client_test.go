@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
@@ -382,6 +385,52 @@ type recordingRoundTripper struct {
 	requests []*http.Request
 }
 
+func TestS3WriteFileSendsStoredHeadersAndMetadata(t *testing.T) {
+	headers := map[string]string{
+		"Cache-Control":       "max-age=60",
+		"Content-Disposition": "attachment",
+		"Content-Encoding":    "gzip",
+		"Content-Language":    "de",
+		"Expires":             "Wed, 21 Oct 2026 07:28:00 GMT",
+	}
+	for name, tc := range map[string]struct {
+		stored map[string]string
+		want   map[string]string
+	}{
+		"headers and user metadata": {
+			stored: map[string]string{"X-Amz-Meta-City": "Zürich"},
+			want:   map[string]string{"X-Amz-Meta-City": "=?utf-8?q?Z=C3=BCrich?="},
+		},
+		"one header too long": {
+			stored: map[string]string{"Content-Disposition": strings.Repeat("x", remote_storage.MaxMetadataSize)},
+			want:   map[string]string{"Content-Disposition": ""},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, rt := newCapturingS3Client(t)
+			loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/dir/a.css"}
+			entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
+			want := map[string]string{}
+			for k, v := range headers {
+				entry.Extended[k], want[k] = []byte(v), v
+			}
+			for k, v := range tc.stored {
+				entry.Extended[k] = []byte(v)
+			}
+			for k, v := range tc.want {
+				want[k] = v
+			}
+
+			_, _ = client.WriteFile(loc, entry, bytes.NewReader([]byte("data")))
+
+			require.NotNil(t, rt.uploadReq, "uploader should have issued a PUT")
+			for header, value := range want {
+				require.Equal(t, value, rt.uploadReq.Header.Get(header), header)
+			}
+		})
+	}
+}
+
 func (c *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.requests = append(c.requests, req.Clone(req.Context()))
 	if req.Body != nil {
@@ -554,6 +603,71 @@ func TestS3ReadNotFoundClassification(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, tt.notFound, err == remote_storage.ErrRemoteObjectNotFound, "ReadFileAsStream: %v", err)
 		})
+	}
+}
+
+// objectRoundTripper serves content with etag, if any. It does not know If-Match.
+type objectRoundTripper struct {
+	etag, content string
+	requests      []string
+}
+
+func (o *objectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	o.requests = append(o.requests, req.Method)
+	rec := httptest.NewRecorder()
+	if o.etag != "" {
+		rec.Header().Set("ETag", o.etag)
+	}
+	http.ServeContent(rec, req, "", time.Unix(1700000000, 0), strings.NewReader(o.content))
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func TestS3ReadIfMatch(t *testing.T) {
+	noRange := errors.New("InvalidRange")
+	tests := []struct {
+		name    string
+		ifMatch string
+		store   objectRoundTripper
+		wantErr error
+	}{
+		{"same object", `"v1"`, objectRoundTripper{etag: `"v1"`, content: "content"}, nil},
+		{"replaced object", `"v1"`, objectRoundTripper{etag: `"v2"`, content: "content"}, remote_storage.ErrRemoteObjectChanged},
+		{"replaced object that ends before the range", `"v1"`, objectRoundTripper{etag: `"v2"`, content: "c"}, remote_storage.ErrRemoteObjectChanged},
+		{"store that names no ETag", `"v1"`, objectRoundTripper{content: "content"}, nil},
+		{"any object", "", objectRoundTripper{etag: `"v2"`, content: "content"}, nil},
+		{"any object, ends before the range", "", objectRoundTripper{etag: `"v2"`, content: "c"}, noRange},
+	}
+	for _, tt := range tests {
+		loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/obj.bin", IfMatchEtag: tt.ifMatch}
+		for via, read := range map[string]func(client *s3RemoteStorageClient) ([]byte, error){
+			"ReadFile": func(client *s3RemoteStorageClient) ([]byte, error) { return client.ReadFile(loc, 2, 4) },
+			"ReadFileAsStream": func(client *s3RemoteStorageClient) ([]byte, error) {
+				reader, err := client.ReadFileAsStream(context.Background(), loc, 2, 4)
+				if err != nil {
+					return nil, err
+				}
+				defer reader.Close()
+				return io.ReadAll(reader)
+			},
+		} {
+			t.Run(tt.name+"/"+via, func(t *testing.T) {
+				store := tt.store
+				data, err := read(newS3ClientWithTransport(t, &store, false))
+				switch tt.wantErr {
+				case nil:
+					require.NoError(t, err)
+					require.Equal(t, "nten", string(data))
+				case noRange:
+					require.Error(t, err)
+					require.NotErrorIs(t, err, remote_storage.ErrRemoteObjectChanged)
+				default:
+					require.ErrorIs(t, err, tt.wantErr)
+				}
+				require.Equal(t, []string{http.MethodGet}, store.requests, "one request is enough")
+			})
+		}
 	}
 }
 

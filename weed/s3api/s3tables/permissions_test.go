@@ -543,7 +543,7 @@ func TestValidatePolicyDocument(t *testing.T) {
 		{`{"StringEquals":{"s3tables:tableName":"t","s3tables:tableBucketName":"b","s3tables:StorageClass":"STANDARD"}}`, nil},
 		{`{"StringEquals":{"s3tables:SSEAlgorithm":"AES256","s3tables:KMSKeyArn":"arn:k","s3tables:TableBucketTag/env":"prod"}}`, nil},
 		{`{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}`, []string{`"aws:SourceIp"`, "not supported"}},
-		{`{"StringEquals":{"aws:resourcetag/env":"prod"}}`, []string{`"aws:resourcetag/env"`, "not supported"}},
+		{`{"StringEquals":{"aws:resourcetag/env":"prod"}}`, nil},
 		{`{"StringEquals":{"aws:ResourceTag/":"prod"}}`, []string{`"aws:ResourceTag/"`, "not supported"}},
 		{`{"Null":{"aws:PrincipalArn":"true"}}`, []string{`"aws:PrincipalArn"`, "not supported"}},
 	} {
@@ -904,6 +904,23 @@ func TestArnScopedPrincipalMatchesOnlyForDeny(t *testing.T) {
 	}
 	if CheckPermissionWithContext("s3vectors:DeleteVectors", "bob", "owner", allowPolicy, arn, &PolicyContext{}) {
 		t.Error("an ARN-scoped allow must not grant on the normalized name alone")
+	}
+}
+
+// A statement that names the caller's own ARN, the form AWS documents, names
+// the caller.
+func TestPrincipalNamingTheCallersArnGrants(t *testing.T) {
+	const arn = "arn:aws:iam::000000000000:user/bob"
+	bucket := "arn:aws:s3tables:us-east-1:000000000000:bucket/b"
+	for _, principal := range []string{`"` + arn + `"`, `["` + arn + `"]`, `{"AWS":"` + arn + `"}`} {
+		policy := `{"Statement":[{"Effect":"Allow","Principal":` + principal + `,"Action":"s3tables:GetTable","Resource":"*"}]}`
+		if !CheckPermissionWithContext("GetTable", "bob", "owner", policy, bucket, &PolicyContext{PrincipalArn: arn}) {
+			t.Errorf("%s: want the user it names allowed", principal)
+		}
+		other := &PolicyContext{PrincipalArn: "arn:aws:iam::111111111111:user/bob"}
+		if CheckPermissionWithContext("GetTable", "bob", "owner", policy, bucket, other) {
+			t.Errorf("%s: want another account's user of that name denied", principal)
+		}
 	}
 }
 

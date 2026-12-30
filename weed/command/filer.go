@@ -32,6 +32,7 @@ import (
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	"github.com/seaweedfs/seaweedfs/weed/util/mempressure"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
 
@@ -144,6 +145,7 @@ type FilerOptions struct {
 	concurrentUploadLimitMB   *int
 	concurrentFileUploadLimit *int
 	inflightUploadDataTimeout *time.Duration
+	memoryRefusePercent       *int
 	debug                     *bool
 	debugPort                 *int
 	localSocket               *string
@@ -211,6 +213,7 @@ func init() {
 	f.defaultLevelDbDirectory = cmdFiler.Flag.String("defaultStoreDir", ".", "if filer.toml is empty, use an embedded filer store in the directory")
 	f.concurrentUploadLimitMB = cmdFiler.Flag.Int("concurrentUploadLimitMB", 0, "limit total concurrent upload size, 0 means unlimited")
 	f.concurrentFileUploadLimit = cmdFiler.Flag.Int("concurrentFileUploadLimit", 0, "limit number of concurrent file uploads, 0 means unlimited")
+	f.memoryRefusePercent = cmdFiler.Flag.Int("memoryRefusePercent", 0, "refuse new uploads with 503 while the container's memory in use (cgroup v2, clean file cache excluded) is at or above this percent of its limit, and admit them again 10 points lower; 0 disables")
 	f.inflightUploadDataTimeout = cmdFiler.Flag.Duration("inflightUploadDataTimeout", 60*time.Second, "how long an upload waits for a slot under the concurrent upload limits before it is rejected with 503 and Retry-After, 0 means no limit")
 	f.debug = cmdFiler.Flag.Bool("debug", false, "serves runtime profiling data, e.g., http://localhost:<debug.port>/debug/pprof/goroutine?debug=2")
 	f.debugPort = cmdFiler.Flag.Int("debug.port", 6060, "http port for debugging")
@@ -262,6 +265,9 @@ func init() {
 	filerS3Options.iamReadOnly = cmdFiler.Flag.Bool("s3.iam.readOnly", true, "disable IAM write operations on this server")
 	filerS3Options.portIceberg = cmdFiler.Flag.Int("s3.port.iceberg", 8181, "Iceberg REST Catalog server listen port (0 to disable)")
 	filerS3Options.portLance = cmdFiler.Flag.Int("s3.port.lance", 9101, "Lance Namespace server listen port (0 to disable)")
+	filerS3Options.icebergCredentialRole = cmdFiler.Flag.String("s3.iceberg.credentialRole", "", "IAM role ARN the Iceberg catalog assumes to vend table-scoped credentials (empty disables vending)")
+	filerS3Options.icebergCredentialDuration = cmdFiler.Flag.Int("s3.iceberg.credentialDurationSeconds", 3600, "lifetime of credentials vended by the Iceberg catalog")
+	filerS3Options.icebergCredentialMinDuration = cmdFiler.Flag.Int("s3.iceberg.credentialMinDurationSeconds", 900, "shortest session a client may ask the Iceberg catalog to vend (header X-SeaweedFS-Credential-Duration-Seconds); 1-900, other STS actions keep 900")
 	filerS3Options.region = cmdFiler.Flag.String("s3.region", "", "the region clients must sign for, e.g. eu-west-1. Signatures scoped to another region are refused with the region named in the error, and it is the region GetBucketLocation and the Iceberg and Lance catalogs report. Empty accepts any region. Falls back to S3_REGION env var.")
 	filerS3Options.externalUrl = cmdFiler.Flag.String("s3.externalUrl", "", "the external URL clients use to connect (e.g. https://api.example.com:9000). Advertised to Iceberg and Lance clients, and tried first when verifying S3 signatures behind a reverse proxy. Falls back to S3_EXTERNAL_URL env var.")
 	filerS3Options.defaultFileMode = cmdFiler.Flag.String("s3.defaultFileMode", "", "default file mode for S3 uploaded objects, e.g. 0660, 0644, 0666")
@@ -470,6 +476,9 @@ func runFiler(cmd *Command, args []string) bool {
 }
 
 func (fo *FilerOptions) startFiler() {
+	if fo.memoryRefusePercent != nil {
+		mempressure.Start(*fo.memoryRefusePercent)
+	}
 	applyFilerDigest(*fo.digest)
 
 	defaultMux := http.NewServeMux()
@@ -607,13 +616,14 @@ func (fo *FilerOptions) startFiler() {
 
 	// starting grpc server
 	grpcPort := *fo.portGrpc
-	grpcL, grpcLocalL, err := util.NewIpAndLocalListeners(*fo.bindIp, grpcPort, 0, listenOnLocalhost)
+	grpcL, grpcLocalL, err := pb.NewGrpcListeners(*fo.bindIp, grpcPort, listenOnLocalhost)
 	if err != nil {
 		glog.Fatalf("failed to listen on grpc port %d: %v", grpcPort, err)
 	}
 	grpcTLSOption, grpcTLSReloadOption := security.LoadServerTLS(util.GetViper(), "grpc.filer")
 	grpcOptions := append([]grpc.ServerOption{grpcTLSOption, grpcTLSReloadOption}, weed_server.FilerGrpcMetricsServerOptions()...)
 	grpcOptions = append(grpcOptions, fs.GrpcScopeServerOptions()...)
+	grpcOptions = append(grpcOptions, fs.GrpcBucketServerOptions()...)
 	grpcS := pb.NewGrpcServer(grpcOptions...)
 	filer_pb.RegisterSeaweedFilerServer(grpcS, fs)
 
@@ -725,7 +735,7 @@ func (fo *FilerOptions) startFiler() {
 		httpServers = append(httpServers, httpS)
 		// Interrupt hooks run in reverse registration order; waiting here for
 		// an unregistered client hook could deadlock hook registration.
-		interruptShutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		interruptShutdown := newFilerShutdown(fs.FlushMetadataLog, fs.HandOverBuckets, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 		shutdown := fo.afterCacheClientsStop(fs.FlushMetadataLog, interruptShutdown)
 
 		grace.OnInterrupt(interruptShutdown)
@@ -761,7 +771,7 @@ func (fo *FilerOptions) startFiler() {
 		}
 		httpS := newHttpServer(defaultHandler, nil)
 		httpServers = append(httpServers, httpS)
-		interruptShutdown := newFilerShutdown(fs.FlushMetadataLog, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
+		interruptShutdown := newFilerShutdown(fs.FlushMetadataLog, fs.HandOverBuckets, fs.LeaveLockRing, fs.StopSubscriptions, stopGrpcServer, fs.Shutdown, httpServers...)
 		shutdown := fo.afterCacheClientsStop(fs.FlushMetadataLog, interruptShutdown)
 
 		grace.OnInterrupt(interruptShutdown)
@@ -810,14 +820,16 @@ func (fo *FilerOptions) afterCacheClientsStop(flushMetadataLog, shutdown func())
 // It starts persisting the metadata log at once: the steps below can outlast
 // the termination grace period, and a kill before the final flush would drop
 // every event since the last periodic one from all aggregated streams.
-// The filer leaves the lock ring first: peers and S3 gateways route keys to it
+// Its buckets go to other filers first, while it can still pass requests on.
+// Then the filer leaves the lock ring: peers and S3 gateways route keys to it
 // until the ring changes, and would hit refused connections once gRPC stops.
-// Then it ends its metadata subscriptions, so gRPC GracefulStop does not wait
-// out its timeout on streams whose subscribers sit in this same process.
-func newFilerShutdown(flushMetadataLog, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
-	drain := newGracefulShutdown(stopGrpc, shutdownFiler, httpServers...)
+// Then it ends its metadata subscriptions and the write streams of mounts, so
+// gRPC GracefulStop does not wait out its timeout on streams that stay open.
+func newFilerShutdown(flushMetadataLog, handOverBuckets, leaveLockRing, stopSubscriptions, stopGrpc, shutdownFiler func(), httpServers ...*http.Server) func() {
+	drain := newGracefulShutdown(15*time.Second, stopGrpc, shutdownFiler, httpServers...)
 	return sync.OnceFunc(func() {
 		go flushMetadataLog()
+		handOverBuckets()
 		leaveLockRing()
 		stopSubscriptions()
 		drain()

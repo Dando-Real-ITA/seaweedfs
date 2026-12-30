@@ -41,6 +41,9 @@ import (
 	"math/bits"
 )
 
+// firmwareRevision is Identify Controller's FR and the firmware slot log's FRS1.
+const firmwareRevision = "0001"
+
 // handleAdminIdentify decodes the CNS value from CDW10 and
 // dispatches to the matching builder. Unknown CNS values return
 // InvalidField (Generic SC=0x02) without reaching a builder.
@@ -96,7 +99,7 @@ func (s *Session) buildIdentifyController() []byte {
 	copyPaddedWithSpace(buf[24:64], "SeaweedFS V3 BlockVol")
 
 	// bytes 64-71: Firmware Revision (8 bytes, space-padded ASCII).
-	copyPaddedWithSpace(buf[64:72], "0001")
+	copyPaddedWithSpace(buf[64:72], firmwareRevision)
 
 	// byte 72: RAB (Recommended Arbitration Burst)
 	buf[72] = 6
@@ -186,12 +189,17 @@ func (s *Session) buildIdentifyController() []byte {
 	// the connection. Matches V2 behavior.
 	binary.LittleEndian.PutUint16(buf[320:], 1)
 
-	// byte 341: ANACAP (ANA Capabilities).
+	// byte 342: ANATT (ANA Transition Time, seconds): how long a group may
+	// stay in the change state. Required with ANA; Linux resets the
+	// controller after twice this time. 10 is what Linux nvmet reports.
+	//
+	// byte 343: ANACAP (ANA Capabilities).
 	// Advertise the states V3 can report through ANAProvider:
 	// optimized, non-optimized, inaccessible, and ANA change.
 	// Persistent loss stays off until a product state maps to it.
 	if ana != nil {
-		buf[341] = 0x17
+		buf[342] = 10
+		buf[343] = 0x17
 	}
 
 	// bytes 344-347: ANAGRPMAX; bytes 348-351: NANAGRPID.

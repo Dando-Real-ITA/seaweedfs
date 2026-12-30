@@ -118,9 +118,10 @@ func (e *handoverEncoder) write(frame *hpb.HandoverFrame) error {
 // a routed lock (it is never answered with EINTR, which the kernel turns into
 // a restart only for a caller with a signal pending); a background create or
 // close flush; a metadata subscription still running, or events of it that
-// did not reach the open files in time; an nfs export record still being
-// written; a filer token. The caller then resumes serving. The inode table is
-// read under its lock while it is encoded, so w must not block for long.
+// a directory rename holds or that did not reach the open files in time; an
+// nfs export record still being written; a filer token. The caller then
+// resumes serving. The inode table is read under its lock while it is encoded,
+// so w must not block for long.
 func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 	var blockers handoverBlockers
 	if wfs.option.FilerTokenSource != nil || wfs.chunkProofs != nil {
@@ -182,8 +183,9 @@ func (wfs *WFS) ExportHandoverState(w io.Writer) (err error) {
 		Signature: wfs.signature,
 		PosixSid:  wfs.posixSid,
 
-		MetaResumeTsNs: metaResumeTsNs,
-		RoutedLocks:    wfs.crossMountLocks(),
+		MetaResumeTsNs:             metaResumeTsNs,
+		MetaResumeIsStreamPosition: wfs.handoverMetaTsNs == 0 || wfs.handoverMetaIsStreamPosition,
+		RoutedLocks:                wfs.crossMountLocks(),
 	}
 	if wfs.exportedHandles != nil {
 		identity.NfsOwner = wfs.exportedHandles.owner
@@ -241,6 +243,10 @@ func (wfs *WFS) settleMetadataEvents() (resumeTsNs int64, blockers handoverBlock
 	}
 	if wfs.metaFollowers.Load() > 0 {
 		blockers.add("the metadata subscription is still running")
+		return 0, blockers
+	}
+	if wfs.metaCache.HoldsRenameEvents() {
+		blockers.add("a directory rename holds metadata events until it ends")
 		return 0, blockers
 	}
 	resumeTsNs = wfs.metaCache.SubscribedTsNs()
@@ -431,6 +437,7 @@ func (wfs *WFS) installHandover(imp *handoverImport) error {
 	wfs.signature = imp.identity.Signature
 	wfs.posixSid = imp.identity.PosixSid
 	wfs.handoverMetaTsNs = imp.identity.MetaResumeTsNs
+	wfs.handoverMetaIsStreamPosition = imp.identity.MetaResumeIsStreamPosition
 	if wfs.metaCache != nil {
 		// Also what this process exports, should it hand over before its own
 		// subscription started.

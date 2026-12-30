@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -38,16 +41,22 @@ type copyTestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	volumeHost string
 	masters    []string
-	nextKey    atomic.Int32
-	mu         sync.Mutex
-	created    []*filer_pb.Entry
+	// the filer's own settings, as its flags give them
+	collection, replication, dirBuckets, filerGroup string
+	nextKey                                         atomic.Int32
+	mu                                              sync.Mutex
+	created                                         []*filer_pb.Entry
+	assigned                                        []*filer_pb.AssignVolumeRequest
 }
 
 func (f *copyTestFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{Masters: f.masters}, nil
+	return &filer_pb.GetFilerConfigurationResponse{Masters: f.masters, Collection: f.collection, Replication: f.replication, DirBuckets: f.dirBuckets, FilerGroup: f.filerGroup}, nil
 }
 
 func (f *copyTestFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	f.mu.Lock()
+	f.assigned = append(f.assigned, req)
+	f.mu.Unlock()
 	return &filer_pb.AssignVolumeResponse{
 		FileId:   fmt.Sprintf("%s,%x637037d6", copyTestVolumeID, f.nextKey.Add(1)),
 		Location: &filer_pb.Location{Url: f.volumeHost, PublicUrl: f.volumeHost},
@@ -155,6 +164,34 @@ func TestFilerCopyBatchExitStatus(t *testing.T) {
 	}
 }
 
+// an empty file gets its type like any other, a folder none
+func TestFilerCopyTypesEmptyFiles(t *testing.T) {
+	fake := &copyTestFiler{}
+	filerAddress := startCopyTestFiler(t, fake)
+	initCopyTestOptions(t)
+
+	dir := filepath.Join(t.TempDir(), "site.css")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "empty.json"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !runCopy(cmdFilerCopy, []string{dir, "http://" + string(filerAddress) + "/dest/"}) || CommandExitStatus() != 0 {
+		t.Fatalf("copy failed, exit status %d", CommandExitStatus())
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	got := map[string]string{}
+	for _, entry := range fake.created {
+		got[entry.Name] = entry.Attributes.Mime
+	}
+	if want := map[string]string{"site.css": "", "empty.json": mime.TypeByExtension(".json")}; !maps.Equal(got, want) {
+		t.Errorf("types = %q, want %q", got, want)
+	}
+}
+
 type copyTestMaster struct {
 	master_pb.UnimplementedSeaweedServer
 	location *master_pb.Location
@@ -192,7 +229,15 @@ func TestFilerCopyCleansUpInflightChunks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	volume := &copyTestVolume{}
+	var refused, abandoned []string // file ids, guarded by volume.mu
 	httpVolume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			volume.mu.Lock()
+			abandoned = append(abandoned, strings.TrimPrefix(r.URL.Path, "/"))
+			volume.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		file, header, err := r.FormFile("file")
 		if err != nil {
 			t.Error(err)
@@ -217,6 +262,9 @@ func TestFilerCopyCleansUpInflightChunks(t *testing.T) {
 				t.Error("chunk 2 never started")
 				return
 			}
+			volume.mu.Lock()
+			refused = append(refused, strings.TrimPrefix(r.URL.Path, "/"))
+			volume.mu.Unlock()
 			w.WriteHeader(http.StatusConflict)
 			fmt.Fprint(w, `{"error":"chunk refused"}`)
 			if err := http.NewResponseController(w).Flush(); err != nil {
@@ -278,6 +326,10 @@ func TestFilerCopyCleansUpInflightChunks(t *testing.T) {
 	slices.Sort(volume.deleted)
 	if !slices.Equal(volume.deleted, volume.uploaded) {
 		t.Errorf("deleted file IDs = %v, want %v", volume.deleted, volume.uploaded)
+	}
+	// The failed upload deletes its own chunk, and the command waits for that.
+	if len(refused) != 1 || !slices.Equal(abandoned, refused) {
+		t.Errorf("abandoned file IDs deleted = %v, want %v", abandoned, refused)
 	}
 }
 
@@ -350,6 +402,181 @@ func TestUploadFileInChunksStoresChunksInOffsetOrder(t *testing.T) {
 		if want := base64.StdEncoding.EncodeToString(sum[:]); c.ETag != want {
 			t.Fatalf("chunk %d ETag = %q, want the md5 of its data %q", i, c.ETag, want)
 		}
+	}
+}
+
+func TestFilerCopyUploadsNoEmptyChunk(t *testing.T) {
+	var mu sync.Mutex
+	var sizes []int
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data, _ := io.ReadAll(file)
+		mu.Lock()
+		sizes = append(sizes, len(data))
+		mu.Unlock()
+		w.Header().Set("Content-MD5", header.Header.Get("Content-MD5"))
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"name": header.Filename, "size": len(data)})
+	}))
+	t.Cleanup(volume.Close)
+	filerAddress := startCopyTestFiler(t, &copyTestFiler{volumeHost: strings.TrimPrefix(volume.URL, "http://")})
+	initCopyTestOptions(t)
+
+	const mb = 1024 * 1024
+	for _, tc := range []struct {
+		size int
+		want []int
+	}{
+		{2 * mb, []int{mb, mb}},
+		{2*mb + 1, []int{1, mb, mb}},
+	} {
+		sizes = nil
+		// Random data, so that no chunk is sent compressed.
+		data := make([]byte, tc.size)
+		rand.Read(data)
+		source := filepath.Join(t.TempDir(), "f.bin")
+		if err := os.WriteFile(source, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !runCopy(cmdFilerCopy, []string{source, "http://" + string(filerAddress) + "/dest/"}) || CommandExitStatus() != 0 {
+			t.Fatalf("copying %d bytes failed", tc.size)
+		}
+		slices.Sort(sizes)
+		if !slices.Equal(sizes, tc.want) {
+			t.Errorf("%d bytes were uploaded as chunks of %v, want %v", tc.size, sizes, tc.want)
+		}
+	}
+}
+
+// An assignment names the collection and replication only when the command line
+// does, so that the filer picks them by the rule of the file's path.
+func TestFilerCopyLeavesPlacementToTheFiler(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"name": "f", "size": 1})
+	}))
+	t.Cleanup(volume.Close)
+	source := filepath.Join(t.TempDir(), "f.bin")
+
+	for _, tc := range []struct {
+		name, folder            string
+		size                    int
+		collection, replication string // the command line's
+	}{
+		{name: "one chunk", folder: "/dir/", size: 10},
+		{name: "several chunks", folder: "/dir/", size: 1024*1024 + 1},
+		{name: "bucket", folder: "/buckets/b/dir/", size: 10},
+		{name: "command line", folder: "/dir/", size: 10, collection: "mine", replication: "010"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &copyTestFiler{volumeHost: strings.TrimPrefix(volume.URL, "http://"), collection: "filers", replication: "001", dirBuckets: "/buckets"}
+			filerAddress := startCopyTestFiler(t, fake)
+			initCopyTestOptions(t)
+			*copyOptions.collection, *copyOptions.replication = tc.collection, tc.replication
+			if err := os.WriteFile(source, make([]byte, tc.size), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			runCopy(cmdFilerCopy, []string{source, "http://" + string(filerAddress) + tc.folder})
+
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if CommandExitStatus() != 0 || len(fake.assigned) == 0 {
+				t.Fatalf("exit status %d after %d assignments", CommandExitStatus(), len(fake.assigned))
+			}
+			for _, req := range fake.assigned {
+				if req.Path != tc.folder+"f.bin" || req.Collection != tc.collection || req.Replication != tc.replication {
+					t.Errorf("assigned path %q collection %q replication %q, want %q %q %q", req.Path, req.Collection, req.Replication, tc.folder+"f.bin", tc.collection, tc.replication)
+				}
+			}
+		})
+	}
+
+	// enough small chunks that their list is stored as a manifest
+	t.Run("manifest", func(t *testing.T) {
+		fake := &copyTestFiler{volumeHost: strings.TrimPrefix(volume.URL, "http://")}
+		empty, access, concurrent := "", "direct", 8
+		worker := &FileCopyWorker{
+			options: &CopyOptions{
+				replication:        &empty,
+				collection:         &empty,
+				diskType:           &empty,
+				concurrentChunks:   &concurrent,
+				grpcDialOption:     grpc.WithTransportCredentials(insecure.NewCredentials()),
+				volumeServerAccess: &access,
+			},
+			filerAddress: startCopyTestFiler(t, fake),
+		}
+		const chunkSize, chunkCount = 1024, filer.SmallChunkManifestBatch
+		if err := os.WriteFile(source, make([]byte, chunkSize*chunkCount), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		task := FileCopyTask{destinationUrlPath: "/dir/", fileSize: chunkSize * chunkCount, fileMode: 0o644}
+		if err := worker.uploadFileInChunks(task, f, chunkCount, chunkSize); err != nil {
+			t.Fatal(err)
+		}
+
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		if len(fake.assigned) != chunkCount+1 {
+			t.Fatalf("%d assignments, want %d chunks and a manifest", len(fake.assigned), chunkCount)
+		}
+		for _, req := range fake.assigned {
+			if req.Path != "/dir/f.bin" {
+				t.Errorf("assigned path %q, want /dir/f.bin", req.Path)
+			}
+		}
+	})
+}
+
+// Under a filer group a bucket's collection carries the group's prefix; the
+// bare bucket name is still accepted, as it was before.
+func TestFilerCopyChecksTheBucketCollection(t *testing.T) {
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{"name": "f", "size": 1})
+	}))
+	t.Cleanup(volume.Close)
+	source := filepath.Join(t.TempDir(), "f.bin")
+	if err := os.WriteFile(source, make([]byte, 10), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		filerGroup, collection string
+		accepted               bool
+	}{
+		{collection: "b", accepted: true},
+		{collection: "c"},
+		{filerGroup: "g", collection: "g_b", accepted: true},
+		{filerGroup: "g", collection: "b", accepted: true},
+		{filerGroup: "g", collection: "c"},
+	} {
+		t.Run(tc.filerGroup+"/"+tc.collection, func(t *testing.T) {
+			fake := &copyTestFiler{volumeHost: strings.TrimPrefix(volume.URL, "http://"), dirBuckets: "/buckets", filerGroup: tc.filerGroup}
+			filerAddress := startCopyTestFiler(t, fake)
+			initCopyTestOptions(t)
+			*copyOptions.collection = tc.collection
+
+			runCopy(cmdFilerCopy, []string{source, "http://" + string(filerAddress) + "/buckets/b/"})
+
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if accepted := len(fake.created) > 0; accepted != tc.accepted || accepted != (CommandExitStatus() == 0) {
+				t.Fatalf("copied %v with exit status %d, want copied %v", accepted, CommandExitStatus(), tc.accepted)
+			}
+		})
 	}
 }
 
@@ -433,5 +660,181 @@ func TestDeleteChunksGivesUpOnStalledVolumeServer(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("cleanup still waiting on a stalled volume server")
+	}
+}
+
+func TestGenFileCopyTaskDestinations(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", filepath.Join("sub", "b.txt")} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	contents := []string{"/dest/a.txt", "/dest/sub", "/dest/sub/b.txt"}
+	subFolder := []string{"/dest/sub", "/dest/sub/b.txt"}
+
+	for _, tc := range []struct {
+		cwd, source string
+		want        []string
+	}{
+		{".", ".", contents},
+		{".", "./", contents},
+		{"sub", "..", contents},
+		{".", "./sub", subFolder},
+		{".", "sub/", subFolder},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			t.Chdir(filepath.Join(root, tc.cwd))
+			tasks := make(chan FileCopyTask, 10)
+			genFileCopyTask(tc.source, "/dest/", tasks, func(err error) { t.Error(err) })
+			close(tasks)
+			var got []string
+			for task := range tasks {
+				got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation))
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("copy %q creates %q, want %q", tc.source, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGenFileCopyTaskDotDotThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows collapses .. before following links")
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "real", "inner"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "real", "c.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("real", "inner"), filepath.Join(root, "link")); err != nil {
+		t.Skip(err)
+	}
+	t.Chdir(root)
+
+	// The kernel resolves link/.. to real, not to the current folder.
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask("link"+string(filepath.Separator)+"..", "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		got = append(got, task.destinationUrlPath+filepath.Base(task.sourceLocation))
+	}
+	slices.Sort(got)
+	if want := []string{"/dest/c.txt", "/dest/inner"}; !slices.Equal(got, want) {
+		t.Errorf("copy link/.. creates %q, want %q", got, want)
+	}
+}
+
+func TestGenFileCopyTaskBareDrive(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("drive-relative paths exist only on Windows")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+
+	drive := filepath.VolumeName(root)
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask(drive, "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		if !task.fileMode.IsDir() {
+			got = append(got, task.sourceLocation)
+		}
+	}
+	if want := []string{drive + "a.txt"}; !slices.Equal(got, want) {
+		t.Errorf("copy %s reads %q, want %q", drive, got, want)
+	}
+}
+
+func TestGenFileCopyTaskCleansRedundantSourceComponents(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	tasks := make(chan FileCopyTask, 10)
+	genFileCopyTask(root+sep+"."+sep+sep, "/dest/", tasks, func(err error) { t.Error(err) })
+	close(tasks)
+	var got []string
+	for task := range tasks {
+		if !task.fileMode.IsDir() {
+			got = append(got, task.sourceLocation)
+		}
+	}
+	if want := []string{filepath.Join(root, "a.txt")}; !slices.Equal(got, want) {
+		t.Errorf("children read from %q, want %q", got, want)
+	}
+}
+
+func TestDetectMimeType(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"style.css", "body{color:red}", mime.TypeByExtension(".css")},
+		{"app.js", "console.log(1)", mime.TypeByExtension(".js")},
+		{"logo.SVG", "<svg xmlns='http://www.w3.org/2000/svg'/>", mime.TypeByExtension(".svg")},
+		{"empty.json", "", mime.TypeByExtension(".json")},
+		// no help from the name: go by the content
+		{"notes", "plain words", "text/plain; charset=utf-8"},
+		{"picture", "\x89PNG\r\n\x1a\n", "image/png"},
+		{"data.unheard-of", "\x00\x01\x02\x03", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name)
+			if err := os.WriteFile(path, []byte(tc.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if got := detectMimeType(f); got != tc.want {
+				t.Errorf("mime type = %q, want %q", got, tc.want)
+			}
+			if offset, err := f.Seek(0, io.SeekCurrent); err != nil || offset != 0 {
+				t.Errorf("file left at %d, %v", offset, err)
+			}
+		})
+	}
+}
+
+func TestFilerCopyRejectsInvalidInclude(t *testing.T) {
+	old := copyOptions.include
+	t.Cleanup(func() { copyOptions.include = old })
+	copyOptions.include = new("sample*[")
+
+	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderr.Close()
+	oldStderr := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = oldStderr }()
+
+	if runCopy(cmdFilerCopy, []string{t.TempDir(), "http://127.0.0.1:1/dir/"}) {
+		t.Fatal("invalid include pattern succeeded")
+	}
+	got, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `filer.copy: invalid -include pattern "sample*[": ` + filepath.ErrBadPattern.Error(); !strings.Contains(string(got), want) {
+		t.Errorf("stderr = %q, want it to contain %q", got, want)
 	}
 }

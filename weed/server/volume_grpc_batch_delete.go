@@ -47,7 +47,14 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 		}
 
 		n := new(needle.Needle)
-		volumeId, _ := needle.NewVolumeId(vid)
+		volumeId, err := needle.NewVolumeId(vid)
+		if err != nil {
+			resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+				FileId: fid,
+				Status: http.StatusBadRequest,
+				Error:  err.Error()})
+			continue
+		}
 		var fidCookie types.Cookie
 		var parsedNeedleID types.NeedleId
 		if req.SkipCookieCheck {
@@ -117,8 +124,23 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 				}
 			}
 		} else {
-			requestedCookie := n.Cookie
+			requestedId, requestedCookie := n.Id, n.Cookie
 			_, readErr := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
+			if v := vs.store.GetVolume(volumeId); !req.SkipCookieCheck && v != nil && (readErr != nil || n.Cookie != requestedCookie) {
+				// a refused delete must not cancel a write that can still land
+				if refused := v.CheckDeletable(); refused != nil {
+					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+						FileId: fid,
+						Status: http.StatusInternalServerError,
+						Error:  refused.Error(),
+					})
+					continue
+				}
+				// the write this delete undoes can still be queued here
+				v.CancelPendingWrites(requestedId, requestedCookie)
+				n.Id = requestedId // a failed read can have found another needle
+				_, readErr = vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
+			}
 			if readErr != nil {
 				if !req.SkipCookieCheck || (!errors.Is(readErr, storage.ErrorNotFound) && !errors.Is(readErr, storage.ErrorDeleted)) {
 					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
@@ -183,7 +205,8 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 				)
 			}
 		} else {
-			size, err := vs.store.DeleteEcShardNeedle(ecVolume, n, n.Cookie)
+			// the cookie, unless skipped, was checked above
+			size, err := vs.store.DeleteEcShardNeedle(ecVolume, n, nil)
 			if errors.Is(err, storage.ErrorDeleted) {
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,

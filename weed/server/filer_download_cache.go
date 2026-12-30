@@ -93,7 +93,7 @@ func NewDownloadCache(option DownloadCacheOption, identity string) (*filer.Downl
 			return nil, nil, fmt.Errorf("reset download cache in %s: %w", dir, err)
 		}
 		if option.DownloadCacheCapacityMB > 0 {
-			cache.Cache = chunk_cache.NewTieredChunkCache(option.DownloadCacheMemoryEntries, dir, option.DownloadCacheCapacityMB, 1024*1024, minFreeSpace)
+			cache.Cache = chunk_cache.NewTieredChunkCache(chunk_cache.MemoryBytesForEntries(option.DownloadCacheMemoryEntries, 1024*1024), dir, option.DownloadCacheCapacityMB, 1024*1024, minFreeSpace)
 			if !cache.Cache.DiskCacheAvailable() {
 				closeCache()
 				return nil, nil, fmt.Errorf("cannot initialize download chunk cache in %s", dir)

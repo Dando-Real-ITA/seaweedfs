@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -37,9 +38,14 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	createTime := time.Now()
 	now, nowNs := createTime.Unix(), createStampNs(createTime)
 
-	dirFullPath, code := wfs.inodeToPath.GetPath(in.NodeId)
+	moves := wfs.inodeToPath.DirMoves()
+	dirFullPath, unlock, code := wfs.lockCreateDir(in.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
+	}
+	defer unlock()
+	if code := wfs.mayMakeNameIn(context.Background(), in.NodeId, dirFullPath); code != fuse.OK {
+		return code
 	}
 
 	entryFullPath := dirFullPath.Child(name)
@@ -49,7 +55,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	// the start. Without this, the filer assigns its own inode in CreateEntry
 	// and the cached entry then reports a different value than the one we
 	// return to the kernel here.
-	inode := wfs.inodeToPath.AllocateInode(entryFullPath, now)
+	inode := wfs.inodeToPath.AllocateInode()
 	newEntry := &filer_pb.Entry{
 		Name:        name,
 		IsDirectory: true,
@@ -66,6 +72,7 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		},
 	}
 
+	wfs.markIndexed(newEntry.Attributes)
 	wfs.mapPbIdFromLocalToFiler(newEntry)
 	// Defer restoring to local uid/gid AFTER the entry is sent to the filer
 	// but BEFORE outputPbEntry writes attributes to the kernel.  We restore
@@ -92,12 +99,14 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	}
 
 	glog.V(1).Infof("mkdir: %v", request)
+	wfs.metaCache.BeginNewDirectory(entryFullPath)
 	var answerLost atomic.Bool
 	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
 	// A directory this mkdir stored before its answer was lost may hold what
 	// others put in it since: S3 and the filer's HTTP API create children
 	// without touching its times. It is not taken for empty below.
 	ownLost := false
+	var madeTsNs, storedNs int64
 	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
 		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
 			glog.V(0).Infof("mkdir %s: %v, but the directory is this mkdir's own: its answer was lost", entryFullPath, err)
@@ -105,12 +114,14 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		}
 	}
 	if err != nil {
+		wfs.metaCache.AbortNewDirectory(entryFullPath)
 		glog.V(0).Infof("mkdir %s: %v", entryFullPath, err)
 	} else {
 		event := resp.GetMetadataEvent()
 		if event == nil {
 			event = metadataCreateEvent(string(dirFullPath), newEntry)
 		}
+		madeTsNs, storedNs = event.TsNs, event.GetEventNotification().GetNewEntry().GetCommitTsNs()
 		if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 			glog.Warningf("mkdir %s: best-effort metadata apply failed: %v", entryFullPath, applyErr)
 			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
@@ -140,14 +151,12 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	// for subsequent permission checks on children.
 	wfs.mapPbIdFromFilerToLocal(newEntry)
 
-	inode = wfs.inodeToPath.Lookup(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true)
+	wfs.releaseDeletedName(entryFullPath)
+	inode = wfs.inodeToPath.LookupStored(entryFullPath, newEntry.Attributes.Crtime, true, false, inode, true, storedNs, moves)
 
-	// The newly created directory is guaranteed to be empty, so mark it as
-	// cached immediately to avoid a needless filer round-trip on the first
-	// Lookup or ReadDir inside this directory.
-	if !ownLost {
-		wfs.inodeToPath.MarkChildrenCached(entryFullPath)
-	}
+	// A new directory is empty, so it is cached right away: the first Lookup
+	// or ReadDir inside it needs no filer round-trip.
+	wfs.metaCache.PublishNewDirectory(context.Background(), entryFullPath, newEntry.Attributes.Inode, madeTsNs, !ownLost)
 
 	wfs.outputPbEntry(out, inode, newEntry)
 
@@ -169,12 +178,19 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		return fuse.ENOENT
 	}
 
-	dirFullPath, code := wfs.inodeToPath.GetPath(header.NodeId)
+	dirFullPath, unlockDir, code := wfs.lockCreateDir(header.NodeId, name)
 	if code != fuse.OK {
-		return
+		return code
 	}
+	defer unlockDir()
 	entryFullPath := dirFullPath.Child(name)
 
+	// A save of the directory's times that is under way ends first: the filer
+	// it went to may be another than the one that takes the delete, and would
+	// then store the removed directory again. A later save finds it removed.
+	// The entry is checked after the wait.
+	unlock := sync.OnceFunc(wfs.lockMetadataPublication(entryFullPath))
+	defer unlock()
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 	targetEntry, _, targetCode := wfs.maybeLoadEntry(ctx, entryFullPath)
@@ -206,7 +222,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		IgnoreRecursiveError: true, // ignore recursion error since the OS should manage it
 		Signatures:           []int32{wfs.signature},
 	}
-	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
+	resp, replaced, err := wfs.streamDeleteEntry(context.Background(), deleteReq, targetEntry, new(atomic.Bool))
 	if err != nil {
 		glog.V(1).Infof("remove %s: %v", entryFullPath, err)
 		if filer.IsNonEmptyFolderError(err) {
@@ -217,6 +233,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		// a directory someone else removed.
 		return fuse.EIO
 	}
+	wfs.noteAnswer(resp)
 
 	event := metadataDeleteEvent(string(dirFullPath), name, true)
 	if resp != nil && resp.MetadataEvent != nil {
@@ -224,6 +241,10 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 	}
 	if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 		glog.Warningf("rmdir %s: best-effort metadata apply failed: %v", entryFullPath, applyErr)
+		replaced = true
+	}
+	if replaced {
+		// The filer has something else at the name than the cache.
 		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 	}
 	// The filer serialized the delete against concurrent updates and returned
@@ -248,6 +269,7 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 			wfs.rememberRemovedDir(inode, targetEntry)
 		}
 	})
+	unlock()
 	wfs.inodeToPath.TouchDirectory(dirFullPath)
 	wfs.touchDirMtimeCtimeBest(dirFullPath)
 	wfs.inodeToPath.AdjustSubdirCount(dirFullPath, -1)

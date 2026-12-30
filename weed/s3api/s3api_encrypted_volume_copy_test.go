@@ -334,7 +334,7 @@ func TestEncryptedStreamPrefetchAndSharedDownloadCache(t *testing.T) {
 
 			option := &S3ApiServerOption{}
 			if tc.cache {
-				tiered := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
+				tiered := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 128, 1024*1024, nil)
 				defer tiered.Shutdown()
 				option.DownloadCache = &filer.DownloadCache{Cache: tiered, PrefetchCount: tc.prefetch}
 				defer option.DownloadCache.Close()
@@ -424,7 +424,7 @@ func TestS3DownloadCacheColdGetReusedByEncryptedStream(t *testing.T) {
 	addr := startFakeFiler(t, &manifestVolumeFiler{volumeServer: strings.TrimPrefix(volume.URL, "http://")})
 	client := wdclient.NewFilerClient([]pb.ServerAddress{addr}, grpc.WithTransportCredentials(insecure.NewCredentials()), "")
 	defer client.Close()
-	tiered := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 128, 1024*1024, nil)
+	tiered := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 128, 1024*1024, nil)
 	defer tiered.Shutdown()
 	cache := &filer.DownloadCache{Cache: tiered, PrefetchCount: 1}
 	defer cache.Close()

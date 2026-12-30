@@ -16,10 +16,13 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -106,20 +109,32 @@ func TestDownloadFile_RejectsIgnoredRange(t *testing.T) {
 }
 
 func TestDownloadFile_ContentDisposition(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Disposition", `attachment; filename="test.txt"`)
-		w.Write([]byte("data"))
-	}))
-	defer server.Close()
+	for _, tc := range []struct {
+		header string
+		want   string
+	}{
+		{`attachment; filename="test.txt"`, "test.txt"},
+		{`inline; filename="a; \"b\".txt"; size=10`, `a; "b".txt`},
+		{`inline; filename=resume.txt; filename*=utf-8''r%C3%A9sum%C3%A9%205.txt`, "résumé 5.txt"},
+		{`inline; filename="unfinished`, ""},
+		{`inline; filename*=utf-8''dir%5Cfile.txt`, ""},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Disposition", tc.header)
+				w.Write([]byte("data"))
+			}))
+			defer server.Close()
 
-	filename, _, resp, err := util_http.DownloadFile(server.URL, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-
-	if filename != "test.txt" {
-		t.Fatalf("expected filename %q, got %q", "test.txt", filename)
+			filename, _, resp, err := util_http.DownloadFile(server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if filename != tc.want {
+				t.Fatalf("expected filename %q, got %q", tc.want, filename)
+			}
+		})
 	}
 }
 
@@ -377,6 +392,16 @@ func TestLookupFileIdErrorFromFiler(t *testing.T) {
 	}
 }
 
+// A lookup that timed out is worth another try, so the caller must see the status.
+func TestReadPartKeepsTheStatusOfAFailedLookup(t *testing.T) {
+	timeout := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	filerSource := startLookupFilerServer(t, &lookupFilerServer{err: timeout})
+	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+}
+
 // A replica answering 404 is a failed read, not an empty file: ReadPart must move
 // on to the next replica instead of handing the error page back as content.
 func TestReadPartSkipsNotFoundReplica(t *testing.T) {
@@ -485,7 +510,9 @@ func TestReadPartPreservesReplicaFailure(t *testing.T) {
 	}
 }
 
-func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
+// A proxied 404 without X-Volume-Not-Local is the needle lookup's answer: every
+// volume-level 404 carries the marker, so this is a confirmed missing chunk.
+func TestReadPartProxyNotFoundIsConfirmedChunkMissing(t *testing.T) {
 	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Not Found", http.StatusNotFound)
 	}))
@@ -495,8 +522,103 @@ func TestReadPartProxyNotFoundIsUnconfirmed(t *testing.T) {
 	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
 		t.Fatal(err)
 	}
+	_, _, resp, err := filerSource.ReadPart("5617,01abc", 0)
+	if !errors.Is(err, util_http.ErrNotFound) || !errors.Is(err, ErrChunkNotFound) {
+		t.Fatalf("an unmarked proxied 404 must be a confirmed missing chunk: %v", err)
+	}
+	if errors.Is(err, ErrVolumeNotFound) {
+		t.Fatalf("an unmarked proxied 404 must not be a missing volume: %v", err)
+	}
+	if resp != nil {
+		t.Fatal("expected no response alongside the error")
+	}
+}
+
+// A proxied 404 marked X-Volume-Not-Local: no-location is the source having no
+// server for the volume, not a missing needle, whether read from the start or
+// resuming.
+func TestReadPartProxyVolumeNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset int64
+	}{
+		{"no offset", 0},
+		{"resuming from an offset", 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Volume-Not-Local", "no-location")
+				http.Error(w, "Not Found", http.StatusNotFound)
+			}))
+			defer server.Close()
+			address := strings.TrimPrefix(server.URL, "http://")
+			filerSource := &FilerSource{}
+			if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+				t.Fatal(err)
+			}
+			_, _, resp, err := filerSource.ReadPart("5617,01abc", tc.offset)
+			if !errors.Is(err, ErrVolumeNotFound) {
+				t.Fatalf("a marked proxied 404 must be ErrVolumeNotFound, got %v", err)
+			}
+			if errors.Is(err, ErrChunkNotFound) {
+				t.Fatalf("a volume-level 404 must not be a confirmed missing chunk: %v", err)
+			}
+			if resp != nil {
+				t.Fatal("expected no response alongside the error")
+			}
+		})
+	}
+}
+
+// A volume-level 404 that only marks this server as not holding the volume (a
+// forwarded read, -readMode=local, a redirect-mode lookup failure, or a volume
+// mounted during the lookup) sends X-Volume-Not-Local: true without knowing
+// whether another server holds it, so it stays ambiguous.
+func TestReadPartProxyNotLocalOnlyIsUnconfirmed(t *testing.T) {
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Volume-Not-Local", "true")
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}))
+	defer gone.Close()
+	address := strings.TrimPrefix(gone.URL, "http://")
+	filerSource := &FilerSource{}
+	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+		t.Fatal(err)
+	}
 	_, _, _, err := filerSource.ReadPart("5617,01abc", 0)
-	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrChunkNotFound) {
-		t.Fatalf("a proxied 404 must remain ambiguous: %v", err)
+	if !errors.Is(err, util_http.ErrNotFound) || errors.Is(err, ErrVolumeNotFound) || errors.Is(err, ErrChunkNotFound) {
+		t.Fatalf("a not-local-only proxied 404 must remain ambiguous: %v", err)
+	}
+}
+
+func TestReadPartViaFilerProxySendsBasicAuth(t *testing.T) {
+	check := security.NewBasicAuth("admin", "secret")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !check.Allows(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get(util_http.ProxyChunkIdParam) != "3,01637037d6" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		w.Write([]byte("chunk"))
+	}))
+	defer server.Close()
+	address := strings.TrimPrefix(server.URL, "http://")
+
+	filerSource := &FilerSource{}
+	if err := filerSource.DoInitialize(address, address, "/", true); err != nil {
+		t.Fatalf("DoInitialize: %v", err)
+	}
+	noJwt := func(bool) security.EncodedJwt { return "" }
+	filerSource.SetFilerJwtProvider(util_http.WithFilerBasicAuth(noJwt, security.FilerBasicAuth("admin", "secret")))
+
+	_, _, resp, err := filerSource.ReadPart("3,01637037d6", 0)
+	if err != nil {
+		t.Fatalf("ReadPart: %v", err)
+	}
+	defer resp.Body.Close()
+	if data, _ := io.ReadAll(resp.Body); string(data) != "chunk" {
+		t.Fatalf("got %q", data)
 	}
 }

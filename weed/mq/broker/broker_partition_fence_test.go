@@ -78,6 +78,13 @@ type fencingFiler struct {
 	// keepUploads gives each upload its own file id and keeps what it sent in chunks
 	keepUploads bool
 	fileIds     atomic.Int32
+	// answers GetFilerConfiguration; the defaults when nil
+	configuration *filer_pb.GetFilerConfigurationResponse
+	// configuration reads fail this many times
+	failConfReads int
+	confReads     atomic.Int32
+	// runs before a configuration read is answered with what was read
+	onConfRead func(ctx context.Context)
 }
 
 func (f *fencingFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -254,6 +261,29 @@ func (f *fencingFiler) DistributedUnlock(_ context.Context, req *filer_pb.Unlock
 	return &filer_pb.UnlockResponse{}, nil
 }
 
+func (f *fencingFiler) GetFilerConfiguration(ctx context.Context, _ *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	f.confReads.Add(1)
+	f.mu.Lock()
+	if f.failConfReads > 0 {
+		f.failConfReads--
+		f.mu.Unlock()
+		return nil, status.Error(codes.Unavailable, "filer unavailable")
+	}
+	conf := &filer_pb.GetFilerConfigurationResponse{}
+	if f.configuration != nil {
+		conf = proto.Clone(f.configuration).(*filer_pb.GetFilerConfigurationResponse)
+	}
+	hook := f.onConfRead
+	f.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return conf, nil
+}
+
 func (f *fencingFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	fileId := "3,01637037d6"
 	if f.keepUploads {
@@ -381,11 +411,12 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 	flushCtx, flushCancel := context.WithCancel(context.Background())
 	t.Cleanup(flushCancel)
 	b := &MessageQueueBroker{
-		option:         &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 17777},
-		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
-		currentFiler:   pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
-		flushCtx:       flushCtx,
-		topicCache:     map[string]*topicCacheEntry{},
+		option:            &MessageQueueBrokerOption{Ip: "127.0.0.1", Port: 17777},
+		grpcDialOption:    grpc.WithTransportCredentials(insecure.NewCredentials()),
+		currentFiler:      pb.NewServerAddressWithGrpcPort(listener.Addr().String(), listener.Addr().(*net.TCPAddr).Port),
+		flushCtx:          flushCtx,
+		topicCache:        map[string]*topicCacheEntry{},
+		localTopicManager: topic.NewLocalTopicManager(),
 	}
 	b.fca = &filer_client.FilerClientAccessor{
 		GetGrpcDialOption: b.GetGrpcDialOption,

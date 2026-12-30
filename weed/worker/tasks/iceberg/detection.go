@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -272,6 +273,11 @@ func (s *bucketScan) evaluate(ctx context.Context, nsName string, tableEntry *fi
 	}
 
 	tablePath := path.Join(nsName, tblName)
+	// Every commit to a claimed record is refused, so its work would be lost.
+	if err := requireUnclaimedRecord(tableEntry, ""); err != nil {
+		glog.V(1).Infof("iceberg maintenance: skipping %s/%s: %v", bucketName, tablePath, err)
+		return nil
+	}
 	state, err := parseTableMetadataEnvelope(metadataBytes, bucketName, tablePath)
 	if err != nil {
 		if errors.Is(err, errForeignFormat) {
@@ -318,6 +324,10 @@ func (s *bucketScan) evaluate(ctx context.Context, nsName string, tableEntry *fi
 	needsWork, err := guardRead(path.Join(bucketName, tablePath), func() (bool, error) {
 		return s.h.tableNeedsMaintenance(ctx, s.client, bucketName, tablePath, state, effective, tableOps)
 	})
+	if errors.Is(err, errInvalidWhereLiteral) {
+		glog.Warningf("iceberg maintenance: skipping %s/%s/%s: %v", bucketName, nsName, tblName, err)
+		return nil
+	}
 	if err != nil {
 		glog.V(2).Infof("iceberg maintenance: skipping %s/%s/%s: cannot evaluate maintenance need: %v", bucketName, nsName, tblName, err)
 		return nil
@@ -394,7 +404,16 @@ func (h *Handler) tableNeedsMaintenance(
 			}
 		}
 	}
-	_ = predicate // used by rewrite_position_delete_files; planning index handles compact/rewrite_manifests
+
+	if mainIsBehind(meta) {
+		kept := slices.DeleteFunc(slices.Clone(ops), func(op string) bool {
+			return maintenanceJobType(op) == s3tables.MaintenanceTypeIcebergCompaction
+		})
+		if len(kept) < len(ops) {
+			glog.V(1).Infof("iceberg maintenance: %s/%s: rewrites %s", bucketName, tablePath, skippedMainBehind)
+		}
+		ops = kept
+	}
 
 	// Evaluate the metadata-only expiration check first so large tables do not
 	// pay for manifest reads when snapshot expiry already makes them eligible.
@@ -430,14 +449,14 @@ func (h *Handler) tableNeedsMaintenance(
 			planningIndexErrs[op] = err
 			return nil, err
 		}
-		index, err := buildPlanningIndexFromManifests(ctx, filerClient, bucketName, dataPath, meta, config, []string{op}, manifests)
+		index, err := buildPlanningIndexFromManifests(ctx, filerClient, bucketName, dataPath, meta, config, []string{op}, manifests, predicate)
 		if err != nil {
 			planningIndexErrs[op] = err
 			return nil, err
 		}
 		computedPlanningIndexes[op] = index
 		if index != nil {
-			if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, index); err != nil {
+			if err := persistPlanningIndex(ctx, filerClient, bucketName, tablePath, state.VersionToken, index); err != nil {
 				glog.V(2).Infof("iceberg maintenance: unable to persist planning index for %s/%s: %v", bucketName, tablePath, err)
 			}
 		}
@@ -483,7 +502,7 @@ func (h *Handler) tableNeedsMaintenance(
 				return true, nil
 			}
 		case "rewrite_position_delete_files":
-			if hasRowLineage(meta.Version()) {
+			if hasRowLineage(meta.FormatVersion()) {
 				continue // the rewrite would add position-delete files, which a v3 table must not get (skipDeleteRewriteV3)
 			}
 			manifests, err := getCurrentManifests()
@@ -559,6 +578,49 @@ func countDataManifests(manifests []iceberg.ManifestFile) int64 {
 	return count
 }
 
+// countDataManifestsInScope counts, up to limit, the data manifests
+// rewriteManifests would merge under predicate.
+func countDataManifestsInScope(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, dataPath string,
+	manifests []iceberg.ManifestFile,
+	meta table.Metadata,
+	predicate *partitionPredicate,
+	limit int64,
+) (int64, error) {
+	specsByID := specByID(meta)
+	schema := manifestSchema(meta)
+	var count int64
+	for _, mf := range manifests {
+		if mf.ManifestContent() != iceberg.ManifestContentData {
+			continue
+		}
+		spec, ok := specsByID[int(mf.PartitionSpecID())]
+		if !ok {
+			return 0, fmt.Errorf("partition spec %d not found in table metadata", mf.PartitionSpecID())
+		}
+		manifestData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, mf.FilePath())
+		if err != nil {
+			return 0, fmt.Errorf("read manifest %s: %w", mf.FilePath(), err)
+		}
+		entries, err := s3tables.ReadManifest(mf, manifestData, true, specsByID, schema)
+		if err != nil {
+			return 0, fmt.Errorf("parse manifest %s: %w", mf.FilePath(), err)
+		}
+		inScope, err := predicate.matchesAll(spec, entries)
+		if err != nil {
+			return 0, err
+		}
+		if inScope {
+			if count++; count >= limit {
+				break
+			}
+		}
+	}
+	return count, nil
+}
+
 func loadCurrentManifests(
 	ctx context.Context,
 	filerClient filer_pb.SeaweedFilerClient,
@@ -615,7 +677,6 @@ func compactionEligibility(
 	}
 
 	var dataManifests []iceberg.ManifestFile
-	specIDs := make(map[int32]struct{})
 	for _, mf := range manifests {
 		if mf.ManifestContent() != iceberg.ManifestContentData {
 			if !config.ApplyDeletes {
@@ -625,17 +686,16 @@ func compactionEligibility(
 			continue
 		}
 		dataManifests = append(dataManifests, mf)
-		specIDs[mf.PartitionSpecID()] = struct{}{}
 	}
 	if len(dataManifests) == 0 {
 		return false, time.Time{}, nil
 	}
-	if len(specIDs) > 1 {
-		return false, time.Time{}, nil
-	}
 
 	specsByID := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
+	if checkManifestSpecs(manifests, specsByID, schema) != nil {
+		return false, time.Time{}, nil // compaction would skip the table
+	}
 
 	var allEntries []iceberg.ManifestEntry
 	var dvs *deletionVectorSet
@@ -651,9 +711,12 @@ func compactionEligibility(
 		allEntries = append(allEntries, entries...)
 	}
 
-	// Deletion vectors exist only from format version 3.
-	if hasRowLineage(meta.Version()) {
-		var deleteEntries []iceberg.ManifestEntry
+	// Deletion vectors exist only from format version 3. The partitions of
+	// equality deletes matter once a partition column was dropped.
+	current := meta.CurrentSchema()
+	columnDropped := config.ApplyDeletes && !schema.Equals(current)
+	var deleteEntries []iceberg.ManifestEntry
+	if hasRowLineage(meta.FormatVersion()) || columnDropped {
 		for _, mf := range manifests {
 			if mf.ManifestContent() != iceberg.ManifestContentDeletes {
 				continue
@@ -668,6 +731,8 @@ func compactionEligibility(
 			}
 			deleteEntries = append(deleteEntries, entries...)
 		}
+	}
+	if hasRowLineage(meta.FormatVersion()) {
 		if dvs, err = indexDeletionVectors(deleteEntries, bucketName, dataPath); err != nil {
 			return false, time.Time{}, err
 		}
@@ -711,6 +776,15 @@ func compactionEligibility(
 	}
 	bins = append(bins, heavyBins...)
 	bins = filterCompactionBinsByPlan(bins, config, rewritePlan)
+	if columnDropped {
+		groups, err := equalityDeleteScopes(deleteEntries, predicate, specsByID, current, schema)
+		if err != nil {
+			return false, time.Time{}, err
+		}
+		bins = slices.DeleteFunc(bins, func(bin compactionBin) bool {
+			return !bin.DropOnly && checkNullPartitions(groups, bin, specsByID, current, schema) != nil
+		})
+	}
 	bins, release := holdOpenTimePartitions(bins, specsByID, rewritePlan, config, time.Now())
 	return len(bins) > 0, release, nil
 }

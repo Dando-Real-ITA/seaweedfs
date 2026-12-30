@@ -91,8 +91,8 @@ func (bpe *BucketPolicyEngine) HasPolicyForBucket(bucket string) bool {
 	return bpe.engine.HasPolicyForBucket(bucket)
 }
 
-func (bpe *BucketPolicyEngine) HasExistingObjectTagDeny(bucket string) bool {
-	return bpe.engine.HasExistingObjectTagDeny(bucket)
+func (bpe *BucketPolicyEngine) HasExistingObjectTagCondition(bucket string, effect policy_engine.PolicyEffect) bool {
+	return bpe.engine.HasExistingObjectTagCondition(bucket, effect)
 }
 
 // GetBucketPolicy gets the policy for a bucket
@@ -129,6 +129,11 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 		return false, false, fmt.Errorf("action cannot be empty")
 	}
 
+	// Most buckets have no policy, and need none of what is gathered below.
+	if !bpe.engine.HasPolicyForBucket(bucket) {
+		return false, false, nil
+	}
+
 	if principal == "*" && bpe.restrictsPublicPolicy(bucket) {
 		return false, true, nil
 	}
@@ -145,10 +150,11 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 
 	// Evaluate using the policy engine
 	args := &policy_engine.PolicyEvaluationArgs{
-		Action:      s3Action,
-		Resource:    resource,
-		Principal:   principal,
-		ObjectEntry: objectEntry,
+		Action:       s3Action,
+		Resource:     resource,
+		Principal:    principal,
+		ObjectEntry:  objectEntry,
+		ObjectUnread: objectEntry == nil && object != "" && object != "/",
 	}
 
 	// glog.V(4).Infof("EvaluatePolicy [Wrapper]: bucket=%s, resource=%s, action=%s, principal=%s",
@@ -175,15 +181,7 @@ func (bpe *BucketPolicyEngine) EvaluatePolicy(bucket, object, action, principal 
 			// Falling back to empty claims if not provided.
 		}
 
-		// For multipart continuation actions look up the SSE algorithm that was
-		// set at CreateMultipartUpload time. UploadPart/UploadPartCopy do not
-		// re-send the SSE header, so we inject the stored value so that bucket
-		// policy conditions on s3:x-amz-server-side-encryption evaluate correctly.
-		if policy_engine.IsMultipartContinuationAction(s3Action) && bpe.MultipartSSELookup != nil {
-			if uploadID := r.URL.Query().Get("uploadId"); uploadID != "" {
-				args.InheritedSSEAlgorithm = bpe.MultipartSSELookup(bucket, object, uploadID)
-			}
-		}
+		args.InheritedSSEAlgorithm = inheritedSSE(r, s3Action, bucket, object, bpe.MultipartSSELookup)
 	}
 
 	result := bpe.engine.EvaluatePolicy(bucket, args)
@@ -231,4 +229,15 @@ func principalVariables(principal string, claims map[string]interface{}) map[str
 		}
 	}
 	return vars
+}
+
+// inheritedSSE is the encryption of the upload a request adds a part to or
+// completes. Such a request names none of its own, so a policy condition on
+// s3:x-amz-server-side-encryption means the upload's.
+func inheritedSSE(r *http.Request, s3Action, bucket, object string, lookup func(bucket, object, uploadID string) string) string {
+	uploadID := r.URL.Query().Get("uploadId")
+	if lookup == nil || uploadID == "" || !policy_engine.IsMultipartContinuationAction(s3Action) {
+		return ""
+	}
+	return lookup(bucket, object, uploadID)
 }

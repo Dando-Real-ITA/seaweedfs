@@ -16,10 +16,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::debug;
 
+use crate::storage::disk_queue;
 use crate::storage::needle::needle::Needle;
 use crate::storage::types::{Size, VolumeId};
 use crate::storage::volume::{PendingWrite, Volume, VolumeError};
 
+use super::disk_io;
 use super::volume_server::VolumeServerState;
 
 /// Result of a single write operation: (offset, size, is_unchanged).
@@ -45,6 +47,8 @@ pub struct WriteRequest {
     pub queue_permit: Option<OwnedSemaphorePermit>,
     /// Tracked from submission, so a delete cancels the write while it waits.
     pub pending: Option<PendingWrite>,
+    /// Kept until the write is done: an upload's charge for the body.
+    pub hold: Option<Box<dyn Send>>,
 }
 
 /// Maximum number of write requests to batch together.
@@ -169,9 +173,8 @@ impl WriteQueue {
     ///
     /// Returns `Err` if the worker has shut down or the response channel was dropped.
     /// `pending` is the upload's tracking from before its body was read.
-    /// `hold` is kept until the write is handed to its worker or given up,
-    /// also after the caller is gone: an upload's charge for the body the
-    /// write carries.
+    /// `hold` is kept until the write is done or given up, also after the
+    /// caller is gone: an upload's charge for the body the write carries.
     pub async fn submit(
         &self,
         volume_id: VolumeId,
@@ -205,12 +208,15 @@ impl WriteQueue {
         pending.enter();
         let (response_tx, response_rx) = oneshot::channel();
         let queue = self.clone();
-        tokio::spawn(async move {
-            let _hold = hold;
-            queue
-                .enqueue(vol, volume_id, needle, fsync, pending, response_tx)
-                .await;
-        });
+        tokio::spawn(queue.enqueue(
+            vol,
+            volume_id,
+            needle,
+            fsync,
+            pending,
+            response_tx,
+            Box::new(hold),
+        ));
 
         // Wait for the worker to process our request.
         match response_rx.await {
@@ -229,19 +235,27 @@ impl WriteQueue {
         fsync: bool,
         mut pending: PendingWrite,
         mut response_tx: oneshot::Sender<WriteResult>,
+        hold: Box<dyn Send>,
     ) {
         // Compare a rewrite with the record it replaces before the worker
         // takes the volume locks for it, off the async threads: the read
         // waits for the disk.
         pending.wait_for_earlier_writes().await;
-        let checked = tokio::task::spawn_blocking(move || {
+        let checked = disk_io::run(vol.disk(), move || {
             vol.check_rewrite(&needle, &mut pending);
             (needle, pending)
-        })
-        .await;
-        let Ok((needle, pending)) = checked else {
-            let _ = response_tx.send(Err(broken_pipe("write queue rewrite check failed")));
-            return;
+        });
+        let (needle, pending) = match checked.await {
+            Ok(checked) => checked,
+            Err(e) => {
+                let refused = disk_queue::is_refused(&e);
+                let _ = response_tx.send(Err(if refused {
+                    e.into()
+                } else {
+                    broken_pipe("write queue rewrite check failed")
+                }));
+                return;
+            }
         };
         // The permit travels inside the request, so the global queued bound
         // covers the request until the worker drops it — including after a
@@ -264,6 +278,7 @@ impl WriteQueue {
             response_tx,
             queue_permit: Some(queue_permit),
             pending: Some(pending),
+            hold: Some(hold),
         };
 
         // A send fails only against a retiring worker's closed channel; the
@@ -413,8 +428,10 @@ fn process_batch(state: Arc<VolumeServerState>, batch: Vec<WriteRequest>) {
     // We use a Vec of (VolumeId, Vec<(Needle, Sender)>) to preserve order
     // and avoid requiring Hash on VolumeId.
     let mut groups: Vec<(VolumeId, VolumeBatch)> = Vec::new();
+    let mut holds = Vec::with_capacity(batch.len());
 
     for req in batch {
+        holds.push(req.hold);
         let vid = req.volume_id;
         let entry = (req.needle, req.fsync, req.response_tx, req.pending);
         if let Some(group) = groups.iter_mut().find(|(v, _)| *v == vid) {
@@ -467,6 +484,7 @@ fn process_batch(state: Arc<VolumeServerState>, batch: Vec<WriteRequest>) {
             let _ = response_tx.send(result);
         }
     }
+    drop(holds);
 }
 
 #[cfg(test)]
@@ -499,6 +517,8 @@ mod tests {
             inflight_upload_bytes: AtomicI64::new(0),
             inflight_download_bytes: AtomicI64::new(0),
             upload_notify: tokio::sync::Notify::new(),
+            upload_intakes: Default::default(),
+            upload_pace: crate::server::upload_pace::UploadPace::default(),
             download_notify: tokio::sync::Notify::new(),
             data_center: String::new(),
             rack: String::new(),
@@ -532,9 +552,11 @@ mod tests {
             state_file_path: String::new(),
             ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
             ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
             ec_decode_tail_notify: tokio::sync::Notify::new(),
+            memory_pressure: Default::default(),
         })
     }
 
@@ -668,6 +690,7 @@ mod tests {
                     response_tx,
                     queue_permit: None,
                     pending: None,
+                    hold: None,
                 }
             })
             .collect();
@@ -761,6 +784,7 @@ mod tests {
             response_tx,
             queue_permit: None,
             pending: None,
+            hold: None,
         }];
         let writer = {
             let state = state.clone();
@@ -1054,6 +1078,31 @@ mod tests {
                 read(buf, at)
             });
         (hook, reached_rx, release_tx)
+    }
+
+    /// The comparison of a rewrite with its record is a request of the disk.
+    #[tokio::test(start_paused = true)]
+    async fn test_write_queue_refuses_a_rewrite_while_the_disk_hangs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, queue) = rewrite_test_queue(&tmp);
+        let submit = |data| queue.submit(VolumeId(1), rewrite_test_needle(1, data), true, None, ());
+        submit(b"payload").await.unwrap();
+        let (_, vol) = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap();
+        let size = vol.dat_file_size().unwrap();
+
+        let hangs = vol.disk().unwrap().hang_for_test();
+        match submit(b"another").await {
+            Err(VolumeError::Io(e)) => assert!(disk_queue::is_refused(&e), "{e}"),
+            other => panic!("not refused: {other:?}"),
+        }
+        assert_eq!(vol.dat_file_size().unwrap(), size);
+        drop(hangs);
+        submit(b"another").await.unwrap();
     }
 
     async fn rewrite_read_reached(reached: std::sync::mpsc::Receiver<()>) {

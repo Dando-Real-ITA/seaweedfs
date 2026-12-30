@@ -26,6 +26,17 @@ import (
 
 var ErrorWriteRefused = errors.New("write refused before append")
 
+type replicatedNeedle struct {
+	store    *storage.Store
+	volumeId needle.VolumeId
+	needleId types.NeedleId
+}
+
+// replicatedWrites holds one replicated write of a needle at a time, from its
+// checks to the last answer, so every copy stores the writes that came to this
+// server in the same order. A replica's forwards do not take it.
+var replicatedWrites = util.NewLockTable[replicatedNeedle]()
+
 // ReplicatedWrite writes a needle to the local volume and fans it out to all
 // remote replica locations. When type=replicate is set, the request is itself
 // a forwarded replication and no further remote lookups are performed.
@@ -54,6 +65,12 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		err = fmt.Errorf("volume %d not found on %s:%d", volumeId, s.Ip, s.Port)
 		glog.V(0).Infoln(err)
 		return
+	}
+
+	if len(remoteLocations) > 0 {
+		key := replicatedNeedle{store: s, volumeId: volumeId, needleId: n.Id}
+		lock := replicatedWrites.AcquireLock("replicated write", key, util.ExclusiveLock)
+		defer replicatedWrites.ReleaseLock(key, lock)
 	}
 
 	if !storage.BindPendingWrite(ctx, vol, n) {
@@ -98,6 +115,19 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			return false, localWriteFailure(refusal)
 		}
 	}
+
+	// A replica that is behind would hold this write past the client's own
+	// deadline; refuse it before anything is appended (replicaQueues). Only a
+	// primary has remote locations. A replica decides itself when it reports
+	// being behind, so this holds whatever this server's own flags; it marks a
+	// silent replica only with its own -concurrentUploadLimitMB.
+	probes, refusal := admitToReplicas(remoteLocations, time.Now())
+	if refusal != nil {
+		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ReplicaQueueRefused).Inc()
+		glog.V(1).Infof("refuse write to volume %d: %v", volumeId, refusal)
+		return false, refusal
+	}
+	defer endProbes(probes)
 
 	replicaCount := len(remoteLocations)
 
@@ -222,7 +252,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploaderErr, u.String())
 					return uploaderErr
 				}
-				uploadErr := replicateTo(ctx, uploader, replicaData, uploadOption)
+				uploadErr := replicateTo(ctx, uploader, location.Url, probes[location.Url], replicaData, uploadOption)
 				if uploadErr != nil {
 					glog.Errorf("replication-UploadData, err:%v, url:%s", uploadErr, u.String())
 				}
@@ -238,7 +268,9 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				stats.VolumeServerReplicationCounter.WithLabelValues(stats.ReplicationOpWrite, stats.ReplicationFailure).Inc()
 				reason := classifyReplicationError(remoteErr)
 				stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpWrite, reason).Inc()
-				remoteErr = fmt.Errorf("failed to write to replicas for volume %d: %v", volumeId, remoteErr)
+				// %w keeps the replica's status reachable: the handler answers a
+				// replica's upload-limit refusal with 503, not 500.
+				remoteErr = fmt.Errorf("failed to write to replicas for volume %d: %w", volumeId, remoteErr)
 				glog.V(0).Infoln(remoteErr)
 			} else {
 				stats.VolumeServerReplicationCounter.WithLabelValues(stats.ReplicationOpWrite, stats.ReplicationSuccess).Inc()
@@ -270,11 +302,22 @@ func replicaRequestBound(size int) time.Duration {
 	return replicaRequestTimeout + time.Duration(int64(size)*1000/replicaMinBytesPerSec)*time.Millisecond
 }
 
-func replicateTo(ctx context.Context, uploader *operation.Uploader, data []byte, option *operation.UploadOption) error {
+// replicateTo forwards data to the replica at replica within its bound, and
+// remembers how far behind the replica said it is, or that it did not answer
+// (replicaQueues). probe is set when the write is the replica's probe.
+func replicateTo(ctx context.Context, uploader *operation.Uploader, replica string, probe *replicaProbe, data []byte, option *operation.UploadOption) error {
 	bound := replicaRequestBound(len(data))
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	_, err := uploader.UploadData(ctx, data, option)
+	result, err := uploader.UploadData(ctx, data, option)
+	switch {
+	case err == nil:
+		noteReplicaAnswer(replica, time.Now(), result.ReplicaBehind)
+	case operation.IsUploadAnswered(err):
+		noteReplicaAnswer(replica, time.Now(), operation.ReplicaBehind(err))
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), operation.IsUploadUnanswered(err):
+		noteReplicaSilent(replica, time.Now(), probe)
+	}
 	return replicaDeadlineError(ctx, bound, err)
 }
 
@@ -287,24 +330,24 @@ func replicaDeadlineError(ctx context.Context, bound time.Duration, err error) e
 	return err
 }
 
+// DeleteAuthorizationRefusal refuses a client delete whose JWT would go to a
+// remote replica without verified HTTPS.
+func DeleteAuthorizationRefusal(jwt security.EncodedJwt, remoteLocations []operation.Location) error {
+	if jwt == "" || len(remoteLocations) == 0 || util_http.GetGlobalHttpClient().IsTLSVerified() {
+		return nil
+	}
+	return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", remoteLocations[0].Url)
+}
+
 // ReplicatedDelete deletes a needle from the local volume and sends delete
-// requests to all remote replica locations; with alreadyDeleted the needle is
-// already gone here and only the replicas are asked. Replica deletes use
+// requests to remoteLocations; with alreadyDeleted the needle is already gone
+// here and only the replicas are asked. Replica deletes use
 // context.Background() so that a client disconnect does not orphan replica
 // deletes.
-func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption, store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, alreadyDeleted bool) (size types.Size, err error) {
+func ReplicatedDelete(store *storage.Store, volumeId needle.VolumeId, n *needle.Needle, r *http.Request, remoteLocations []operation.Location, alreadyDeleted bool) (size types.Size, err error) {
 
 	//check JWT
 	jwt := security.GetJwt(r)
-
-	var remoteLocations []operation.Location
-	if r.FormValue("type") != "replicate" {
-		remoteLocations, err = GetRemoteReplications(store, grpcDialOption, volumeId, masterFn)
-		if err != nil {
-			glog.V(0).Infoln(err)
-			return
-		}
-	}
 
 	replicaCount := len(remoteLocations)
 
@@ -318,6 +361,12 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 				stats.VolumeServerReplicationCounter.WithLabelValues(stats.ReplicationOpDelete, stats.ReplicationSuccess).Inc()
 			}
 		}(time.Now())
+	}
+
+	// Refused before the local delete, so a forward that cannot be sent fails
+	// the delete while every copy is still there.
+	if err = DeleteAuthorizationRefusal(jwt, remoteLocations); err != nil {
+		return
 	}
 
 	fsync := r.FormValue("fsync") == "true"
@@ -343,9 +392,6 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 			url, normalizeErr := util_http.GetGlobalHttpClient().NormalizeHttpScheme(location.Url + r.URL.Path + query)
 			if normalizeErr != nil {
 				return normalizeErr
-			}
-			if jwt != "" && (!strings.HasPrefix(url, "https://") || !util_http.GetGlobalHttpClient().IsTLSVerified()) {
-				return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", location.Url)
 			}
 			// Bounded as a write forward is, so a peer that never answers
 			// does not hold the delete for the transport's header timeout.

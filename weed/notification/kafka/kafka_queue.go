@@ -3,7 +3,7 @@ package kafka
 import (
 	"fmt"
 
-	"github.com/Shopify/sarama"
+	"github.com/IBM/sarama"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/notification"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -14,10 +14,14 @@ func init() {
 	notification.MessageQueues = append(notification.MessageQueues, &KafkaQueue{})
 }
 
+// MaxMessageBytes keeps a batch below the 1000012 bytes that brokers before
+// Kafka 2.5 accept by default. Sarama fills batches up to 1 MiB.
+const MaxMessageBytes = 1000000
+
 type KafkaQueue struct {
-	topic      string
-	producer   sarama.AsyncProducer
-	eventTypes map[string]struct{}
+	topic    string
+	producer sarama.AsyncProducer
+	filter   *notification.EventFilter
 }
 
 func (k *KafkaQueue) GetName() string {
@@ -27,9 +31,9 @@ func (k *KafkaQueue) GetName() string {
 func (k *KafkaQueue) Initialize(configuration util.Configuration, prefix string) (err error) {
 	glog.V(0).Infof("filer.notification.kafka.hosts: %v\n", configuration.GetStringSlice(prefix+"hosts"))
 	glog.V(0).Infof("filer.notification.kafka.topic: %v\n", configuration.GetString(prefix+"topic"))
-	eventTypes := configuration.GetStringSlice(prefix + "event_types")
-	glog.V(0).Infof("filer.notification.kafka.event_types: %v\n", eventTypes)
-	k.setEventTypes(eventTypes)
+	glog.V(0).Infof("filer.notification.kafka.event_types: %v\n", configuration.GetStringSlice(prefix+"event_types"))
+	glog.V(0).Infof("filer.notification.kafka.path_prefixes: %v\n", configuration.GetStringSlice(prefix+"path_prefixes"))
+	k.filter = notification.LoadEventFilter(configuration, prefix)
 	return k.initialize(
 		configuration.GetStringSlice(prefix+"hosts"),
 		configuration.GetString(prefix+"topic"),
@@ -50,6 +54,7 @@ func (k *KafkaQueue) Initialize(configuration util.Configuration, prefix string)
 func (k *KafkaQueue) initialize(hosts []string, topic string, saslTLS SASLTLSConfig) (err error) {
 	config := sarama.NewConfig()
 	config.Producer.RequiredAcks = sarama.WaitForLocal
+	config.Producer.MaxMessageBytes = MaxMessageBytes
 	config.Producer.Partitioner = sarama.NewHashPartitioner
 	config.Producer.Return.Successes = true
 	config.Producer.Return.Errors = true
@@ -67,7 +72,7 @@ func (k *KafkaQueue) initialize(hosts []string, topic string, saslTLS SASLTLSCon
 }
 
 func (k *KafkaQueue) SendMessage(key string, message proto.Message) (err error) {
-	if !k.allowsEvent(key, message) {
+	if !k.filter.ShouldPublish(key, message) {
 		return nil
 	}
 

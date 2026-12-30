@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 
 	"github.com/seaweedfs/seaweedfs/weed/topology"
@@ -31,20 +33,17 @@ const (
 	volumeGrowStepCount = 2
 )
 
-func (ms *MasterServer) DoAutomaticVolumeGrow(req *topology.VolumeGrowRequest) {
-	if ms.option.VolumeGrowthDisabled {
-		glog.V(1).Infof("automatic volume grow disabled")
-		return
-	}
+func (ms *MasterServer) DoAutomaticVolumeGrow(req *topology.VolumeGrowRequest) error {
 	glog.V(1).Infoln("starting automatic volume grow")
 	start := time.Now()
 	newVidLocations, err := ms.vg.AutomaticGrowByType(req.Option, ms.grpcDialOption, ms.Topo, req.Count)
 	glog.V(1).Infoln("finished automatic volume grow, cost ", time.Now().Sub(start))
 	if err != nil {
 		glog.V(1).Infof("automatic volume grow failed: %+v", err)
-		return
+		return err
 	}
 	ms.broadcastVolumeLocationsToClients(newVidLocations)
+	return nil
 }
 
 // periodicGrowCount decides how many volumes the periodic growth scan adds to
@@ -106,11 +105,27 @@ func (s writableDiskSeries) retain(layouts []*topology.VolumeLayoutCollection) {
 	}
 }
 
+// updateEcVolumeGauge exports current and drops the series of the collections
+// in previous that have no EC volume left.
+func updateEcVolumeGauge(previous, current map[string]topology.EcVolumeHealth) {
+	for collection, health := range current {
+		stats.MasterEcVolumes.WithLabelValues(collection, "healthy").Set(float64(health.Healthy))
+		stats.MasterEcVolumes.WithLabelValues(collection, "degraded").Set(float64(health.Degraded))
+		stats.MasterEcVolumes.WithLabelValues(collection, "insufficient").Set(float64(health.Insufficient))
+	}
+	for collection := range previous {
+		if _, found := current[collection]; !found {
+			stats.MasterEcVolumes.DeletePartialMatch(prometheus.Labels{"collection": collection})
+		}
+	}
+}
+
 func resetLeaderLayoutGauges(diskSeries writableDiskSeries) {
 	stats.MasterVolumeLayoutWritable.Reset()
 	stats.MasterVolumeLayoutCrowded.Reset()
 	stats.MasterUnderReplicatedVolumes.Reset()
 	stats.MasterWritableVolumesPerDisk.Reset()
+	stats.MasterEcVolumes.Reset()
 	clear(diskSeries)
 }
 
@@ -118,6 +133,7 @@ func (ms *MasterServer) ProcessGrowRequest() {
 	go func() {
 		ctx := context.Background()
 		diskSeries := make(writableDiskSeries)
+		var ecVolumes map[string]topology.EcVolumeHealth
 		firstRun := true
 		for {
 			if firstRun {
@@ -129,16 +145,23 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				resetLeaderLayoutGauges(diskSeries)
 				continue
 			}
+			// a new leader does not know all shards yet
+			if !ms.Topo.InWarmupWindow() {
+				current := ms.Topo.CountEcVolumeHealth()
+				updateEcVolumeGauge(ecVolumes, current)
+				ecVolumes = current
+			}
 			dcs := ms.Topo.ListDCAndRacks()
 			layouts := ms.Topo.ListVolumeLayoutCollections()
 			diskSeries.retain(layouts)
 			for _, vlc := range layouts {
 				var err error
 				vl := vlc.VolumeLayout
-				lastGrowCount := vl.GetLastGrowCount()
 				if vl.HasGrowRequest() {
 					continue
 				}
+				assigned := vl.TakeAssigned()
+				lastGrowCount := vl.GetLastGrowCount()
 				writable, crowded := vl.GetWritableVolumeCount()
 				vgr := vlc.ToVolumeGrowRequest()
 				underReplicated := vl.CountUnderReplicatedVolumes()
@@ -147,6 +170,9 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
 
+				if ms.option.VolumeGrowthDisabled || !assigned {
+					continue
+				}
 				growCount, mustGrow := periodicGrowCount(lastGrowCount, writable, crowded)
 				switch {
 				case mustGrow:
@@ -185,7 +211,13 @@ func (ms *MasterServer) ProcessGrowRequest() {
 			}
 
 			option := req.Option
-			vl := ms.Topo.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType)
+			vl, fenced := ms.Topo.GrowRequestLayout(option)
+			if fenced {
+				if vl != nil {
+					vl.DoneGrowRequest()
+				}
+				continue
+			}
 
 			if !ms.Topo.IsLeader() {
 				//discard buffered requests
@@ -652,7 +684,9 @@ func (ms *MasterServer) VolumeGrow(ctx context.Context, req *master_pb.VolumeGro
 		return nil, fmt.Errorf("only %d volumes left, not enough for %d", ms.Topo.AvailableSpaceFor(&volumeGrowOption), replicaCount)
 	}
 
-	ms.DoAutomaticVolumeGrow(&volumeGrowRequest)
+	if err := ms.DoAutomaticVolumeGrow(&volumeGrowRequest); err != nil {
+		return nil, err
+	}
 
 	return &master_pb.VolumeGrowResponse{
 		AvgFill:       float32(avgFill),

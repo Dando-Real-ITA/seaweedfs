@@ -53,6 +53,10 @@ type fakeFilerServer struct {
 	assignVolumeServer string
 	assignCount        int
 
+	// What GetFilerConfiguration answers; nil is a filer that reports nothing.
+	configuration    *filer_pb.GetFilerConfigurationResponse
+	configurationErr error
+
 	// Counters for assertions
 	createCalls int
 	updateCalls int
@@ -237,9 +241,12 @@ func (f *fakeFilerServer) AssignVolume(_ context.Context, _ *filer_pb.AssignVolu
 	}, nil
 }
 
-// GetFilerConfiguration reports no digest, as a filer that predates the
-// setting does, so uploads use the test process's digest mode.
+// GetFilerConfiguration reports no digest unless a test sets one, as a filer
+// that predates the setting does, so uploads use the test process's digest mode.
 func (f *fakeFilerServer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if f.configuration != nil || f.configurationErr != nil {
+		return f.configuration, f.configurationErr
+	}
 	return &filer_pb.GetFilerConfigurationResponse{}, nil
 }
 
@@ -423,7 +430,7 @@ func populateTable(t testing.TB, fs *fakeFilerServer, setup tableSetup) table.Me
 	// Write manifest files for each snapshot that has a ManifestList
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	for _, snap := range setup.Snapshots {
 		if snap.ManifestList == "" {
@@ -512,7 +519,7 @@ func writeCurrentSnapshotManifests(t *testing.T, fs *fakeFilerServer, setup tabl
 	}
 
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
-	version := meta.Version()
+	version := meta.FormatVersion()
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
 
@@ -648,7 +655,7 @@ func TestExpireSnapshotsKeepsTaggedSnapshot(t *testing.T) {
 			{SnapshotID: 3, TimestampMs: now + 2, ManifestList: "metadata/snap-3.avro"},
 		},
 		Refs: map[string]table.SnapshotRef{
-			"release": {SnapshotID: 1, SnapshotRefType: table.TagRef},
+			"release": {SnapshotID: 1, Type: table.TagRef},
 		},
 	}
 	populateTable(t, fs, setup)
@@ -724,7 +731,7 @@ func TestExpireSnapshotsHonorsBranchRetention(t *testing.T) {
 			{SnapshotID: 4, TimestampMs: now + 3*stepMs, ManifestList: "metadata/snap-4.avro", SequenceNumber: 4},
 		},
 		Refs: map[string]table.SnapshotRef{
-			"audit": {SnapshotID: 3, SnapshotRefType: table.BranchRef, MinSnapshotsToKeep: &minKeep},
+			"audit": {SnapshotID: 3, Type: table.BranchRef, MinSnapshotsToKeep: &minKeep},
 		},
 		Age: 5 * time.Hour,
 	}
@@ -767,7 +774,7 @@ func TestExpireSnapshotsHonorsBranchMaxSnapshotAge(t *testing.T) {
 			{SnapshotID: 4, TimestampMs: now + 3*stepMs, ManifestList: "metadata/snap-4.avro", SequenceNumber: 4},
 		},
 		Refs: map[string]table.SnapshotRef{
-			"audit": {SnapshotID: 3, SnapshotRefType: table.BranchRef, MaxSnapshotAgeMs: &maxAgeMs},
+			"audit": {SnapshotID: 3, Type: table.BranchRef, MaxSnapshotAgeMs: &maxAgeMs},
 		},
 		Age: 5 * time.Hour,
 	}
@@ -837,7 +844,7 @@ func TestExpireSnapshotsRejectsPlanWhenARefAppears(t *testing.T) {
 	// re-reading it, which is the window the guard closes.
 	tagged := setup
 	tagged.Refs = map[string]table.SnapshotRef{
-		"release": {SnapshotID: 1, SnapshotRefType: table.TagRef},
+		"release": {SnapshotID: 1, Type: table.TagRef},
 	}
 	lookups := 0
 	fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
@@ -869,6 +876,276 @@ func TestExpireSnapshotsRejectsPlanWhenARefAppears(t *testing.T) {
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata")
 	if fs.getEntry(metaDir, "snap-1.avro") == nil {
 		t.Error("the newly tagged snapshot's manifest list was deleted")
+	}
+}
+
+// A branch snapshot added between planning and commit reuses a manifest of a
+// snapshot the plan expires. Neither the head nor the expired snapshots' refs
+// change, so only a check of the snapshot set keeps its files.
+func TestExpireSnapshotsRejectsPlanWhenASnapshotAppears(t *testing.T) {
+	fs, client := startFakeFiler(t)
+
+	now := time.Now().Add(-30 * time.Second).UnixMilli()
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: now, ManifestList: "metadata/snap-1.avro"},
+			{SnapshotID: 2, TimestampMs: now + 1, ManifestList: "metadata/snap-2.avro"},
+			{SnapshotID: 3, TimestampMs: now + 2, ManifestList: "metadata/snap-3.avro"},
+		},
+		Age: 200 * time.Hour,
+	}
+	populateTable(t, fs, setup)
+
+	updated := setup
+	updated.Snapshots = []table.Snapshot{
+		setup.Snapshots[0],
+		setup.Snapshots[1],
+		{SnapshotID: 4, TimestampMs: now + 2, ManifestList: "metadata/snap-4.avro"},
+		setup.Snapshots[2],
+	}
+	updated.Refs = map[string]table.SnapshotRef{
+		"audit": {SnapshotID: 4, Type: table.BranchRef},
+	}
+	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata")
+	lookups := 0
+	fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name != setup.TableName {
+			return
+		}
+		lookups++
+		if lookups == 2 {
+			populateTable(t, f, updated)
+			reused := f.getEntry(metaDir, "snap-1.avro")
+			f.putEntry(metaDir, "snap-4.avro", &filer_pb.Entry{
+				Name:       "snap-4.avro",
+				Attributes: reused.Attributes,
+				Content:    reused.Content,
+			})
+		}
+	}
+
+	handler := NewHandler(nil)
+	config := Config{
+		SnapshotRetentionMs: hoursToMs(0),
+		MaxSnapshotsToKeep:  1,
+		MaxCommitRetries:    1,
+		Operations:          "expire_snapshots",
+	}
+
+	_, _, err := handler.expireSnapshots(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+	if !errors.Is(err, errStalePlan) {
+		t.Fatalf("expireSnapshots() error = %v, want errStalePlan", err)
+	}
+
+	if fs.getEntry(metaDir, "manifest-1.avro") == nil {
+		t.Error("the manifest the new snapshot reuses was deleted")
+	}
+	dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "data")
+	if fs.getEntry(dataDir, "snap-1-data.parquet") == nil {
+		t.Error("the data file the new snapshot references was deleted")
+	}
+}
+
+func TestExpireSnapshotsRejectsPlanWhenAManifestListChanges(t *testing.T) {
+	fs, client := startFakeFiler(t)
+
+	now := time.Now().Add(-30 * time.Second).UnixMilli()
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: now, ManifestList: "metadata/snap-1.avro"},
+			{SnapshotID: 2, TimestampMs: now + 1, ManifestList: "metadata/snap-2.avro"},
+			{SnapshotID: 3, TimestampMs: now + 2, ManifestList: "metadata/snap-3.avro"},
+		},
+		Age: 200 * time.Hour,
+	}
+	populateTable(t, fs, setup)
+
+	updated := setup
+	updated.Snapshots = []table.Snapshot{
+		setup.Snapshots[0],
+		setup.Snapshots[1],
+		{SnapshotID: 3, TimestampMs: now + 2, ManifestList: "metadata/snap-4.avro"},
+	}
+	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "metadata")
+	lookups := 0
+	fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+		if req.Name != setup.TableName {
+			return
+		}
+		lookups++
+		if lookups == 2 {
+			populateTable(t, f, updated)
+			reused := f.getEntry(metaDir, "snap-1.avro")
+			f.putEntry(metaDir, "snap-4.avro", &filer_pb.Entry{
+				Name:       "snap-4.avro",
+				Attributes: reused.Attributes,
+				Content:    reused.Content,
+			})
+		}
+	}
+
+	config := Config{SnapshotRetentionMs: hoursToMs(0), MaxSnapshotsToKeep: 1, MaxCommitRetries: 1, Operations: "expire_snapshots"}
+	_, _, err := NewHandler(nil).expireSnapshots(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+	if !errors.Is(err, errStalePlan) {
+		t.Fatalf("expireSnapshots() error = %v, want errStalePlan", err)
+	}
+	if fs.getEntry(metaDir, "manifest-1.avro") == nil {
+		t.Error("the manifest the changed manifest list reuses was deleted")
+	}
+	dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "data")
+	if fs.getEntry(dataDir, "snap-1-data.parquet") == nil {
+		t.Error("the data file the changed manifest list references was deleted")
+	}
+}
+
+func TestExpireSnapshotsDeletesOnlyForTheCommittedRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		change   string
+		wantErr  error
+		wantKept bool
+	}{
+		{change: "none"},
+		{change: "registered again before the commit", wantErr: errStalePlan, wantKept: true},
+		{change: "registered again after the commit", wantKept: true},
+		{change: "dropped after the commit", wantKept: true},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			now := time.Now().Add(-10 * time.Second).UnixMilli()
+			setup := tableSetup{
+				BucketName: "test-bucket",
+				Namespace:  "analytics",
+				TableName:  "events",
+				Snapshots: []table.Snapshot{
+					{SnapshotID: 1, TimestampMs: now, ManifestList: "metadata/snap-1.avro"},
+					{SnapshotID: 2, TimestampMs: now + 1, ManifestList: "metadata/snap-2.avro"},
+				},
+			}
+			populateTable(t, fs, setup)
+			nsPath := path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace)
+			setCreatedAt := func(f *fakeFilerServer, createdAt string) { setRecordCreatedAt(t, f, setup, createdAt) }
+			setCreatedAt(fs, "2026-01-01T00:00:00Z")
+
+			var committed bool
+			fs.beforeUpdate = func(_ *fakeFilerServer, req *filer_pb.UpdateEntryRequest) error {
+				committed = req.Entry.Name == setup.TableName
+				return nil
+			}
+			lookups, changed := 0, false
+			fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+				if req.Name != setup.TableName || changed {
+					return
+				}
+				lookups++
+				switch {
+				case tc.change == "registered again before the commit" && lookups == 2,
+					tc.change == "registered again after the commit" && committed:
+					changed = true
+					setCreatedAt(f, "2026-02-01T00:00:00Z")
+				case tc.change == "dropped after the commit" && committed:
+					changed = true
+					f.mu.Lock()
+					delete(f.entries[nsPath], setup.TableName)
+					f.mu.Unlock()
+				}
+			}
+
+			config := Config{SnapshotRetentionMs: hoursToMs(0), MaxSnapshotsToKeep: 1, MaxCommitRetries: 1, Operations: "expire_snapshots"}
+			_, _, err := NewHandler(nil).expireSnapshots(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || committed {
+					t.Fatalf("expireSnapshots() error = %v, committed = %v, want %v and no commit", err, committed, tc.wantErr)
+				}
+			} else if err != nil || !committed {
+				t.Fatalf("expireSnapshots() error = %v, committed = %v", err, committed)
+			}
+			dataDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.dataPath(), "data")
+			if kept := fs.getEntry(dataDir, "snap-1-data.parquet") != nil; kept != tc.wantKept {
+				t.Errorf("expired snapshot's data file kept = %v, want %v", kept, tc.wantKept)
+			}
+		})
+	}
+}
+
+// setRecordCreatedAt makes the table record of setup another registration.
+func setRecordCreatedAt(t *testing.T, f *fakeFilerServer, setup tableSetup, createdAt string) {
+	t.Helper()
+	nsPath := path.Join(s3tables.TablesPath, setup.BucketName, setup.Namespace)
+	entry := proto.Clone(f.getEntry(nsPath, setup.TableName)).(*filer_pb.Entry)
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal(entry.Extended[s3tables.ExtendedKeyMetadata], &record); err != nil {
+		t.Fatal(err)
+	}
+	record["createdAt"] = json.RawMessage(`"` + createdAt + `"`)
+	xattr, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Extended[s3tables.ExtendedKeyMetadata] = xattr
+	f.putEntry(nsPath, setup.TableName, entry)
+}
+
+// Compaction and a manifest rewrite planned for one registration do not commit
+// to a table registered again before the commit.
+func TestMaintenanceCommitsOnlyToThePlannedRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		populate func(t *testing.T, fs *fakeFilerServer) tableSetup
+		run      func(client filer_pb.SeaweedFilerClient, setup tableSetup) error
+	}{
+		{
+			name: "compact",
+			populate: func(t *testing.T, fs *fakeFilerServer) tableSetup {
+				setup := tableSetup{BucketName: "tb", Namespace: "ns", TableName: "tbl"}
+				populateBoundedTable(t, fs, setup, []boundedFile{
+					{Name: "a.parquet", IDs: []int64{1, 2}, Lower: 1, Upper: 2},
+					{Name: "b.parquet", IDs: []int64{3, 4}, Lower: 3, Upper: 4},
+				})
+				return setup
+			},
+			run: func(client filer_pb.SeaweedFilerClient, setup tableSetup) error {
+				config := Config{TargetFileSizeBytes: 256 * 1024 * 1024, MinInputFiles: 2, MaxCommitRetries: 1}
+				_, _, err := NewHandler(nil).compactDataFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config, nil)
+				return err
+			},
+		},
+		{
+			name:     "rewrite_manifests",
+			populate: populateSmallManifests,
+			run: func(client filer_pb.SeaweedFilerClient, setup tableSetup) error {
+				config := Config{MinInputFiles: 3, MaxCommitRetries: 1}
+				_, _, err := NewHandler(nil).rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, client := startFakeFiler(t)
+			setup := tc.populate(t, fs)
+			var committed bool
+			fs.beforeUpdate = func(_ *fakeFilerServer, req *filer_pb.UpdateEntryRequest) error {
+				committed = committed || req.Entry.Name == setup.TableName
+				return nil
+			}
+			lookups := 0
+			fs.beforeLookup = func(f *fakeFilerServer, req *filer_pb.LookupDirectoryEntryRequest) {
+				if req.Name != setup.TableName {
+					return
+				}
+				if lookups++; lookups == 2 {
+					setRecordCreatedAt(t, f, setup, "2026-02-01T00:00:00Z")
+				}
+			}
+			if err := tc.run(client, setup); !errors.Is(err, errStalePlan) || committed {
+				t.Fatalf("error = %v, committed = %v, want errStalePlan and no commit", err, committed)
+			}
+		})
 	}
 }
 
@@ -1274,7 +1551,7 @@ func populateSmallManifests(t *testing.T, fs *fakeFilerServer) tableSetup {
 	meta := populateTable(t, fs, setup)
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	// Build 5 small manifests and write them + a manifest list pointing to all of them
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
@@ -1731,7 +2008,7 @@ func TestDetectSchedulesCompactionWithDeleteManifestPresent(t *testing.T) {
 	}
 
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
-	version := meta.Version()
+	version := meta.FormatVersion()
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
 
@@ -1764,14 +2041,14 @@ func TestDetectSchedulesCompactionWithDeleteManifestPresent(t *testing.T) {
 		Content: dataManifestBuf.Bytes(),
 	})
 
-	deleteManifest := iceberg.NewManifestFile(
+	deleteManifest := iceberg.NewManifestBuilder(
 		version,
 		path.Join("metadata", "detect-delete-manifest.avro"),
 		0,
 		int32(spec.ID()),
 		currentSnap.SnapshotID,
 	).Content(iceberg.ManifestContentDeletes).
-		SequenceNum(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
+		SequenceNumber(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
 		DeletedFiles(1).
 		DeletedRows(1).
 		Build()
@@ -2221,7 +2498,7 @@ func TestPersistPlanningIndexUsesMetadataXattrCASGuard(t *testing.T) {
 		return nil
 	}
 
-	err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), &planningIndex{
+	err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", &planningIndex{
 		SnapshotID:   1,
 		ManifestList: "metadata/snap-1.avro",
 		UpdatedAtMs:  time.Now().UnixMilli(),
@@ -2276,14 +2553,14 @@ func TestPersistPlanningIndexRetryKeepsTheNewerSection(t *testing.T) {
 		}
 		return state.PlanningIndex
 	}
-	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("older")); err != nil {
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", plan("older")); err != nil {
 		t.Fatalf("seed planning index: %v", err)
 	}
 
 	fs.beforeUpdate = func(_ *fakeFilerServer, _ *filer_pb.UpdateEntryRequest) error {
-		return persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("newer"))
+		return persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", plan("newer"))
 	}
-	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("")); err != nil {
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), "", plan("")); err != nil {
 		t.Fatalf("persistPlanningIndex: %v", err)
 	}
 	got := stored()
@@ -2292,6 +2569,43 @@ func TestPersistPlanningIndexRetryKeepsTheNewerSection(t *testing.T) {
 	}
 	if got.RewriteManifests == nil {
 		t.Fatal("the retried plan's own section was not written")
+	}
+}
+
+// A commit that lands while a table is planned may keep the snapshot and still
+// change the answer, as a schema change does. The plan is not stored over it.
+func TestPlanningIndexOfAnOlderRecordIsNotStored(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: "metadata/snap-1.avro", SequenceNumber: 1},
+		},
+	}
+	populateTable(t, fs, setup)
+	stored := func() *planningIndex {
+		state, err := loadCurrentMetadata(context.Background(), client, setup.BucketName, setup.tablePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.PlanningIndex
+	}
+	config := normalizeDetectionConfig(Config{Operations: "compact"})
+	fs.beforeUpdate = func(_ *fakeFilerServer, _ *filer_pb.UpdateEntryRequest) error {
+		return NewHandler(nil).commitWithRetry(context.Background(), client, setup.BucketName, setup.tablePath(), "v1.metadata.json", Config{MaxCommitRetries: 1},
+			func(_ table.Metadata, builder *table.MetadataBuilder) error {
+				return builder.SetProperties(iceberg.Properties{"changed": "true"})
+			})
+	}
+	detectsMaintenance(t, client, config)
+	if index := stored(); index != nil {
+		t.Errorf("stored a plan of the record before the commit: %+v", index)
+	}
+	detectsMaintenance(t, client, config)
+	if stored() == nil {
+		t.Error("the plan of the current record was not stored")
 	}
 }
 
@@ -2315,7 +2629,7 @@ func TestDetectDoesNotScheduleManifestRewriteFromDeleteManifestsOnly(t *testing.
 	}
 
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
-	version := meta.Version()
+	version := meta.FormatVersion()
 	schema := meta.CurrentSchema()
 	spec := meta.PartitionSpec()
 
@@ -2348,14 +2662,14 @@ func TestDetectDoesNotScheduleManifestRewriteFromDeleteManifestsOnly(t *testing.
 
 	manifests := []iceberg.ManifestFile{dataManifest}
 	for i := 0; i < 4; i++ {
-		deleteManifest := iceberg.NewManifestFile(
+		deleteManifest := iceberg.NewManifestBuilder(
 			version,
 			path.Join("metadata", fmt.Sprintf("detect-delete-%d.avro", i)),
 			0,
 			int32(spec.ID()),
 			currentSnap.SnapshotID,
 		).Content(iceberg.ManifestContentDeletes).
-			SequenceNum(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
+			SequenceNumber(currentSnap.SequenceNumber, currentSnap.SequenceNumber).
 			DeletedFiles(1).
 			DeletedRows(1).
 			Build()
@@ -2807,7 +3121,7 @@ func populateTableWithDeleteFilesAndSortOrder(
 	metaDir := path.Join(tableFilerPath, "metadata")
 	dataDir := path.Join(tableFilerPath, "data")
 
-	version := meta.Version()
+	version := meta.FormatVersion()
 
 	// Write data files
 	var dataManifestEntries []iceberg.ManifestEntry
@@ -3065,7 +3379,7 @@ func rewriteDeleteManifestsAsMixed(
 	}
 
 	spec := *iceberg.UnpartitionedSpec
-	version := state.Metadata.Version()
+	version := state.Metadata.FormatVersion()
 	metaDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath(), "metadata")
 	manifestName := "mixed-delete-manifest-1.avro"
 	manifestPath := path.Join("metadata", manifestName)
@@ -4621,7 +4935,7 @@ func TestRemoveOrphansKeepsPercentEscapedReferences(t *testing.T) {
 	var manifestBuf bytes.Buffer
 	if _, err := iceberg.WriteManifest(
 		setup.fileRef("metadata", "manifest-1.avro"), &manifestBuf,
-		meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+		meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 	); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -4753,7 +5067,7 @@ func TestExpireSnapshotsDeletesEscapedReferenceAtExistingKey(t *testing.T) {
 	var manifestBuf bytes.Buffer
 	if _, err := iceberg.WriteManifest(
 		setup.fileRef("metadata", "manifest-1.avro"), &manifestBuf,
-		meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+		meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 	); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -4828,7 +5142,7 @@ func TestExpireSnapshotsDeletesLiteralPercentKey(t *testing.T) {
 	var manifestBuf bytes.Buffer
 	if _, err := iceberg.WriteManifest(
 		setup.fileRef("metadata", "manifest-1.avro"), &manifestBuf,
-		meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+		meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 		[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 	); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -4903,7 +5217,7 @@ func TestExpireSnapshotsKeepsDoublyEscapedKeptReference(t *testing.T) {
 		var manifestBuf bytes.Buffer
 		if _, err := iceberg.WriteManifest(
 			setup.fileRef("metadata", fileName), &manifestBuf,
-			meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+			meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 			[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 		); err != nil {
 			t.Fatalf("write manifest: %v", err)
@@ -4978,7 +5292,7 @@ func TestExpireSnapshotsKeepsDecodedParentReference(t *testing.T) {
 		var manifestBuf bytes.Buffer
 		if _, err := iceberg.WriteManifest(
 			setup.fileRef("metadata", fileName), &manifestBuf,
-			meta.Version(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
+			meta.FormatVersion(), meta.PartitionSpec(), meta.CurrentSchema(), snapID,
 			[]iceberg.ManifestEntry{iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, nil, nil, dfBuilder.Build())},
 		); err != nil {
 			t.Fatalf("write manifest: %v", err)

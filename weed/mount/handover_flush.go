@@ -69,7 +69,7 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 	wfs.fhMap.RLock()
 	handles := make([]openHandle, 0, len(wfs.fhMap.inode2fh))
 	for _, fh := range wfs.fhMap.inode2fh {
-		handles = append(handles, openHandle{fh, fh.asyncFlushPending})
+		handles = append(handles, openHandle{fh, fh.asyncFlushPending.Load()})
 	}
 	wfs.fhMap.RUnlock()
 
@@ -139,7 +139,7 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 func (wfs *WFS) hasUnflushedState(fh *FileHandle) bool {
 	lock := wfs.fhLockTable.AcquireLock("FlushForHandover", fh.fh, util.SharedLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	return fh.sseStage != nil || fh.sseWriteErr != 0 || fh.dirtyMetadata || fh.dirtyContent || fh.dirtyPages.HasPendingUploads()
+	return fh.sseStage != nil || fh.sseWriteErr != 0 || fh.dirtyMetadata.Load() || fh.dirtyContent || fh.dirtyPages.HasPendingUploads()
 }
 
 // isOpen reports whether fh is still the handle of its inode with an open left.

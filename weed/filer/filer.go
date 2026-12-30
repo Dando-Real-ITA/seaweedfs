@@ -1,10 +1,12 @@
 package filer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -61,10 +63,19 @@ const defaultMetaLogCollection = "_meta"
 type Filer struct {
 	UniqueFilerId       int32
 	UniqueFilerEpoch    int32
+	inodes              util.InodeRun
 	Store               VirtualFilerStore
 	MasterClient        *wdclient.MasterClient
 	FileIdDeletionQueue *util.UnboundedQueue
 	GrpcDialOption      grpc.DialOption
+	// FindBucketOwner returns the filer that owns the bucket of a path, or empty,
+	// and whether this filer has its lease.
+	FindBucketOwner func(util.FullPath) (owner pb.ServerAddress, leased bool)
+
+	// HoldDeletions takes over the deletion of chunks that a bucket had, and
+	// calls DeleteFileIds once no filer can list them any more. False leaves
+	// them to the caller.
+	HoldDeletions func(bucket string, fsync bool, fileIds []string) bool
 	// PeerContext supplies fresh per-call authentication for filer-owned RPCs.
 	// Set it before bootstrap or peer aggregation starts.
 	PeerContext func(context.Context) context.Context
@@ -93,6 +104,7 @@ type Filer struct {
 	BuildGuardedRemoteClient      RemoteStorageClientBuilder
 	AllowUntrustedRemoteEndpoints bool
 	DisableRemoteLazyFetch        bool // nothing is imported from a remote on access: no stat on a lookup that misses, no lazy listing
+	SkipEmptyMembershipConfirm    bool // the leader's first empty peer list is final: this filer is the only member its cluster can have yet
 	webhooks                      managedWebhooks
 	lazyFetchGroup                singleflight.Group
 	lazyListGroup                 singleflight.Group
@@ -106,8 +118,10 @@ type Filer struct {
 	manifestRetryQueue            *DeletionRetryQueue
 	persistedLogCache             *persistedLogCache
 	metaLogInflight               metaLogInflight
+	metaLogClock                  keptMetaLogClock
 	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
+	replayedDeletes               replayedDeletes
 	// EntryLockTable serializes mutations per entry path. The filer server
 	// holds it across local read-modify-write mutations and the meta
 	// aggregator across a replayed peer change's check-and-apply, so the two
@@ -338,7 +352,7 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			if peerTsNs == 0 {
 				peerTsNs = entry.Attr.Mtime.UnixNano()
 			}
-			return f.applyTraversedEntry(ctx, entry, peerTsNs)
+			return f.applyTraversedEntry(ctx, pb.ServerAddress(earliestNode.Address), entry, peerTsNs)
 		})
 	})
 
@@ -361,6 +375,8 @@ func (f *Filer) AggregateFromPeers(self pb.ServerAddress, existingNodes []*maste
 	// The ring starts empty while peer history sits on disk: mark the pre-startFrom
 	// range evicted so a cursor there reads disk, not the ring's earliest entry.
 	f.MetaAggregator.MetaLogBuffer.MarkEvictedThrough(startFrom.UnixNano())
+	f.keepMetaLogClock(LogFlushInterval)
+	go f.loopKeepMetaLogClock()
 	f.MasterClient.SetOnPeerUpdateFn(func(update *master_pb.ClusterNodeUpdate, startFrom time.Time) {
 		if update.NodeType != cluster.FilerType {
 			return
@@ -406,7 +422,8 @@ const peerLookupTimeout = 10 * time.Second
 // re-polled: a freshly elected leader may not yet have the filers' reconnects,
 // so an immediate empty answer can just mean membership has not migrated yet.
 // It must stay below the health window a fresh filer gets to start serving
-// (weed mini allows 6s) — a filerless cluster pays the whole window per start.
+// (weed mini allows 6s) — a filerless cluster pays the whole window per start,
+// unless the filer is the only member its cluster can have yet.
 const leaderSettleTimeout = 3 * time.Second
 const leaderSettleInterval = time.Second
 
@@ -439,7 +456,10 @@ func (f *Filer) ListExistingPeerUpdates(ctx context.Context) (existingNodes []*m
 		}
 	}
 	if leader != "" {
-		settleDeadline := time.Now().Add(leaderSettleTimeout)
+		settleDeadline := time.Now()
+		if !f.SkipEmptyMembershipConfirm {
+			settleDeadline = settleDeadline.Add(leaderSettleTimeout)
+		}
 		for {
 			lookupCtx, cancel := context.WithTimeout(ctx, peerLookupTimeout)
 			nodes, listErr := cluster.ListExistingPeerUpdates(lookupCtx, leader, f.masterGrpcDialOption(), f.MasterClient.FilerGroup, cluster.FilerType)
@@ -498,6 +518,8 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 
 	isFresh = f.setOrLoadFilerStoreSignature(store)
 	f.replayUnflushedMetaLog()
+	f.restoreMetaLogClock()
+	f.keepMetaLogClock(LogFlushInterval) // before anything can be stamped
 
 	// Recover deletions that were pending when a previous process died, and keep
 	// the durable ledger snapshotted while running (see filer_deletion_persist.go).
@@ -507,6 +529,38 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	f.startDeletionLedgerSnapshotter()
 
 	return isFresh
+}
+
+// localStores keep their data in this filer's own files, so that no other filer
+// can start on the same one.
+var localStores = []string{"leveldb", "leveldb2", "leveldb3", "rocksdb", "sqlite"}
+
+// storeSignatureSettleTime is how long a filer that starts on an empty store
+// waits before it reads the store's id again. Every id is written by a filer that
+// looked for one before the first was there, so by then the last one is.
+const storeSignatureSettleTime = time.Second
+
+// settleFilerStoreSignature makes filers that start together on one empty store
+// use one id. Those that find none each write their own, and only the last one
+// stays. A filer that went on with another would take its peers for filers with
+// a store of their own, and replay their changes into the store it shares with
+// them. A store with entries got its id before them, and is not waited for.
+func (f *Filer) settleFilerStoreSignature(store FilerStore, isFresh bool) {
+	if slices.Contains(localStores, store.GetName()) {
+		return
+	}
+	if !isFresh {
+		inUse := false
+		_, err := f.Store.ListDirectoryEntries(context.Background(), "/", "", false, 1, func(*Entry) (bool, error) {
+			inUse = true
+			return false, nil
+		})
+		if err == nil && inUse {
+			return
+		}
+	}
+	time.Sleep(storeSignatureSettleTime)
+	f.setOrLoadFilerStoreSignature(store)
 }
 
 func (f *Filer) setOrLoadFilerStoreSignature(store FilerStore) (isFresh bool) {
@@ -561,6 +615,14 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 	return ok && fsw.transactionCovers(paths...)
 }
 
+// HasTransaction reports whether the store began a transaction for ctx, which is
+// from BeginTransaction. A store without transactions keeps what is written under
+// ctx, also when that is rolled back.
+func (f *Filer) HasTransaction(ctx context.Context) bool {
+	begun, _ := ctx.Value(transactionBegunKey{}).(bool)
+	return begun
+}
+
 // RefusesConflictingCommits reports whether a store transaction begun under ctx
 // that reads the entry at path and writes it is refused when another writer
 // commits that entry meanwhile: the default store holds the entry and says
@@ -576,6 +638,58 @@ func (f *Filer) RefusesConflictingCommits(ctx context.Context, path util.FullPat
 func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
 	return !ok || fsw.defaultStoreHoldsTree(path)
+}
+
+// CountLinkName counts entry's name once more among its file's names, where
+// a rename could not delete it after storing the moved name.
+func (f *Filer) CountLinkName(ctx context.Context, entry *Entry) error {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok {
+		return nil
+	}
+	return fsw.CountLinkName(ctx, entry)
+}
+
+// CanAddLink reports whether a name at path would share the record of the file
+// hardLinkId names, and not start another one for a file in another bucket.
+// isFirst tells that no other name is known to the caller.
+func (f *Filer) CanAddLink(ctx context.Context, path util.FullPath, hardLinkId HardLinkId, isFirst bool) (bool, error) {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	if !ok {
+		return true, nil
+	}
+	if scoped, ok := fsw.defaultStore.(BucketLinkStore); !ok || !scoped.KeepsLinksInBucket() {
+		return true, nil
+	}
+	_, err := fsw.KvGet(WithKvPath(ctx, path), hardLinkId)
+	if !errors.Is(err, ErrKvNotFound) {
+		return err == nil, err
+	}
+	if owner, _ := f.BucketOwner(path); owner != "" { // the file may be with another filer
+		return isFirst, nil
+	}
+	if _, err = fsw.KvGet(ctx, hardLinkId); errors.Is(err, ErrKvNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
+// LinkBucket returns the bucket that has the record of a hard link, empty when
+// the store keeps it in none.
+func (f *Filer) LinkBucket(ctx context.Context, hardLinkId HardLinkId) (string, error) {
+	if fsw, ok := f.Store.(*FilerStoreWrapper); ok {
+		if scoped, ok := fsw.defaultStore.(BucketLinkStore); ok {
+			return scoped.LinkBucket(ctx, hardLinkId)
+		}
+	}
+	return "", nil
+}
+
+// ListsInNameOrder reports whether the store serving dir lists its children
+// in ascending name order.
+func (f *Filer) ListsInNameOrder(dir util.FullPath) bool {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return ok && fsw.listsInNameOrder(dir)
 }
 
 // OverwritesAtOnce reports whether an entry inserted at path replaces what is
@@ -694,7 +808,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	// On abort, release the stamp this call made — one the entry already
 	// carried is a concurrent mutation's and stays for its own event.
 	defer func() {
-		if !emitted && stamped {
+		if !emitted && stamped && ctx.Value(failedStampKeptKey{}) == nil {
 			f.releaseEntryCommitTsNs(entry.CommitTsNs)
 		}
 	}()
@@ -763,6 +877,10 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 					}
 				}
 			}
+		}
+		// a replicated entry keeps the TTL its source gave it
+		if !isFromOtherCluster {
+			entry.countTtlFromWrite(oldEntry)
 		}
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s: old entry: %v", entry.FullPath, oldEntry.Name())
 		f.stampEntryCommitTsNs(entry)
@@ -865,6 +983,13 @@ func (f *Filer) lockDirectoryCreate(ctx context.Context, p util.FullPath) (unloc
 	return sync.OnceFunc(func() { f.directoryCreateLock.ReleaseLock(p, lock) })
 }
 
+// EnsureParentDirectories creates the directories missing above entry.
+func (f *Filer) EnsureParentDirectories(ctx context.Context, entry *Entry, isFromOtherCluster bool) error {
+	ctx = f.syncWriteContext(ctx, entry.FullPath)
+	dirParts := strings.Split(string(entry.FullPath), "/")
+	return f.ensureParentDirectoryEntry(ctx, entry, dirParts, len(dirParts)-1, isFromOtherCluster)
+}
+
 func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, dirParts []string, level int, isFromOtherCluster bool) (err error) {
 
 	if level == 0 {
@@ -950,18 +1075,33 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		f.stampEntryCommitTsNs(dirEntry)
 		mkdirErr := f.Store.InsertEntry(ctx, dirEntry)
 		unlock()
-		if mkdirErr != nil {
-			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
+		made := mkdirErr == nil
+		if !made {
+			fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath))
+			// the row can be this write's own, stored before it failed
+			made = fEntry != nil && fEntry.CommitTsNs == dirEntry.CommitTsNs
+			if !made {
+				f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+			}
+			if err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
 				return fmt.Errorf("mkdir %s: %w", dirPath, mkdirErr)
 			}
-		} else if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
-			f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
-		} else if !recordCreatedParent(ctx, dirEntry) {
-			// No event adopts this stamp: a suppressing caller covers only its
-			// own entry, unless it collects the parents created on the way.
-			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+		}
+		// a directory another writer made is announced by that writer
+		if made {
+			if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
+				f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
+			} else if !recordCreatedParent(ctx, dirEntry) {
+				// No event adopts this stamp: a suppressing caller covers only its
+				// own entry, unless it collects the parents created on the way.
+				f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+			}
+		}
+		if !f.TransactionCovers(ctx, dirEntry.FullPath) {
+			// Its parent was looked up before this directory was stored, so
+			// another filer can have found that one empty and deleted it.
+			return f.ensureParentDirectoryEntry(ctx, entry, dirParts, level-1, isFromOtherCluster)
 		}
 
 	} else if !dirEntry.IsDirectory() {
@@ -1013,6 +1153,10 @@ func (f *Filer) DirectoryAttributes(ctx context.Context, dirPath util.FullPath) 
 	}
 	if entry == nil {
 		return attrs, filer_pb.ErrNotFound
+	}
+	// A file has no children either, so it must not pass for an empty folder.
+	if !entry.IsDirectory() {
+		return attrs, fmt.Errorf("%s is not a directory", dirPath)
 	}
 	return empty_folder_cleanup.DirectoryAttributes{
 		Mode:       entry.Mode & restorableModeBits,
@@ -1102,12 +1246,7 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if oldEntry != nil {
 		entry.Attr.Crtime = oldEntry.Attr.Crtime
-		if oldEntry.Attr.Inode != 0 {
-			// Object identity must not change on in-place updates.
-			entry.Attr.Inode = oldEntry.Attr.Inode
-		} else {
-			f.ensureEntryInode(entry)
-		}
+		f.inheritInode(oldEntry, entry)
 		// A type conflict is reported through the sentinel, and callers act on it -
 		// an S3 write of a key other keys are nested under retries as a prefix object -
 		// so it is the caller's outcome that decides whether anything went wrong.
@@ -1126,7 +1265,7 @@ func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 		// Replicated updates carry the writer's authoritative stamp.
 		if !isFromOtherCluster && oldEntry.Remote != nil && entry.Remote != nil &&
 			oldEntry.Remote.LastLocalSyncTsNs == entry.Remote.LastLocalSyncTsNs &&
-			!chunksEqual(oldEntry.Chunks, entry.Chunks) {
+			(!chunksEqual(oldEntry.Chunks, entry.Chunks) || !bytes.Equal(oldEntry.Content, entry.Content)) {
 			entry.Remote = proto.Clone(entry.Remote).(*filer_pb.RemoteEntry)
 			entry.Remote.LastLocalSyncTsNs = 0
 		}
@@ -1201,6 +1340,10 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 	// A directory is deleted here one row at a time, which would strand whatever is
 	// under it, so a TTL an older build left on one is not acted on.
 	if entry != nil && entry.TtlSec > 0 && !entry.IsDirectory() {
+		if IsReplicaRead(ctx) && listingExpired(entry) {
+			// A replica may lag: decide the delete on the primary's entry.
+			return f.findEntry(WithPrimaryRead(ctx), p)
+		}
 		if entry.IsExpireS3Enabled() {
 			if entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning() {
 				// Its remote delete and event would outlive a refused commit, so a
@@ -1296,15 +1439,18 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 
 	// Delete expired entries after iteration completes to avoid DB connection deadlock
 	if len(expiredEntries) > 0 {
+		// A replica may lag: each delete is decided on the primary's entry.
+		primaryCtx := WithPrimaryRead(ctx)
 		for _, entry := range expiredEntries {
-			if delErr := f.deleteExpiredEntry(ctx, entry.FullPath); delErr != nil {
+			if delErr := f.deleteExpiredEntry(primaryCtx, entry.FullPath); delErr != nil {
 				glog.ErrorfCtx(ctx, "doListDirectoryEntries delete expired %s failed: %v", entry.FullPath, delErr)
 			}
 		}
 
 		// After expiring entries, the directory might be empty.
 		// Attempt to clean it up and any empty parent directories.
-		if !hasValidEntries && p != "/" && startFileName == "" {
+		// A replica page says nothing about the directory being empty.
+		if !hasValidEntries && p != "/" && startFileName == "" && !f.ReadsReplicas(ctx, p+"/") {
 			stopAtPath := util.FullPath(f.DirBucketsPath)
 			f.DeleteEmptyParentDirectories(ctx, p, stopAtPath)
 		}
@@ -1383,7 +1529,11 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 		if dirEntry.IsDirectoryKeyObject() {
 			return
 		}
-		if delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil); delErr == nil {
+		delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil)
+		if delErr == nil {
+			delErr = f.keepFolderWrittenTo(ctx, dirEntry, false)
+		}
+		if delErr == nil {
 			// Successfully deleted, continue checking upwards
 			f.DeleteEmptyParentDirectories(ctx, util.FullPath(parentDir), stopAtPath)
 		} else {
@@ -1423,6 +1573,7 @@ func (f *Filer) Shutdown() {
 	// applies those old events over newer local state.
 	if f.MetaAggregator != nil {
 		f.MetaAggregator.Shutdown()
+		f.keepMetaLogClock(0)
 	}
 	// Persist the deletion ledger one last time before the store closes, so a
 	// clean shutdown leaves the recovery set exactly consistent with reality.

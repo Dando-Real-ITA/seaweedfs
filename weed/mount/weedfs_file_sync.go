@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -26,9 +27,11 @@ import (
 // (CreateEntry and its retries) so an overwhelmed filer cannot wedge the
 // calling process forever. It is deliberately generous: a healthy CreateEntry
 // completes in well under a second, so this only fires on a genuinely stuck
-// filer, never on a normal flush. It is the flush's commitBudget, so it does
-// not cover the uploads that come first. A variable so tests can shorten it.
-var metadataFlushTimeout = 30 * time.Second
+// filer, never on a normal flush. It outlasts the loss of a filer's host: the
+// other filers take over its share of the files some 30 seconds later. It is
+// the flush's commitBudget, so it does not cover the uploads that come first. A
+// variable so tests can shorten it.
+var metadataFlushTimeout = 60 * time.Second
 
 // commitBudget is the time one flush may spend in the filer calls of its
 // metadata commit, added up over its attempts. Nothing else is charged to it:
@@ -126,10 +129,12 @@ func (wfs *WFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
 	// into EIO. The deadline still keeps close() from hanging forever against an
 	// overwhelmed filer without failing benign flushes. doFlush charges it only
 	// for the commit's filer calls, so a slow upload cannot use it up.
-	status := wfs.doFlush(context.Background(), fh, in.Uid, in.Gid, allowAsync, metadataFlushTimeout)
+	status := wfs.flushAndFollow(fh, in.Uid, in.Gid, allowAsync)
 	if in.LockOwner != 0 && wfs.releasePosixOwner(in.NodeId, in.LockOwner) {
 		wfs.forgetLockOwner(in.NodeId, in.LockOwner)
 	}
+	// The file is stored: the wait for its directory holds no lock.
+	fh.awaitDirSaved()
 	return status
 }
 
@@ -160,8 +165,48 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 	}
 
 	// Fsync is an explicit sync request — always flush synchronously
-	return wfs.doFlush(context.Background(), fh, in.Uid, in.Gid, false, metadataFlushTimeout)
+	code = wfs.flushAndFollow(fh, in.Uid, in.Gid, false)
+	fh.awaitDirSaved()
+	return code
 
+}
+
+// flushAndFollow is doFlush for a close or an fsync. After another client has
+// renamed, removed or replaced the file, the filer refuses the flush until the
+// event of that is here. From then on the handle publishes under the file's new
+// name, or nowhere when the file is gone. So it waits for the event.
+func (wfs *WFS) flushAndFollow(fh *FileHandle, uid, gid uint32, allowAsync bool) fuse.Status {
+	givenUp := fh.givenUp.Load()
+	for moves := 0; ; moves++ {
+		name := fh.FullPath()
+		code := wfs.doFlush(context.Background(), fh, uid, gid, allowAsync, metadataFlushTimeout)
+		// Bytes given up since the first flush, by an append of unknown
+		// outcome here or in a flush in parallel, leave the next one nothing
+		// to store: its success would hide the error.
+		if fh.givenUp.Load() != givenUp {
+			return fuse.EIO
+		}
+		if code != fuse.EIO || moves == maxFlushMoves || !wfs.awaitTakenName(fh, name) {
+			return code
+		}
+	}
+}
+
+// awaitDirSaved waits for the save of the directory's times that the file's
+// create started, if touchDirFor left it to the flush. It ran beside the
+// writes, so it mostly ended before. A filer that does not answer holds the
+// flush for as long as a commit may take. The file is stored by then, so the
+// flush succeeds all the same.
+func (fh *FileHandle) awaitDirSaved() {
+	saved, _ := fh.dirSaved.Load().(<-chan struct{})
+	if saved == nil {
+		return
+	}
+	select {
+	case <-saved:
+	case <-time.After(metadataFlushTimeout):
+		fh.dirSaved.CompareAndSwap(saved, (<-chan struct{})(nil)) // the next flush is not held again
+	}
 }
 
 // doFlush uploads the handle's dirty data, then commits its metadata to the
@@ -170,14 +215,14 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // them took. 0 sets no overall bound, leaving only the per-call filer
 // timeouts. ctx should carry no deadline of its own: it would run through the
 // uploads as well.
-func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) fuse.Status {
+func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) (code fuse.Status) {
 	if wfs.option.SSES3CSIWrite {
 		if status := wfs.flushCSIEncryptedFile(ctx, fh); status != fuse.OK {
 			return status
 		}
 		// Ordinary metadata-only changes still need the normal filer commit.
 		lock := wfs.fhLockTable.AcquireLock("sseMetadata", fh.fh, util.SharedLock)
-		dirty := fh.dirtyMetadata
+		dirty := fh.dirtyMetadata.Load()
 		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		if !dirty {
 			return fuse.OK
@@ -195,11 +240,11 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	// defer the expensive data upload + metadata flush to a background goroutine.
 	// This allows the calling process (e.g., rsync) to proceed to the next file immediately.
 	// POSIX does not require close() to wait for delayed I/O to complete.
-	if allowAsync && wfs.option.WritebackCache && fh.dirtyMetadata {
+	if allowAsync && wfs.option.WritebackCache && fh.dirtyMetadata.Load() {
 		if wfs.IsOverQuotaWithUncommitted() {
 			return fuse.Status(syscall.ENOSPC)
 		}
-		fh.asyncFlushPending = true
+		fh.asyncFlushPending.Store(true)
 		fh.asyncFlushUid = uid
 		fh.asyncFlushGid = gid
 		glog.V(3).Infof("doFlush async deferred %s fh %d", fileFullPath, fh.fh)
@@ -208,9 +253,15 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 
 	// Synchronous flush path (normal mode, fsync, or no dirty data). Once the
 	// shutdown flush starts, a close's deferral stays, so the last release
-	// waits for the drain instead of tearing down pages still uploading.
-	if !wfs.shuttingDown.Load() {
-		fh.asyncFlushPending = false
+	// waits for the drain instead of tearing down pages still uploading. A
+	// close was told its flush would happen: if this one fails, the drain
+	// still owes it.
+	if !wfs.shuttingDown.Load() && fh.asyncFlushPending.Swap(false) {
+		defer func() {
+			if code != fuse.OK {
+				fh.asyncFlushPending.Store(true)
+			}
+		}()
 	}
 	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
 
@@ -220,24 +271,26 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	cut := overQuotaCutFrom(ctx)
 	isOverQuota := cut == nil && wfs.IsOverQuotaWithUncommitted()
 	if cut == nil && !isOverQuota {
+		defer fh.growth.owe(publication)()
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			glog.Errorf("%v doFlush: %v", fileFullPath, err)
 			return writeErrorToFuseStatus(err)
 		}
 	}
 
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		return fuse.OK
 	}
 
 	// Skip metadata flush if the file was unlinked while open.
-	// The filer entry is already gone; flushing would recreate it.
-	if fh.isDeleted {
+	// The filer entry is already gone; flushing would recreate it. One kept
+	// to a name fails under the flush's locks.
+	if fh.isDeleted && flushNameFrom(ctx).path == "" {
 		glog.V(3).Infof("doFlush %s fh %d: file was unlinked, skipping metadata flush", fileFullPath, fh.fh)
 		return fuse.OK
 	}
 
-	if isOverQuota {
+	if isOverQuota && !fh.isDeleted {
 		return fuse.Status(syscall.ENOSPC)
 	}
 
@@ -255,9 +308,15 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
 	}); err != nil {
+		if errors.Is(err, errNameLost) {
+			glog.V(1).Infof("%v fh %d flush: %v", fileFullPath, fh.fh, err)
+			return nameLost
+		}
+		lock := wfs.fhLockTable.AcquireLock("doFlush", fh.fh, util.SharedLock)
 		if fh.dirtyContent {
 			publication.retire(err)
 		}
+		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		glog.Errorf("%v fh %d flush: %v", fileFullPath, fh.fh, err)
 		return flushErrorToFuseStatus(err)
 	}
@@ -329,7 +388,7 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 	if errors.As(err, &upload) {
 		return writeErrorToFuseStatus(upload.err)
 	}
-	if isAppendOutcomeError(err) || isAppendRefusedError(err) {
+	if isAppendOutcomeError(err) || isAppendRefusedError(err) || errors.Is(err, filer_pb.ErrPreconditionFailed) {
 		return fuse.EIO
 	}
 	return grpcErrorToFuseStatus(err)
@@ -345,6 +404,147 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 // commit bounds the filer calls made here, over all attempts of one flush; nil
 // leaves them to the per-call filer timeouts.
 func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, name string, uid, gid uint32, commit *commitBudget, publications ...*contentPublication) error {
+	err := wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, nil, publications...)
+	// The handle has moved to another name of its file, which the next
+	// attempt resolves; each one gives up a name this mount knew. With the
+	// budget spent, a later flush publishes through that name.
+	var moved *linkNameRemovedError
+	for attempt := 0; attempt < maxFlushMoves && errors.As(err, &moved) && !commit.spent(); attempt++ {
+		err = wfs.flushMetadataThrough(ctx, fh, dir, name, uid, gid, commit, moved.refused, publications...)
+	}
+	return err
+}
+
+// linkNameRemovedError ends one attempt of a flush whose name another client
+// removed while the hard-linked file lives on: the handle has moved to another
+// name of the file, and the flush publishes through that one. refused is the
+// refusal at the removed name. It stands when no attempt stores the entry: the
+// flush that ends here returns it wrapped, and an attempt that finds the
+// handle unlinked returns it as it is.
+type linkNameRemovedError struct{ refused error }
+
+func (e *linkNameRemovedError) Error() string {
+	return "the hard link name of the flush was removed: " + e.refused.Error()
+}
+func (e *linkNameRemovedError) Unwrap() error { return e.refused }
+
+// followRemovedLink moves the handle off path, the name its flush was refused
+// at, when the filer no longer holds the handle's hard-linked file there but
+// has it at another name, which this mount knows (followSurvivingLink) or the
+// filer does (followRecordedLink). Another client removed the name, and the
+// flush ran before the delete's event arrived. The write went through a name
+// that may still exist, so it is not failed over the one that is gone. With no
+// such other name the refusal stands. The caller holds the handle's lock.
+func (wfs *WFS) followRemovedLink(ctx context.Context, fh *FileHandle, path util.FullPath, commit *commitBudget) bool {
+	hardLinkId := fh.baseEntry.Load().GetHardLinkId()
+	if len(hardLinkId) == 0 {
+		return false
+	}
+	// Charged while the budget lasts; once it is spent the handle still moves,
+	// for a later flush to publish through the surviving name.
+	if !commit.spent() {
+		var end func()
+		ctx, end = commit.begin(ctx)
+		defer end()
+	}
+	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
+	defer cancel()
+	stored, _, _, err := filer_pb.GetEntry(ctx, wfs, path)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return false
+	}
+	if stored != nil && bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
+		// still a name of the file: refused over something else
+		return false
+	}
+	if wfs.linkedElsewhere(ctx, fh.inode, path, hardLinkId) {
+		if !wfs.followSurvivingLink(fh, fh.inode, path) {
+			return false
+		}
+		// The next attempt reads the survivor's stored entry before it publishes.
+		fh.linkRefresh = hardLinkId
+	} else if !wfs.followRecordedLink(ctx, fh, path, hardLinkId) {
+		return false
+	}
+	wfs.invalidateKernelEntrySoon(path)
+	return true
+}
+
+// linkedElsewhere reports whether the filer that checks a name's writes has the
+// hard-linked file at a name of inode other than path, or cannot say. Another
+// client may have taken those names too. The handle then keeps path: if the
+// file was renamed from there, the event moves the handle along, and the flush
+// that waits for it succeeds.
+func (wfs *WFS) linkedElsewhere(ctx context.Context, inode uint64, path util.FullPath, hardLinkId []byte) bool {
+	for _, other := range wfs.inodeToPath.GetAllPaths(inode) {
+		if other == path {
+			continue
+		}
+		stored, _, err := wfs.lookupOwnerEntry(ctx, other)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) || bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
+			return true
+		}
+	}
+	return false
+}
+
+// followRecordedLink moves the handle off left to a name of its hard-linked file
+// that this mount does not know, or knows as another file's: one another client
+// linked, which nothing here has looked up. Only the handle gets the name: the
+// event of its removal may have come by now, and nothing would take it off the
+// inode then. The next flush reads the entry stored there first. It reports false
+// if the filer names none, and the write is then refused. The caller holds the
+// handle's lock.
+func (wfs *WFS) followRecordedLink(ctx context.Context, fh *FileHandle, left util.FullPath, hardLinkId []byte) bool {
+	name := wfs.recordedLink(ctx, hardLinkId)
+	if name == "" {
+		return false
+	}
+	wfs.inodeToPath.RemovePathOf(fh.inode, left)
+	fh.RememberPath(name)
+	wfs.readAuth.TrackHandle(name, fh)
+	fh.linkRefresh = hardLinkId
+	return true
+}
+
+// recordedLink returns a name within this mount that the filer has the hard-linked
+// file at, or "". The names recorded with the link count may be stale, or lack one:
+// see filer.LinkPathsKey.
+func (wfs *WFS) recordedLink(ctx context.Context, hardLinkId []byte) util.FullPath {
+	var paths []string
+	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.KvGet(ctx, &filer_pb.KvGetRequest{Key: filer.LinkPathsKey(hardLinkId)})
+		if err == nil && resp.Error != "" {
+			err = errors.New(resp.Error)
+		}
+		paths = filer.DecodeLinkPaths(resp.GetValue())
+		return err
+	})
+	if err != nil {
+		glog.V(0).Infof("read the names of hard link %x: %v", hardLinkId, err)
+	}
+	for _, path := range paths {
+		name := util.FullPath(path)
+		if !name.IsUnder(util.FullPath(wfs.option.FilerMountRootPath)) {
+			continue
+		}
+		stored, _, err := wfs.lookupOwnerEntry(ctx, name)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			// The filer may take as long over each of the others.
+			glog.V(0).Infof("look up %s, on record as a name of hard link %x: %v", name, hardLinkId, err)
+			return ""
+		}
+		if bytes.Equal(stored.GetHardLinkId(), hardLinkId) {
+			return name
+		}
+	}
+	return ""
+}
+
+// flushMetadataThrough is one attempt of flushMetadataToFiler, through the
+// name the handle has when it holds its locks. refused is the refusal of the
+// attempt before, at a name the handle then left; nil for the first attempt.
+func (wfs *WFS) flushMetadataThrough(ctx context.Context, fh *FileHandle, dir, name string, uid, gid uint32, commit *commitBudget, refused error, publications ...*contentPublication) (err error) {
 	publication := &contentPublication{writes: fh.pageWrites.Load()}
 	if len(publications) > 0 {
 		publication = publications[0]
@@ -357,10 +557,32 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	glog.V(4).Infof("flushMetadataToFiler %s/%s inode %d fh %d", dir, name, fh.inode, fh.fh)
 
+	only := flushNameFrom(ctx)
+	if only.path != "" {
+		defer func() {
+			if errors.Is(err, errNameLost) {
+				fh.undoTruncate(only.cut)
+			}
+		}()
+		if fh.isDeleted || fh.nameless() || fileFullPath != only.path {
+			if publication.mayStore {
+				// an attempt before may have stored the cut at the name
+				return fmt.Errorf("fh flush %s: the file left %s after a send whose answer was lost: %w", fileFullPath, only.path, filer_pb.ErrPreconditionFailed)
+			}
+			return errNameLost
+		}
+	}
 	// Re-check under the lock: Unlink sets the flag under it, so a flush that
 	// was already past the earlier check cannot write the entry back after
 	// the delete removed it.
 	if fh.isDeleted {
+		if refused != nil {
+			// The file lost its last name known here between the refusal at
+			// the removed one and this attempt. Nothing was stored, so the
+			// flush that was refused is not acknowledged.
+			glog.V(0).Infof("flushMetadataToFiler %s fh %d: unlinked after its flush was refused, not stored", fileFullPath, fh.fh)
+			return refused
+		}
 		glog.V(3).Infof("flushMetadataToFiler %s fh %d: file was unlinked, skipping", fileFullPath, fh.fh)
 		return nil
 	}
@@ -368,7 +590,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	// flush queued behind another one finds its changes already published.
 	// Sending the entry again would rewrite the stored copy for nothing, and
 	// a rename moving the file at that moment fails on that write.
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		return nil
 	}
 	// A cut stored over quota stores no write that came after it: that is
@@ -385,15 +607,33 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 		return fmt.Errorf("%s: a rename's outcome is unknown, not published", fileFullPath)
 	}
 	if fh.linkRefresh != nil {
+		defer fh.lookAgain()
 		linkCtx, end := commit.begin(ctx)
 		err := wfs.adoptStoredLink(linkCtx, fh, util.NewFullPath(dir, name), fh.linkRefresh)
+		nameless := err == nil && fh.nameless()
+		if nameless {
+			err = wfs.lastLinkGone(linkCtx, fh.linkRefresh)
+			if errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRecordedLink(linkCtx, fh, "", fh.linkRefresh) {
+				glog.V(0).Infof("flush %s fh %d: the name is gone, publishing through %s", fileFullPath, fh.fh, fh.FullPath())
+				err = &linkNameRemovedError{refused: err}
+			}
+		}
 		end()
 		if err != nil {
 			return err
 		}
+		if nameless {
+			fh.isDeleted = true
+			fh.deleteEpoch++
+			return refused
+		}
 	}
 	if handled, err := wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication); handled {
 		return err
+	}
+
+	if err := fh.storeInlineContent(); err != nil {
+		return &pageUploadError{err: err}
 	}
 
 	entry := fh.GetEntry()
@@ -401,12 +641,14 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	if entry.Attributes != nil {
 		entry.Attributes.Mime = selectMimeTypeOnFlush(name, fh.contentType, entry.Attributes.Mime)
+		entry.Lock()
 		if entry.Attributes.Uid == 0 && uid != unknownCallerId {
 			entry.Attributes.Uid = uid
 		}
 		if entry.Attributes.Gid == 0 && gid != unknownCallerId {
 			entry.Attributes.Gid = gid
 		}
+		entry.Unlock()
 		// Do not stamp mtime/ctime here. Write/SetAttr already maintain
 		// them on the entry; overwriting at flush time clobbered user-set
 		// mtime (utimes/touch -m -d) once the deferred flush ran.
@@ -484,8 +726,16 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	// Lookup can observe filer-side uid/gid on the file handle entry and return it
 	// to the kernel, which caches it and then rejects opens by the local user.
 	// Uploads attach chunks without the handle lock, so clone under the entry lock.
+	//
+	// A write that landed after the pages were flushed goes out with the next
+	// flush. The chunks that were there before it are what this one is for.
+	unstored := fh.unstoredRanges()
 	var requestEntry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { requestEntry = proto.Clone(e).(*filer_pb.Entry) })
+	// A write since then went over bytes that read as they were, also where
+	// the file grew before it.
+	from := max(int64(filer.TotalSize(snapshot)), publication.grown.Load())
+	endEntryAt(requestEntry, fh.storedEnd(unstored, requestEntry.Chunks, from))
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,
@@ -498,6 +748,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	baseSnapshot := proto.Clone(requestEntry).(*filer_pb.Entry)
 	requestEntry.Chunks = append(requestEntry.Chunks, fh.unpublishedChunks(covered, requestEntry.Chunks)...)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
+	wfs.checkDirectoryOn(ctx, request)
 
 	// The chunk merge and the manifest above read and upload chunks, which can
 	// take longer than the whole commit budget. It is charged only from here.
@@ -509,8 +760,18 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	end()
 	if err != nil {
 		fold.revert(fh)
+		refusal := &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
+		if only.path != "" && !publication.mayStore && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.lostNameOnFiler(ctx, fh, only.path, commit) {
+			return errNameLost
+		}
+		if only.path == "" && errors.Is(err, filer_pb.ErrPreconditionFailed) && wfs.followRemovedLink(ctx, fh, util.NewFullPath(dir, name), commit) {
+			glog.V(0).Infof("fh flush create %s: the name is gone from the filer, publishing through %s", fileFullPath, fh.FullPath())
+			// The refusal was over the removed name, not over the file's content.
+			publication.refused = false
+			return &linkNameRemovedError{refused: refusal}
+		}
 		glog.Errorf("fh flush create %s: %v", fileFullPath, err)
-		return &contentPublicationError{cause: fmt.Errorf("fh flush create %s: %w", fileFullPath, err), request: proto.Clone(request).(*filer_pb.CreateEntryRequest)}
+		return refusal
 	}
 	if merged != nil {
 		// Install what the filer stored, which becomes the base: it may have
@@ -519,7 +780,9 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 		fh.rebaseEntry(merged, requestEntry)
 		baseSnapshot = merged
 	} else {
-		fh.installStoredChunks(wfs.ackedBase(resp, baseSnapshot), baseSnapshot)
+		acked := wfs.ackedBase(resp, baseSnapshot)
+		fh.installStoredChunks(acked, baseSnapshot)
+		fh.adoptIdentity(acked)
 	}
 
 	event := resp.GetMetadataEvent()
@@ -542,7 +805,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	if err == nil && fh.pageWrites.Load() == publication.writes {
 		fh.pendingAppend = false
 		fh.pendingAttrs = 0
-		fh.dirtyMetadata = false
+		fh.dirtyMetadata.Store(false)
 		fh.dirtyContent = false
 	}
 
@@ -599,14 +862,23 @@ func (wfs *WFS) flushTarget(fh *FileHandle, dir, name string) (util.FullPath, st
 // survive. merged is that entry in local ids; nil when the request went as is.
 // With writes still buffered, the merge must keep room for them.
 func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest, local *filer_pb.Entry, buffered bool, publication *contentPublication, fold *chunkFold) (resp *filer_pb.CreateEntryResponse, merged *filer_pb.Entry, err error) {
+	defer wfs.lookupAnswers.change(util.NewFullPath(request.Directory, request.Entry.Name))()
+	opened := fh.openedToWrite.Load()
+	defer func() {
+		if err == nil {
+			fh.openedToWrite.CompareAndSwap(opened, 0)
+		}
+	}()
 	base := fh.baseEntry.Load()
 	guard := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+	var expected *filer_pb.Entry
 	if base != nil {
-		expected := proto.Clone(base).(*filer_pb.Entry)
+		expected = proto.Clone(base).(*filer_pb.Entry)
 		wfs.mapPbIdFromLocalToFiler(expected)
 		guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected}
 	}
 	sent := request.Entry
+	number, crtime := sent.GetAttributes().GetInode(), sent.GetAttributes().GetCrtime()
 	// A failed flush the filer may have stored keeps what it sent, to tell it
 	// from a peer's chunks. Only the flush's own request carries its fold (a
 	// merge sends another entry): unless the filer refused its only send, the
@@ -616,6 +888,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if err == nil || !mayStore {
 			return
 		}
+		publication.mayStore = true
 		kept := fold
 		if foldSends == 1 && foldRefused {
 			kept = nil
@@ -632,6 +905,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			sends++
 			var callErr error
 			resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, request)
+			wfs.noteAnswer(resp)
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
 				publication.refused = true
 			}
@@ -645,6 +919,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		// attempt's deadline dropped it: the walk then sends again, or ends
 		// without the verdict.
 		mayStore = mayStore || sends > 1 || sends == 1 && err != nil && !filer_pb.IsFilerVerdict(err)
+		if err == nil && filer.FileSize(request.Entry) > 0 {
+			fh.interruptedCopy = nil // the filer copies into an empty file only
+		}
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
@@ -656,29 +933,67 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			// An unpublished create expects no entry at its name. One that a
 			// send of this create stored, its answer lost, is the create
 			// done: publish the handle's entry over it.
-			stored := wfs.ownLostCreate(ctx, fh, request, sent, local, fold, mayStore)
-			if stored == nil {
+			if stored := wfs.ownLostCreate(ctx, fh, request, sent, local, fold, mayStore); stored != nil {
+				glog.V(0).Infof("content flush %s/%s: a send of this create whose answer was lost stored it; publishing over it", request.Directory, request.Entry.Name)
+				guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+			} else if again := wfs.createAgain(ctx, fh, request, mayStore); again != nil {
+				guard = again
+			} else {
 				return resp, merged, err
 			}
-			glog.V(0).Infof("content flush %s/%s: a send of this create whose answer was lost stored it; publishing over it", request.Directory, request.Entry.Name)
-			// The refusal was over the create's own entry, no one else's.
+			// The refusal was over the create's own entry, or one that it
+			// replaces or that is gone.
+			publication.refused = false
+			// The filer keeps the number and the creation time of an entry that
+			// is replaced. Sent with them, the new one is known for the create's
+			// own if the answer to this send is lost.
+			if a := sent.GetAttributes(); a != nil {
+				a.Inode, a.Crtime = number, crtime
+				if replaced := guard.GetExpectedEntry(); replaced.GetAttributes() != nil {
+					// An old filer stores no number: the others have one for it.
+					a.Inode, a.Crtime = filer.FromPbEntry(request.Directory, replaced).ShownInode(), replaced.Attributes.Crtime
+				}
+			}
+			continue
+		}
+		stored, _, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+		if stored == nil {
+			return resp, nil, err
+		}
+		if fh.storedInterruptedCopy(expected, stored) {
+			// The program was told that nothing is copied, and what it did then
+			// is in the handle: no peer's change, publish over it.
+			glog.V(0).Infof("content flush %s/%s: the filer stored a copy that a signal had ended; publishing over it", request.Directory, request.Entry.Name)
 			publication.refused = false
 			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
 			continue
-		}
-		stored, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
-		if stored == nil {
-			return resp, nil, err
 		}
 		mark := fh.markSince(base)
 		// The flush's own fold is no change of content: merge the chunks. A
 		// retried request may have stored it already.
 		unfoldedLocal := fold.unfold(local)
-		own := mark.unfoldOwn(fold.unfold(stored), unfoldedLocal)
-		next, ok := wfs.mergeOwnContent(own, base, unfoldedLocal, fold.unfold(sent), mark)
+		if mark.rewrote && mark.storedRewrite(fold.unfold(stored), fold.unfold(sent)) {
+			// Not a peer's change, which the rewrite must not go over, but the
+			// rewrite itself, its answer lost: the refusal was over it.
+			mark.rewrote, publication.refused = false, false
+		}
+		next, ok := wfs.mergeOwnContent(fold.unfold(stored), base, unfoldedLocal, fold.unfold(sent), mark)
 		if !ok && sameContentFile(stored, base) {
-			if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), own, base, unfoldedLocal); expanded != nil {
-				next, ok = wfs.mergeOwnContent(mark.unfoldOwn(expanded, unfoldedLocal), base, unfoldedLocal, fold.unfold(sent), mark)
+			path := util.FullPath(request.Directory).Child(request.Entry.Name)
+			var expanded *filer_pb.Entry
+			if mark.rewrote {
+				// The rewrite may sit in a manifest the handle cannot name. It
+				// is compared whole: unfoldOwn drops a peer's cut of a chunk
+				// the handle sent.
+				if all := wfs.expandStoredManifests(ctx, path, mark.unfold(fold.unfold(stored)), base, unfoldedLocal); all != nil && mark.storedRewrite(all, fold.unfold(sent)) {
+					mark.rewrote, publication.refused, expanded = false, false, all
+				}
+			}
+			if expanded == nil {
+				expanded = wfs.expandStoredManifests(ctx, path, mark.unfoldOwn(fold.unfold(stored), unfoldedLocal), base, unfoldedLocal)
+			}
+			if expanded != nil {
+				next, ok = wfs.mergeOwnContent(expanded, base, unfoldedLocal, fold.unfold(sent), mark)
 			}
 		}
 		if !ok || buffered && !mergeKeepsBuffered(next, unfoldedLocal) {
@@ -690,10 +1005,64 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	}
 }
 
+// createAgain returns the condition under which to send an unpublished create
+// again that was refused over a file another client has made since, or nil to
+// let the refusal stand. An open with O_TRUNC wants the file empty whether it
+// is there or not. Had the other client's been there, the open would have
+// emptied it and this content gone into it, so it goes over that file now. By
+// now the name may be free as well: the other client renamed its file away.
+//
+// Any other create would have opened that file with what it holds, and is
+// refused. So is one with a send whose answer was lost: what is there may be
+// that send, with another client's change since (see ownLostCreate). And so is
+// one over a file with something that the open would have kept and this create
+// would replace: another owner, mode or lifetime, or extended attributes.
+func (wfs *WFS) createAgain(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest, mayStore bool) *filer_pb.WriteCondition_Clause {
+	if fh.truncatedBy == nil || mayStore || len(fh.markSince(nil).sends) > 0 {
+		return nil
+	}
+	stored, _, free := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+	if free {
+		glog.V(1).Infof("content flush %s/%s: the file made here since the open is gone again; creating this one", request.Directory, request.Entry.Name)
+		return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+	}
+	if stored == nil || !wfs.mayTruncate(*fh.truncatedBy, stored) || !sameButContent(stored, request.Entry) {
+		return nil
+	}
+	if filer.FileSize(request.Entry) == 0 && filer.FileSize(stored) > 0 {
+		return nil // nothing was written here: only the other client's content would go
+	}
+	glog.V(0).Infof("content flush %s/%s: another client made a file here since the open with O_TRUNC; publishing over it", request.Directory, request.Entry.Name)
+	return &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+}
+
+// mayTruncate reports whether an open with O_TRUNC by opener would empty
+// stored, and nothing else: it is a regular file which opener may write, with
+// no other name and no object elsewhere.
+func (wfs *WFS) mayTruncate(opener fuse.Owner, stored *filer_pb.Entry) bool {
+	if stored.IsDirectory || stored.GetAttributes() == nil || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+		return false
+	}
+	held := proto.Clone(stored).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(held)
+	a := held.Attributes
+	return os.FileMode(a.FileMode).IsRegular() && hasAccess(opener.Uid, opener.Gid, a.Uid, a.Gid, a.FileMode, fuse.W_OK)
+}
+
+// sameButContent reports whether stored loses nothing but its content when sent
+// is stored over it. The filer keeps the number and the creation time. A file
+// that a WORM rule has sealed would lose the seal as well.
+func sameButContent(stored, sent *filer_pb.Entry) bool {
+	was, is := stored.GetAttributes(), sent.GetAttributes()
+	return was.GetUid() == is.GetUid() && was.GetGid() == is.GetGid() && was.GetFileMode() == is.GetFileMode() && was.GetTtlSec() == is.GetTtlSec() &&
+		was.GetUserName() == is.GetUserName() && slices.Equal(was.GetGroupName(), is.GetGroupName()) &&
+		len(stored.Extended) == 0 && stored.WormEnforcedAtTsNs == 0
+}
+
 // lookupRefusedEntry reads the entry a refused create ran into, with its log
 // position, within one filer call: a read that stalls must not hold or replay
-// the refusal.
-func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry, tsNs int64) {
+// the refusal. gone reports the filer's answer that nothing is there.
+func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry, tsNs int64, gone bool) {
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
 	defer cancel()
 	_ = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -701,9 +1070,10 @@ func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (store
 		if err == nil {
 			stored, tsNs = found.Entry, found.LogTsNs
 		}
+		gone = errors.Is(err, filer_pb.ErrNotFound)
 		return err
 	})
-	return stored, tsNs
+	return stored, tsNs, gone
 }
 
 // ownLostCreate returns the entry that refused an unpublished create when a
@@ -782,13 +1152,14 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // over. unfolded is sent with the handle's own manifests expanded, as stored
 // comes.
 //
-// Another file has the same inode and creation time only if it was created at
-// the same path in the same second (see AllocateInode). A create stamps its
-// modification time to the nanosecond (createStampNs), so another create's
-// entry differs from it there; one made without the stamp holds the same
-// attributes and content only if it is empty and made by the same user: the
-// state a create without O_EXCL leaves anyway. An exclusive create takes
-// only an entry with its stamp for its own (ownExclusiveCreate).
+// Another file has the same inode and creation time only if an earlier filer or
+// mount created it at the same path in the same second (see
+// AllocateInode). A create stamps its modification time to the nanosecond
+// (createStampNs), so another create's entry differs from it there; one made
+// without the stamp holds the same attributes and content only if it is empty
+// and made by the same user: the state a create without O_EXCL leaves anyway.
+// An exclusive create takes only an entry with its stamp for its own
+// (ownExclusiveCreate).
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if !storedAttributesBySend(stored, sent, unfolded) {
 		return false
@@ -847,12 +1218,13 @@ func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
 		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
 		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
+		b.GetUserName() != a.GetUserName() || !slices.Equal(b.GetGroupName(), a.GetGroupName()) ||
 		filer.FileSize(stored) != filer.FileSize(unfolded) {
 		return false
 	}
 	// A chmod or chown to the same values changes only the ctime.
-	sentSec, sentNsec := storedCtime(a)
-	if sec, nsec := storedCtime(b); sec != sentSec || nsec != sentNsec {
+	sentSec, sentNsec := filer.CtimeOf(a)
+	if sec, nsec := filer.CtimeOf(b); sec != sentSec || nsec != sentNsec {
 		return false
 	}
 	if !bytes.Equal(stored.Content, sent.Content) || !maps.EqualFunc(stored.Extended, sent.Extended, bytes.Equal) {
@@ -861,15 +1233,6 @@ func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	// The filer stores a file's application/octet-stream as no mime.
 	mime := a.GetMime()
 	return b.GetMime() == mime || b.GetMime() == "" && mime == "application/octet-stream"
-}
-
-// storedCtime is the ctime the filer stores for attr: the one sent, or the
-// mtime when none is.
-func storedCtime(attr *filer_pb.FuseAttributes) (int64, int32) {
-	if attr.GetCtime() == 0 {
-		return attr.GetMtime(), attr.GetMtimeNs()
-	}
-	return attr.GetCtime(), attr.GetCtimeNs()
 }
 
 // expandStoredManifests returns stored with each manifest base and local lack
@@ -916,14 +1279,101 @@ func (wfs *WFS) expandStoredManifests(ctx context.Context, path util.FullPath, s
 	return expanded
 }
 
-// mergeOwnContent merges as mergeContentEntry does. Without
-// ConcurrentWriteMerge a stored chunk change that is neither base's nor the
-// handle's is not merged: only attributes, and the handle's own commits, are.
+// mergeOwnContent merges as mergeContentEntry does, onto stored without the
+// handle's own cut writes. Without ConcurrentWriteMerge a stored chunk change
+// that is neither base's nor the handle's is not merged: only attributes, and
+// the handle's own commits, are.
 func (wfs *WFS) mergeOwnContent(stored, base, local, sent *filer_pb.Entry, mark baseMark) (*filer_pb.Entry, bool) {
+	// The filer uncached the object the handle's chunks were laid over.
+	if stored.IsInRemoteOnly() && !base.IsInRemoteOnly() {
+		return nil, false
+	}
+	stored = mark.unfoldOwn(stored, local)
 	if !wfs.option.ConcurrentWriteMerge && peerChangedChunks(stored, base, local) {
 		return nil, false
 	}
+	stored, ok := orderedAsBaseCopy(stored, base, local)
+	if !ok {
+		return nil, false
+	}
 	return mergeContentEntry(stored, base, local, sent, mark.truncatedTo, mark.rewrote)
+}
+
+// orderedAsBaseCopy orders under the handle's writes a stored entry that
+// holds only a new copy of the remote object base held cached: the filer
+// evicted base's copy, and a read cached the object again. The filer stamps
+// a copy with the time it fetched it, and a write since base orders after
+// base's chunks only. When the copy's stamp is gone, its chunks cannot be
+// told from a peer's, and stored is not merged if one of them would hide a
+// write of the handle's.
+func orderedAsBaseCopy(stored, base, local *filer_pb.Entry) (*filer_pb.Entry, bool) {
+	replaced, fresh := replacedBaseCopy(stored, base)
+	if !replaced {
+		return stored, true
+	}
+	if !fresh {
+		return stored, !hidesNewWrite(stored, base, local)
+	}
+	floor := filer.LatestModifiedTsNs(base.Chunks)
+	if floor <= 0 || filer.LatestModifiedTsNs(stored.Chunks) <= floor {
+		return stored, true
+	}
+	ordered := proto.Clone(stored).(*filer_pb.Entry)
+	for _, c := range ordered.Chunks {
+		c.ModifiedTsNs = min(c.ModifiedTsNs, floor)
+	}
+	return ordered, true
+}
+
+// replacedBaseCopy reports whether stored holds none of the chunks of base,
+// a synced copy of the remote object stored still names, as after the filer
+// evicted it: only a synced copy is evicted. fresh reports that stored's own
+// sync stamp shows it holds only a new copy: a content write since the fetch
+// clears the stamp.
+func replacedBaseCopy(stored, base *filer_pb.Entry) (replaced, fresh bool) {
+	s, b := stored.GetRemoteEntry(), base.GetRemoteEntry()
+	if b.GetLastLocalSyncTsNs() <= 0 || len(base.Chunks) == 0 || !filer.SameRemoteObject(s, b) {
+		return false, false
+	}
+	baseFiles := make(map[string]bool, len(base.Chunks))
+	for _, c := range base.Chunks {
+		baseFiles[contentFileIdKey(c)] = true
+	}
+	for _, c := range stored.Chunks {
+		if baseFiles[contentFileIdKey(c)] {
+			return false, false
+		}
+	}
+	return true, s.LastLocalSyncTsNs > 0 && s.LastLocalSyncTsNs != b.LastLocalSyncTsNs
+}
+
+// hidesNewWrite reports whether a chunk of stored that local does not hold
+// is newer than a chunk local added since base over the same bytes.
+func hidesNewWrite(stored, base, local *filer_pb.Entry) bool {
+	inBase := make(map[string]bool, len(base.Chunks))
+	for _, c := range base.Chunks {
+		inBase[contentChunkKey(c)] = true
+	}
+	inLocal := make(map[string]bool, len(local.Chunks))
+	var added []*filer_pb.FileChunk
+	for _, c := range local.Chunks {
+		key := contentChunkKey(c)
+		inLocal[key] = true
+		if !inBase[key] {
+			added = append(added, c)
+		}
+	}
+	for _, s := range stored.Chunks {
+		if inLocal[contentChunkKey(s)] {
+			continue
+		}
+		for _, c := range added {
+			if s.ModifiedTsNs > c.ModifiedTsNs && s.Offset < c.Offset+int64(c.Size) && c.Offset < s.Offset+int64(s.Size) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // peerChangedChunks reports a chunk change in stored that is neither base's
@@ -954,7 +1404,11 @@ func peerChangedChunks(stored, base, local *filer_pb.Entry) bool {
 }
 
 // maxContentFlushMerges bounds how often one flush rebases onto a moving entry.
-const maxContentFlushMerges = 3
+// The flush's commitBudget bounds the time.
+const maxContentFlushMerges = 30
+
+// maxFlushMoves bounds how often one flush follows its file to another name.
+const maxFlushMoves = 3
 
 // mergeContentEntry replays what local changed since base onto stored: the
 // chunks it added or dropped, and the attributes, extended keys and inline
@@ -963,6 +1417,8 @@ const maxContentFlushMerges = 3
 // the handle's size and clips stored chunks at the lowest size truncated to
 // (truncatedTo, or -1); otherwise the stored size stands unless the handle
 // changed its size or wrote past it. A time both sides moved keeps the later.
+// A chunk both hold keeps the earlier time: the handle may have ordered a
+// cached copy under its writes (orderedAsBaseCopy).
 // A different file at the path, inline content changed on both sides,
 // inline content next to chunks (reads stop at the inline bytes), a manifest
 // across the truncate (its members keep their sizes), a local truncate across
@@ -988,9 +1444,9 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		inBase[contentChunkKey(c)] = true
 		baseFiles[contentFileIdKey(c)] = true
 	}
-	inLocal := make(map[string]bool, len(local.Chunks))
+	inLocal := make(map[string]*filer_pb.FileChunk, len(local.Chunks))
 	for _, c := range local.Chunks {
-		inLocal[contentChunkKey(c)] = true
+		inLocal[contentChunkKey(c)] = c
 	}
 	localSize := filer.FileSize(local)
 	if truncatedTo < 0 && localSize < filer.FileSize(base) {
@@ -1001,13 +1457,17 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	for _, c := range stored.Chunks {
 		key := contentChunkKey(c)
 		peerChanged = peerChanged || !inBase[key]
-		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] && !inLocal[key] {
+		held := inLocal[key]
+		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo && !baseFiles[contentFileIdKey(c)] && held == nil {
 			return nil, false
 		}
-		if inBase[key] != inLocal[key] || truncatedTo >= 0 && c.Offset >= truncatedTo {
+		if inBase[key] != (held != nil) || truncatedTo >= 0 && c.Offset >= truncatedTo {
 			continue
 		}
 		c = proto.Clone(c).(*filer_pb.FileChunk)
+		if held != nil {
+			c.ModifiedTsNs = min(c.ModifiedTsNs, held.ModifiedTsNs)
+		}
 		if truncatedTo >= 0 && c.Offset+int64(c.Size) > truncatedTo {
 			if c.IsChunkManifest {
 				return nil, false
@@ -1130,9 +1590,10 @@ func fuseTime(sec int64, nsec int32) time.Time {
 
 // sameContentFile reports whether stored is still the regular file base was:
 // the same inode, or for an entry without one, the same creation time. A
-// synthesized base with neither cannot tell.
+// synthesized base with neither cannot tell. A file gets a link id with its
+// first hard link and keeps that one.
 func sameContentFile(stored, base *filer_pb.Entry) bool {
-	if stored == nil || base == nil || stored.IsDirectory || !bytes.Equal(stored.HardLinkId, base.HardLinkId) {
+	if stored == nil || base == nil || stored.IsDirectory || len(base.HardLinkId) > 0 && !bytes.Equal(stored.HardLinkId, base.HardLinkId) {
 		return false
 	}
 	if inode := base.GetAttributes().GetInode(); inode != 0 {

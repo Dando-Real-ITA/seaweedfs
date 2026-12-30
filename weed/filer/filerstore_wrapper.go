@@ -8,13 +8,11 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/viant/ptrie"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -27,7 +25,7 @@ var (
 
 type VirtualFilerStore interface {
 	FilerStore
-	DeleteHardLink(ctx context.Context, hardLinkId HardLinkId) error
+	DeleteHardLink(ctx context.Context, p util.FullPath, hardLinkId HardLinkId) error
 	DeleteOneEntry(ctx context.Context, entry *Entry) error
 	InsertEntryKnownAbsent(ctx context.Context, entry *Entry) error
 	InsertEntryReplaces(ctx context.Context, entry *Entry, existing *Entry) error
@@ -36,6 +34,7 @@ type VirtualFilerStore interface {
 	OnBucketCreation(bucket string)
 	OnBucketDeletion(bucket string)
 	CanDropWholeBucket() bool
+	DropInodeRows(ctx context.Context, entries []*Entry)
 	SameActualStore(a, b util.FullPath) bool
 }
 
@@ -47,11 +46,13 @@ type FilerStoreWrapper struct {
 
 	// countsLinks is set on a filer's own store (Filer.SetStore): it holds
 	// every name of a hard-linked file, so it counts them itself and lets
-	// no write leave the file's link count below that (linkNames). A wrapper
-	// around a copy of some entries, such as a mount's metadata cache, stores
-	// the count it is given.
+	// no write leave the file's link count below that (linkNames), and it
+	// gives an entry without a ctime its mtime. A wrapper around a copy of
+	// some entries, such as a mount's metadata cache, stores the count and
+	// the ctime it is given.
 	countsLinks bool
 	linkLocks   [64]sync.Mutex
+	linkLock    LinkLock
 }
 
 func NewFilerStoreWrapper(store FilerStore) *FilerStoreWrapper {
@@ -191,27 +192,19 @@ func (fsw *FilerStoreWrapper) insertEntry(ctx context.Context, entry *Entry, exi
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "insert").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "insert").Observe(time.Since(start).Seconds())
-	}()
+	defer insertRequests.begin(actualStore).end()
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
-	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	fsw.giveCtime(entry)
+	dropEventMarks(entry)
 
 	if len(entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "InsertEntry %s has HardLinkId %x counter=%d",
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.InsertEntry)
-	if err != nil {
-		return err
-	}
-	fsw.dropLink(ctx, entry.FullPath, replacedLink)
-	return nil
+	return fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.InsertEntry)
 }
 
 // InsertEntryKnownAbsent skips the pre-insert FindEntry path when the caller has
@@ -225,15 +218,12 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "insert").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "insert").Observe(time.Since(start).Seconds())
-	}()
+	defer insertRequests.begin(actualStore).end()
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
-	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	fsw.giveCtime(entry)
+	dropEventMarks(entry)
 
 	if len(entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "InsertEntryKnownAbsent %s has HardLinkId %x counter=%d",
@@ -251,6 +241,9 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 			if names, err = fsw.saveHardLink(ctx, entry, true); err != nil {
 				return fmt.Errorf("setHardLink %x: %w", entry.HardLinkId, err)
 			}
+			if err = fsw.putInodeRow(ctx, entry, nil); err != nil {
+				return err
+			}
 			if err = fsw.recordLinkNames(ctx, names); err != nil || store != nil {
 				return err // outside the record's transaction: stored after it
 			}
@@ -258,6 +251,9 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 		}, store)
 	}
 
+	if err := fsw.putInodeRow(ctx, entry, nil); err != nil {
+		return err
+	}
 	return actualStore.InsertEntry(ctx, entry)
 }
 
@@ -279,27 +275,27 @@ func (fsw *FilerStoreWrapper) updateEntry(ctx context.Context, entry *Entry, exi
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(entry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "update").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "update").Observe(time.Since(start).Seconds())
-	}()
+	defer updateRequests.begin(actualStore).end()
 
 	filer_pb.BeforeEntrySerialization(entry.GetChunks())
 	normalizeEntryMimeForStore(entry)
-	delete(entry.Extended, ExtKeepRemoteObjectKey)
+	fsw.giveCtime(entry)
+	dropEventMarks(entry)
 
 	if len(entry.HardLinkId) > 0 {
 		glog.V(4).InfofCtx(ctx, "UpdateEntry %s has HardLinkId %x counter=%d",
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter)
 	}
 
-	replacedLink, err := fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.UpdateEntry)
-	if err != nil {
-		return err
+	return fsw.writeWithHardLink(ctx, entry, existing, existingKnown, actualStore.UpdateEntry)
+}
+
+// giveCtime leaves a mount's copy of an entry as the filer sent it: the mount
+// sends it back as the one its change is made from.
+func (fsw *FilerStoreWrapper) giveCtime(entry *Entry) {
+	if fsw.countsLinks {
+		entry.Ctime = entry.CtimeOrMtime()
 	}
-	fsw.dropLink(ctx, entry.FullPath, replacedLink)
-	return nil
 }
 
 func normalizeEntryMimeForStore(entry *Entry) {
@@ -314,11 +310,7 @@ func normalizeEntryMimeForStore(entry *Entry) {
 func (fsw *FilerStoreWrapper) FindEntry(ctx context.Context, fp util.FullPath) (entry *Entry, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(fp)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "find").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "find").Observe(time.Since(start).Seconds())
-	}()
+	defer findRequests.begin(actualStore).end()
 
 	entry, err = actualStore.FindEntry(ctx, fp)
 	// glog.V(4).Infof("FindEntry %s: %v", fp, err)
@@ -329,7 +321,12 @@ func (fsw *FilerStoreWrapper) FindEntry(ctx context.Context, fp util.FullPath) (
 		return nil, err
 	}
 
-	fsw.maybeReadHardLink(ctx, entry)
+	// The delete of a renamed file's old name takes nothing off the record, so
+	// the row will do. The new name is stored by then: refused, the delete would
+	// leave both, and the file counts them as one.
+	if linkErr := fsw.maybeReadHardLink(ctx, entry); errors.Is(linkErr, errHardLinkUnread) && ctx.Value("OP") != "MV" {
+		return nil, linkErr
+	}
 
 	filer_pb.AfterEntryDeserialization(entry.GetChunks())
 	return
@@ -341,11 +338,7 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(fp)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "delete").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "delete").Observe(time.Since(start).Seconds())
-	}()
+	defer deleteRequests.begin(actualStore).end()
 
 	existingEntry, findErr := fsw.FindEntry(ctx, fp)
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -356,6 +349,9 @@ func (fsw *FilerStoreWrapper) DeleteEntry(ctx context.Context, fp util.FullPath)
 	}
 	if err := actualStore.DeleteEntry(ctx, fp); err != nil {
 		return err
+	}
+	if len(existingEntry.HardLinkId) == 0 {
+		fsw.dropInodeRow(ctx, existingEntry)
 	}
 	if ctx.Value("OP") != "MV" {
 		// a rename takes the name, link and all, elsewhere
@@ -370,14 +366,13 @@ func (fsw *FilerStoreWrapper) DeleteOneEntry(ctx context.Context, existingEntry 
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(existingEntry.FullPath)
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "delete").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "delete").Observe(time.Since(start).Seconds())
-	}()
+	defer deleteRequests.begin(actualStore).end()
 
 	if err := actualStore.DeleteEntry(ctx, existingEntry.FullPath); err != nil {
 		return err
+	}
+	if len(existingEntry.HardLinkId) == 0 {
+		fsw.dropInodeRow(ctx, existingEntry)
 	}
 	if ctx.Value("OP") != "MV" {
 		// a rename takes the name, link and all, elsewhere
@@ -392,23 +387,25 @@ func (fsw *FilerStoreWrapper) DeleteFolderChildren(ctx context.Context, fp util.
 	}
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(fp + "/")
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "deleteFolderChildren").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "deleteFolderChildren").Observe(time.Since(start).Seconds())
-	}()
+	defer deleteFolderChildrenRequests.begin(actualStore).end()
 
+	if actualStore == fsw.defaultStore {
+		fsw.dropInodePointers(ctx, fp)
+	}
 	return actualStore.DeleteFolderChildren(ctx, fp)
 }
+
+// listNamesKey marks a listing whose caller reads only the names, so the hard
+// link records of its entries are not read.
+type listNamesKey struct{}
 
 func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(dirPath + "/")
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "list").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "list").Observe(time.Since(start).Seconds())
-	}()
+	defer listRequests.begin(actualStore).end()
+	if ctx.Value(listNamesKey{}) != nil {
+		return actualStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, eachEntryFunc)
+	}
 
 	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
 	defer func() {
@@ -424,11 +421,7 @@ func (fsw *FilerStoreWrapper) ListDirectoryEntries(ctx context.Context, dirPath 
 func (fsw *FilerStoreWrapper) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc ListEachEntryFunc) (lastFileName string, err error) {
 	ctx = context.WithoutCancel(ctx)
 	actualStore := fsw.getActualStore(dirPath + "/")
-	stats.FilerStoreCounter.WithLabelValues(actualStore.GetName(), "prefixList").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(actualStore.GetName(), "prefixList").Observe(time.Since(start).Seconds())
-	}()
+	defer prefixListRequests.begin(actualStore).end()
 	if limit > math.MaxInt32-1 {
 		limit = math.MaxInt32 - 1
 	}
@@ -460,11 +453,7 @@ func (fsw *FilerStoreWrapper) ScanEntries(ctx context.Context, dirPath util.Full
 	if !ok {
 		return ErrUnsupportedEntryScan
 	}
-	stats.FilerStoreCounter.WithLabelValues(fsw.defaultStore.GetName(), "scan").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(fsw.defaultStore.GetName(), "scan").Observe(time.Since(start).Seconds())
-	}()
+	defer scanRequests.begin(fsw.defaultStore).end()
 	return scanner.ScanEntries(ctx, dirPath, func(scanCtx context.Context, entry *Entry) error {
 		if err := fsw.maybeReadHardLink(scanCtx, entry); err != nil && !errors.Is(err, ErrKvNotFound) {
 			return fmt.Errorf("resolve hard link of %s: %w", entry.FullPath, err)
@@ -485,11 +474,7 @@ func (fsw *FilerStoreWrapper) ListRecursivePrefixedEntries(ctx context.Context, 
 		return "", ErrStoreCannotListRecursively
 	}
 	ctx = context.WithoutCancel(ctx)
-	stats.FilerStoreCounter.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Inc()
-	start := time.Now()
-	defer func() {
-		stats.FilerStoreHistogram.WithLabelValues(fsw.defaultStore.GetName(), "recursiveList").Observe(time.Since(start).Seconds())
-	}()
+	defer recursiveListRequests.begin(fsw.defaultStore).end()
 	listing := fsw.newHardLinkListing(ctx, eachEntryFunc)
 	listing.byPath = true
 	defer func() {
@@ -609,9 +594,18 @@ func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Con
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx = context.WithoutCancel(ctx)
-	return fsw.getDefaultStore().BeginTransaction(ctx)
+	ctx = context.WithValue(context.WithoutCancel(ctx), transactionBegunKey{}, false)
+	txCtx, err := fsw.getDefaultStore().BeginTransaction(ctx)
+	if err != nil || txCtx == ctx {
+		// a store without transactions returns the context as it is
+		return txCtx, err
+	}
+	return context.WithValue(txCtx, transactionBegunKey{}, true), nil
 }
+
+// transactionBegunKey tells in the context of BeginTransaction whether the
+// default store began a transaction.
+type transactionBegunKey struct{}
 
 func (fsw *FilerStoreWrapper) CommitTransaction(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -630,35 +624,25 @@ func (fsw *FilerStoreWrapper) Shutdown() {
 	fsw.getDefaultStore().Shutdown()
 }
 
-// kvRequest counts a KV request to the default store; done records its duration.
-func (fsw *FilerStoreWrapper) kvRequest(requestType string) (store FilerStore, done func()) {
-	store = fsw.getDefaultStore()
-	stats.FilerStoreCounter.WithLabelValues(store.GetName(), requestType).Inc()
-	start := time.Now()
-	return store, func() {
-		stats.FilerStoreHistogram.WithLabelValues(store.GetName(), requestType).Observe(time.Since(start).Seconds())
-	}
-}
-
 func (fsw *FilerStoreWrapper) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvPut")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvPutRequests.begin(store).end()
 	return store.KvPut(ctx, key, value)
 }
 func (fsw *FilerStoreWrapper) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvGet")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvGetRequests.begin(store).end()
 	return store.KvGet(ctx, key)
 }
 func (fsw *FilerStoreWrapper) KvBatchGet(ctx context.Context, keys [][]byte) (values map[string][]byte, err error) {
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvBatchGet")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvBatchGetRequests.begin(store).end()
 	return store.KvBatchGet(ctx, keys)
 }
 func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err error) {
@@ -666,8 +650,8 @@ func (fsw *FilerStoreWrapper) KvDelete(ctx context.Context, key []byte) (err err
 		return err
 	}
 	ctx = context.WithoutCancel(ctx)
-	store, done := fsw.kvRequest("kvDelete")
-	defer done()
+	store := fsw.getDefaultStore()
+	defer kvDeleteRequests.begin(store).end()
 	return store.KvDelete(ctx, key)
 }
 

@@ -225,6 +225,7 @@ func (fs *FilerServer) doUpload(ctx context.Context, urlLocation string, limited
 		// The chunk loop holds the client's chunk buffer: a crawling link is
 		// cut and handed back as back-pressure rather than waited on.
 		BodyDeadline: true,
+		Reassigns:    true,
 	}
 
 	uploader, err := operation.NewUploader()
@@ -250,7 +251,7 @@ func (fs *FilerServer) dataToChunkWithSSE(ctx context.Context, r *http.Request, 
 	var auth security.EncodedJwt
 	var uploadErr error
 	var uploadResult *operation.UploadResult
-	var failedFileChunks []*filer_pb.FileChunk
+	var failedFileIds []string
 
 	err := util.RetryOnError("filerDataToChunk", newChunkUploadRetryGate(), func() error {
 		// assign one file id for one chunk
@@ -267,27 +268,18 @@ func (fs *FilerServer) dataToChunkWithSSE(ctx context.Context, r *http.Request, 
 		if uploadErr != nil {
 			glog.V(4).InfofCtx(ctx, "retry later due to upload error: %v", uploadErr)
 			stats.FilerHandlerCounter.WithLabelValues(stats.ChunkDoUploadRetry).Inc()
-			fid, _ := filer_pb.ToFileIdObject(fileId)
-			fileChunk := filer_pb.FileChunk{
-				FileId: fileId,
-				Offset: chunkOffset,
-				Fid:    fid,
-			}
-			failedFileChunks = append(failedFileChunks, &fileChunk)
+			failedFileIds = append(failedFileIds, fileId)
 			return uploadErr
 		}
 		return nil
 	})
+	// A failed attempt can have stored its needle: a volume server 5xxs after
+	// storing it locally when replication fails, and each attempt used its own
+	// file id, so nothing references them now.
+	fs.filer.DeleteFailedUploads(failedFileIds...)
 	if err != nil {
 		glog.ErrorfCtx(ctx, "upload error: %v", err)
-		return failedFileChunks, err
-	}
-
-	// A retry that lands elsewhere strands the earlier attempts: a volume server
-	// 5xxs after storing the needle locally when replication fails, and each
-	// attempt used its own file id, so nothing references them now.
-	if len(failedFileChunks) > 0 {
-		fs.filer.DeleteUncommittedChunks(ctx, failedFileChunks)
+		return nil, err
 	}
 
 	// if last chunk exhausted the reader exactly at the border

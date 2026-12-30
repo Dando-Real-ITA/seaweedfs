@@ -402,6 +402,20 @@ func resolveAggReadHoldTsNs(peerLowWatermarkTsNs, nowTsNs int64, settledHorizon 
 	return horizonTsNs
 }
 
+// lastKnownHold asks for the hold only for an entry past the last answer, or
+// after a peer joined, which may still bring earlier entries. Asking takes the
+// lock that the peers' streams need for every event they bring, so a hundred
+// subscribers must not do it for every entry each of them gets.
+func lastKnownHold(ask, peerJoins func() int64) func(entryTsNs int64) int64 {
+	var holdTsNs, askedAtJoins int64
+	return func(entryTsNs int64) int64 {
+		if joins := peerJoins(); entryTsNs > holdTsNs || joins != askedAtJoins {
+			holdTsNs, askedAtJoins = ask(), joins
+		}
+		return holdTsNs
+	}
+}
+
 // previousMinuteEndTsNs returns the last nanosecond of the minute before
 // tsNs: log files are named per minute, so a ref listing bounded here cannot
 // include a file whose window crosses tsNs.
@@ -609,6 +623,12 @@ func resolveGapResume(currentTsNs, currentOffset, earliestMemTsNs, flushedTsNs, 
 	if target < currentTsNs {
 		return 0, false
 	}
+	if target < lastEvictedTsNs {
+		// The aggregated log is marked evicted through the point its peers are
+		// read from before it has any entry, so its first entry can sit on the
+		// mark or below it. Memory refuses a cursor below the mark.
+		return 0, false
+	}
 	if target == currentTsNs && currentOffset <= 0 {
 		// The sentinel resume would be the position we already hold.
 		return 0, false
@@ -737,6 +757,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// learned in between returns nil and the stream goes straight to the
 	// aggregated path.
 	if fs.filer.MetaAggregator != nil {
+		fs.filer.MetaAggregator.NoteFollowed(min(req.SinceNs, fs.filer.LogFenceTsNs()))
 		if arrival := fs.filer.MetaAggregator.RemotePeerArrivedChan(); arrival != nil {
 			return fs.subscribeLocalMetadata(req, stream, arrival)
 		}
@@ -827,16 +848,16 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// Each read path holds at its own watermark: persisted logs are complete
 	// only up to every peer's flush watermark, the ring only up to every
 	// peer's delivery watermark.
-	holdMemTsNs := func() int64 {
+	holdMemTsNs := lastKnownHold(func() int64 {
 		return resolveAggReadHoldTsNs(fs.filer.MetaAggregator.PeerLowWatermarkTsNs(), time.Now().UnixNano(), metadataGapSettledHorizon)
-	}
+	}, fs.filer.MetaAggregator.PeerJoins)
 	// deliveredUpToTsNs tracks the newest position actually handed to the
 	// sender (or intentionally skipped by the gap machinery), so a held read
 	// can rewind to a position that skips nothing.
 	var deliveredUpToTsNs int64
-	guardedEachLogEntryFn := func(holdFn func() int64) log_buffer.EachLogEntryFuncType {
+	guardedEachLogEntryFn := func(holdFn func(entryTsNs int64) int64) log_buffer.EachLogEntryFuncType {
 		return func(logEntry *filer_pb.LogEntry) (bool, error) {
-			if logEntry.TsNs > holdFn() {
+			if logEntry.TsNs > holdFn(logEntry.TsNs) {
 				heldAtTsNs = logEntry.TsNs
 				return false, errHeldByPeerWatermark
 			}
@@ -860,7 +881,7 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 	// What the last disk pass proved covered: flushed on every peer AND inside
 	// the pass's listing, so an empty pass proves (cursor, proven] empty.
 	var diskPassProvenTsNs int64
-	diskBaseEachLogEntryFn := guardedEachLogEntryFn(func() int64 { return diskPassHoldTsNs })
+	diskBaseEachLogEntryFn := guardedEachLogEntryFn(func(int64) int64 { return diskPassHoldTsNs })
 	diskEachLogEntryFn := func(logEntry *filer_pb.LogEntry) (bool, error) {
 		isDone, err := diskBaseEachLogEntryFn(logEntry)
 		if errors.Is(err, errHeldByPeerWatermark) {
@@ -1108,6 +1129,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 		// Sampled before the read: a contiguous (unrefused) read delivers
 		// every event whose original timestamp is at or below this.
 		preMemDeliveryLowTsNs := fs.filer.MetaAggregator.PeerLowWatermarkTsNs()
+		// Before the read too: this event is not in the buffer it reads.
+		waitingTsNs := fs.filer.MetaAggregator.FirstWaitingEventTsNs()
+		ringHeadTsNs := aggBuffer.LastTsNs.Load()
 
 		diskReprobeDue := false
 		lastReadTime, isDone, readInMemoryLogErr = fs.filer.MetaAggregator.MetaLogBuffer.LoopProcessLogData(aggReaderName, lastReadTime, req.UntilNs, func() bool {
@@ -1173,6 +1197,24 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 			if diskReprobeDue {
 				continue
 			}
+			if waitingTsNs == 0 || waitingTsNs > req.UntilNs {
+				waitingTsNs = fs.filer.MetaAggregator.FirstWaitingEventTsNs()
+			}
+			if waitingTsNs != 0 && waitingTsNs <= req.UntilNs {
+				// A read with an end stops at the end of the buffer, but an event
+				// it asks for was still waiting to be appended, or came to wait
+				// while it read.
+				heldAtTsNs = waitingTsNs
+				if !waitHeld("memory", deliveryChan) {
+					return nil
+				}
+				continue
+			}
+			if ringHeadTsNs < req.UntilNs && aggBuffer.LastTsNs.Load() > ringHeadTsNs && ctx.Err() == nil {
+				// An event that waited during the read can have been appended
+				// after the read saw the end, and before the look above.
+				continue
+			}
 			return nil
 		}
 		if !fs.hasClient(req.ClientId, req.ClientEpoch) {
@@ -1212,7 +1254,8 @@ func validateStrictHistoryCoverageStart(req *filer_pb.SubscribeMetadataRequest, 
 	return nil
 }
 
-// StopSubscriptions ends every metadata subscription and any started later.
+// StopSubscriptions ends every metadata subscription and any started later, and
+// the streams mounts write through once what they sent is answered.
 // Shutdown calls it before gRPC GracefulStop, which waits on open streams;
 // subscribers living in this process - the filer's own MetaAggregator and an
 // in-process S3 gateway - are otherwise torn down only by the later
@@ -1297,7 +1340,7 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 	if upgradeOnRemotePeer == nil {
 		// A delegated SubscribeMetadata keeps reading every filer's log files:
 		// it stands in for the aggregated stream.
-		ctx = filer.WithOwnLogFiles(ctx)
+		ctx = filer.WithOwnLogFiles(ctx, req.ClientId == fs.filer.UniqueFilerId)
 	}
 
 	// use negative client id to differentiate from addClient()/deleteClient() used in SubscribeMetadata()
@@ -1404,6 +1447,9 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 
 		diskAdvanced := false
 		if shouldReadFromDisk {
+			// A peer can create tomorrow's directory while our own events are
+			// still in memory. A flush during this disk read may also be missed.
+			flushedThroughTsNs := fs.filer.LocalFlushedThroughTsNs(time.Now().UnixNano())
 			// Record the position we are about to read from
 			lastDiskReadTsNs = currentReadTsNs
 			glog.V(4).Infof("read on disk %v local subscribe %s from %+v (lastFlushed: %v)", clientName, req.PathPrefix, lastReadTime, time.Unix(0, currentFlushTsNs))
@@ -1430,10 +1476,7 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 			if diskAdvanced {
 				gapStall.resumed()
 				lastReadTime = log_buffer.NewMessagePosition(processedTsNs, gapResumeCursorOffset)
-			} else if readInMemoryLogErr == nil {
-				// Nothing on disk and memory never spoke: scan forward for the
-				// next day that has logs.
-				nextDayTs := util.GetNextDayTsNano(lastReadTime.Time.UnixNano())
+			} else if nextDayTs := util.GetNextDayTsNano(currentReadTsNs); readInMemoryLogErr == nil && nextDayTs <= flushedThroughTsNs {
 				position := log_buffer.NewMessagePosition(nextDayTs, gapResumeCursorOffset)
 				found, err := fs.filer.HasPersistedLogFiles(position)
 				if err != nil {
@@ -1663,6 +1706,11 @@ func (fs *FilerServer) maybeSendIdleHeartbeat(req *filer_pb.SubscribeMetadataReq
 		if logBuffer.LastTsNs.Load() > floorTsNs {
 			return lastHeartbeatNs
 		}
+	} else if fs.filer != nil && fs.filer.MetaAggregator != nil &&
+		(fs.filer.MetaAggregator.FirstWaitingEventTsNs() != 0 || logBuffer.LastTsNs.Load() > floorTsNs) {
+		// An event on its way to the subscriber still waits, or was appended
+		// since the check above. In this order none slips through between them.
+		return lastHeartbeatNs
 	}
 	if err := sender.Send(heartbeat); err != nil {
 		glog.V(0).Infof("=> idle heartbeat to %s: %v", req.ClientName, err)

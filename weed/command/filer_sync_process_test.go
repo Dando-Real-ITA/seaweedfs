@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -169,6 +170,37 @@ func TestGenProcessFunctionRenameCreatesThenDeletes(t *testing.T) {
 	}
 }
 
+func TestGenProcessFunctionRemoteOnlyRenameKeepsOldBackup(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old")
+	if err := os.WriteFile(old, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dst := &localsink.LocalSink{Dir: dir}
+	process := genProcessFunction("/src", dir, nil, nil, nil, nil, dst, true, false)
+	err := process(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/src",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "old"},
+			NewEntry: &filer_pb.Entry{
+				Name:        "new",
+				Attributes:  &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4},
+				RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4},
+			},
+			NewParentPath: "/src",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(old); err != nil || string(got) != "keep" {
+		t.Fatalf("old backup = %q, %v, want keep", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new")); !os.IsNotExist(err) {
+		t.Fatalf("expected no placeholder at new name, got %v", err)
+	}
+}
+
 type guardedRenameSink struct {
 	recordingSyncSink
 	sourcePath util.FullPath
@@ -264,6 +296,12 @@ func TestGenProcessFunctionRenameMoverKeepsOldWhenDeletesDisabled(t *testing.T) 
 // An in-place update (same dir + same name) must route to UpdateEntry, never the
 // rename create-then-delete path — otherwise it would delete the key it just wrote.
 func TestGenProcessFunctionInPlaceUpdateUsesUpdateEntry(t *testing.T) {
+	t.Run("explicit parent", func(t *testing.T) { checkInPlaceUpdate(t, "/foo/dir") })
+	t.Run("omitted parent", func(t *testing.T) { checkInPlaceUpdate(t, "") })
+}
+
+func checkInPlaceUpdate(t *testing.T, newParentPath string) {
+	t.Helper()
 	dataSink := &recordingSyncSink{updateFoundExisting: true}
 	processFn := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dataSink, true, false)
 
@@ -272,7 +310,7 @@ func TestGenProcessFunctionInPlaceUpdateUsesUpdateEntry(t *testing.T) {
 		EventNotification: &filer_pb.EventNotification{
 			OldEntry:      &filer_pb.Entry{Name: "file.txt"},
 			NewEntry:      &filer_pb.Entry{Name: "file.txt"},
-			NewParentPath: "/foo/dir",
+			NewParentPath: newParentPath,
 		},
 	})
 	if err != nil {
@@ -280,7 +318,8 @@ func TestGenProcessFunctionInPlaceUpdateUsesUpdateEntry(t *testing.T) {
 	}
 
 	if len(dataSink.updateKeys) != 1 || dataSink.updateKeys[0] != "/dest/dir/file.txt" {
-		t.Fatalf("update keys = %v, want [/dest/dir/file.txt]", dataSink.updateKeys)
+		t.Fatalf("update keys = %v, want [/dest/dir/file.txt] (calls=%v creates=%v deletes=%v)",
+			dataSink.updateKeys, dataSink.ordered, dataSink.createKeys, dataSink.deleteKeys)
 	}
 	if len(dataSink.createKeys) != 0 || len(dataSink.deleteKeys) != 0 {
 		t.Fatalf("in-place update must not create or delete: creates=%v deletes=%v", dataSink.createKeys, dataSink.deleteKeys)
@@ -312,6 +351,33 @@ func TestGenProcessFunctionInPlaceUpdateFallbackDeletesBeforeCreate(t *testing.T
 	if len(dataSink.deleteKeys) != 1 || dataSink.deleteKeys[0] != "/dest/dir/file.txt" ||
 		len(dataSink.createKeys) != 1 || dataSink.createKeys[0] != "/dest/dir/file.txt" {
 		t.Fatalf("fallback keys: deletes=%v creates=%v, want both [/dest/dir/file.txt]", dataSink.deleteKeys, dataSink.createKeys)
+	}
+}
+
+// A directory missing on the sink is created without a delete: a child copied
+// concurrently may have created it, and a recursive delete would drop that child.
+func TestGenProcessFunctionInPlaceDirUpdateFallbackDoesNotDelete(t *testing.T) {
+	for _, parent := range []string{"/foo", ""} {
+		dataSink := &recordingSyncSink{updateFoundExisting: false}
+		processFn := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dataSink, true, false)
+
+		err := processFn(&filer_pb.SubscribeMetadataResponse{
+			Directory: "/foo",
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      &filer_pb.Entry{Name: "dir", IsDirectory: true},
+				NewEntry:      &filer_pb.Entry{Name: "dir", IsDirectory: true},
+				NewParentPath: parent,
+			},
+		})
+		if err != nil {
+			t.Fatalf("parent %q: %v", parent, err)
+		}
+		if got, want := dataSink.ordered, []string{"update", "create"}; !equalSyncStrings(got, want) {
+			t.Fatalf("parent %q: call order = %v, want %v", parent, got, want)
+		}
+		if len(dataSink.createKeys) != 1 || dataSink.createKeys[0] != "/dest/dir" {
+			t.Fatalf("parent %q: creates = %v, want [/dest/dir]", parent, dataSink.createKeys)
+		}
 	}
 }
 
@@ -471,6 +537,48 @@ func TestGenProcessFunctionSyncCursorRenames(t *testing.T) {
 			}
 			if !equalSyncStrings(dataSink.createKeys, tt.wantCreate) || !equalSyncStrings(dataSink.deleteKeys, tt.wantDelete) || len(dataSink.updateKeys) > 0 {
 				t.Fatalf("create %v delete %v update %v, want create %v delete %v", dataSink.createKeys, dataSink.deleteKeys, dataSink.updateKeys, tt.wantCreate, tt.wantDelete)
+			}
+		})
+	}
+}
+
+func TestGenProcessFunctionKeepsDeletesOffFolderTimesOut(t *testing.T) {
+	folder := func(mime string, mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "a", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mime: mime, Mtime: mtime}}
+	}
+	for name, tc := range map[string]struct {
+		newEntry *filer_pb.Entry
+		want     []string
+	}{
+		"times saved":         {folder(s3_constants.FolderMimeType, 2), nil},
+		"folder object added": {folder("text/plain", 1), []string{"/dest/dir/a"}},
+		"mode changed": {func() *filer_pb.Entry {
+			entry := folder(s3_constants.FolderMimeType, 2)
+			entry.Attributes.FileMode = 0700
+			return entry
+		}(), []string{"/dest/dir/a"}},
+		"remote object changed": {func() *filer_pb.Entry {
+			entry := folder(s3_constants.FolderMimeType, 1)
+			entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteETag: "new", RemoteSize: 4}
+			return entry
+		}(), []string{"/dest/dir/a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dataSink := &recordingSyncSink{}
+			processFn := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dataSink, false, false)
+			err := processFn(&filer_pb.SubscribeMetadataResponse{
+				Directory: "/foo/dir",
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      folder(s3_constants.FolderMimeType, 1),
+					NewEntry:      tc.newEntry,
+					NewParentPath: "/foo/dir",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !equalSyncStrings(dataSink.createKeys, tc.want) || len(dataSink.ordered) != len(tc.want) {
+				t.Fatalf("calls = %v creates = %v, want creates %v", dataSink.ordered, dataSink.createKeys, tc.want)
 			}
 		})
 	}

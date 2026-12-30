@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"io"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -56,6 +57,35 @@ type verifiedNeedle struct {
 	checksum       needle.CRC
 }
 
+// lookup is v.nm.Get with the error of an index that could not be read, which does
+// not tell that the needle is gone.
+func (v *Volume) lookup(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
+	if nv, ok, err = v.searchIndex(id); err != nil {
+		v.checkReadWriteError(err)
+	}
+	return nv, ok, err
+}
+
+// searchIndex is lookup for a caller that counts the error itself.
+func (v *Volume) searchIndex(id NeedleId) (nv *needle_map.NeedleValue, ok bool, err error) {
+	switch nm := v.nm.(type) {
+	case *SortedFileNeedleMap:
+		// The index of a read-only volume is a file: the lookup is one of the reads
+		// of its disk, and refused while that hangs.
+		reads := backend.DiskReadsOf(filepath.Dir(nm.dbFileName))
+		if err = reads.Begin(); err != nil {
+			return nil, false, err
+		}
+		nv, ok, err = nm.lookup(id)
+		reads.End()
+	case *LevelDbNeedleMap:
+		nv, ok, err = nm.lookup(id)
+	default:
+		nv, ok = v.nm.Get(id)
+	}
+	return nv, ok, err
+}
+
 // read fills in Needle content by looking up n.Id from NeedleMapper
 func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSizeFn func(size Size)) (count int, err error) {
 	v.dataFileAccessLock.RLock()
@@ -70,7 +100,10 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 		return -1, ErrorNotFound
 	}
 
-	nv, ok := v.nm.Get(n.Id)
+	nv, ok, err := v.lookup(n.Id)
+	if err != nil {
+		return 0, err
+	}
 	if !ok || nv.Offset.IsZero() {
 		return -1, ErrorNotFound
 	}
@@ -85,6 +118,13 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 		}
 	}
 	if readSize == 0 {
+		// An empty file still has a cookie, which callers compare with theirs.
+		stored, err := v.readNeedleHeaderOf(n.Id, nv.Offset, readSize)
+		if err != nil {
+			return 0, err
+		}
+		v.checkReadWriteError(nil)
+		n.Cookie = stored.Cookie
 		return 0, nil
 	}
 	if onReadSizeFn != nil {
@@ -166,9 +206,9 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 	if v.nm == nil {
 		return 0, false, nil
 	}
-	nv, ok := v.nm.Get(id)
-	if !ok || nv.Offset.IsZero() {
-		return 0, false, nil
+	nv, ok, err := v.lookup(id)
+	if err != nil || !ok || nv.Offset.IsZero() {
+		return 0, false, err
 	}
 	return nv.Size, true, nil
 }
@@ -187,7 +227,10 @@ func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle
 	if v.nm == nil {
 		return nil, ErrorNotFound
 	}
-	nv, ok := v.nm.Get(id)
+	nv, ok, err := v.lookup(id)
+	if err != nil {
+		return nil, err
+	}
 	if !ok || nv.Offset.IsZero() {
 		return nil, ErrorNotFound
 	}
@@ -198,7 +241,13 @@ func (v *Volume) ReadNeedleHeader(id NeedleId, readDeleted bool) (*needle.Needle
 		}
 		size = -size
 	}
-	offset := nv.Offset.ToActualOffset()
+	return v.readNeedleHeaderOf(id, nv.Offset, size)
+}
+
+// readNeedleHeaderOf reads id's record at the index entry's offset, for a
+// caller holding dataFileAccessLock.
+func (v *Volume) readNeedleHeaderOf(id NeedleId, entryOffset Offset, size Size) (*needle.Needle, error) {
+	offset := entryOffset.ToActualOffset()
 	n, err := v.readNeedleHeaderAt(offset, size)
 	if err == needle.ErrorSizeMismatch && OffsetSize == 4 {
 		n, err = v.readNeedleHeaderAt(offset+int64(MaxPossibleVolumeSize), size)
@@ -466,11 +515,14 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
 		return ErrorNotFound
 	}
-	nv, ok := v.nm.Get(n.Id)
+	nv, ok, err := v.lookup(n.Id)
 	if readOption.HasSlowRead {
 		v.dataFileAccessLock.RUnlock()
 	}
 
+	if err != nil {
+		return err
+	}
 	if !ok || nv.Offset.IsZero() {
 		return ErrorNotFound
 	}
@@ -519,7 +571,10 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 			if v.nm == nil {
 				return ErrorNotFound
 			}
-			refreshed, found := v.nm.Get(n.Id)
+			refreshed, found, err := v.lookup(n.Id)
+			if err != nil {
+				return err
+			}
 			if err := v.verifyMovedRecord(n, refreshed, found, readOption); err != nil {
 				return err
 			}
@@ -589,8 +644,11 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 				return ErrorNotFound
 			}
 			// the volume is compacted
-			nv, ok = v.nm.Get(n.Id)
-			if err := v.verifyMovedRecord(n, nv, ok, readOption); err != nil {
+			nv, ok, err = v.lookup(n.Id)
+			if err == nil {
+				err = v.verifyMovedRecord(n, nv, ok, readOption)
+			}
+			if err != nil {
 				if readOption.HasSlowRead {
 					v.dataFileAccessLock.RUnlock()
 				}

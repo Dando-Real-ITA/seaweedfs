@@ -47,8 +47,15 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 		return nil, fuse.ENOENT
 	}
 
+	buffered := in.ReadFlags&fuse.READ_LOCKOWNER == 0
+	if buffered && fh.formerEnd.readBegins(int64(in.Offset), int64(in.Size)) {
+		go fh.tellLonger() // a notify can wait for this read
+	}
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Read", fh.fh, util.SharedLock)
 	defer func() { fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock) }()
+	if buffered {
+		defer fh.formerEnd.readEnds(int64(in.Offset), int64(in.Size))
+	}
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
@@ -128,6 +135,18 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 			fmt.Printf("\ncompare %v [%d,%d) size:%d againSame:%v againCorrect:%v\n", fh.mirrorFile.Name(), offset, offset+totalRead, totalRead, againSame, againCorrect)
 			//fmt.Printf("read mirrow data: %v\n", mirrorData)
 			//fmt.Printf("read actual data: %v\n", againBuff[:totalRead])
+		}
+	}
+
+	// A direct read is answered short as it is: the program takes that for the
+	// end of the file, or the kernel follows up with a buffered one.
+	if totalRead < int64(len(buff)) && buffered {
+		if totalRead, err = fh.readFormer(ctx, buff, offset, totalRead); err != nil {
+			if ctx.Err() != nil {
+				return nil, fuse.EINTR
+			}
+			glog.V(0).Infof("file handle read %s at %d: %v", fh.FullPath(), offset, err)
+			return nil, fuse.Status(syscall.ESTALE)
 		}
 	}
 

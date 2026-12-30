@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go/service/iam"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -240,7 +241,7 @@ func (iama *IamApiServer) GetAccessKeyLastUsed(s3cfg *iam_pb.S3ApiConfiguration,
 func (iama *IamApiServer) CreateUser(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *CreateUserResponse) {
 	resp = &CreateUserResponse{}
 	userName := values.Get("UserName")
-	resp.CreateUserResult.User = iamlib.NewUser(userName)
+	resp.CreateUserResult.User.User = iamlib.NewUser(userName)
 	s3cfg.Identities = append(s3cfg.Identities, &iam_pb.Identity{Name: userName})
 	return resp
 }
@@ -288,7 +289,7 @@ func (iama *IamApiServer) GetUser(s3cfg *iam_pb.S3ApiConfiguration, userName str
 	resp = &GetUserResponse{}
 	for _, ident := range s3cfg.Identities {
 		if userName == ident.Name {
-			resp.GetUserResult.User = iamlib.NewUser(ident.Name)
+			resp.GetUserResult.User.User = iamlib.NewUser(ident.Name)
 			return resp, nil
 		}
 	}
@@ -318,6 +319,9 @@ func (iama *IamApiServer) UpdateUser(s3cfg *iam_pb.S3ApiConfiguration, values ur
 	// No-op if renaming to the same name
 	if newUserName == userName {
 		return resp, nil
+	}
+	if nameErr := credential.ValidateUserOrGroupName(newUserName); nameErr != nil {
+		return resp, &IamError{Code: "ValidationError", Error: nameErr}
 	}
 
 	// Check for name collision before renaming
@@ -374,6 +378,9 @@ func GetPolicyDocument(policy *string) (policy_engine.PolicyDocument, error) {
 	if err := json.Unmarshal([]byte(*policy), &policyDocument); err != nil {
 		return policy_engine.PolicyDocument{}, err
 	}
+	if err := policy_engine.ValidatePolicy(&policyDocument); err != nil {
+		return policy_engine.PolicyDocument{}, err
+	}
 	return policyDocument, nil
 }
 
@@ -410,6 +417,18 @@ type IamError struct {
 	Error error
 }
 
+// checkInlinePolicy refuses, before anything is written, a document that the
+// credential store would keep without its Condition or Deny.
+func (iama *IamApiServer) checkInlinePolicy(document policy_engine.PolicyDocument) *IamError {
+	if iama.iam == nil || iama.iam.GetCredentialManager() == nil {
+		return nil
+	}
+	if err := iama.iam.GetCredentialManager().CheckInlinePolicy(document); err != nil {
+		return &IamError{Code: iam.ErrCodeInvalidInputException, Error: err}
+	}
+	return nil
+}
+
 // https://docs.aws.amazon.com/IAM/latest/APIReference/API_PutUserPolicy.html
 func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *PutUserPolicyResponse, iamError *IamError) {
 	resp = &PutUserPolicyResponse{}
@@ -422,6 +441,9 @@ func (iama *IamApiServer) PutUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 	}
 	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
+	}
+	if iamError = iama.checkInlinePolicy(policyDocument); iamError != nil {
+		return resp, iamError
 	}
 
 	// Verify the user exists before persisting the policy
@@ -485,7 +507,7 @@ func (iama *IamApiServer) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 				if err != nil {
 					return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 				}
-				resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+				resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 				return resp, nil
 			} else {
 				// User's inline policies exist but this specific policy does not
@@ -552,7 +574,7 @@ func (iama *IamApiServer) GetUserPolicy(s3cfg *iam_pb.S3ApiConfiguration, values
 		if err != nil {
 			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
 		}
-		resp.GetUserPolicyResult.PolicyDocument = string(policyDocumentJSON)
+		resp.GetUserPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 		return resp, nil
 	}
 	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf(USER_DOES_NOT_EXIST, userName)}
@@ -764,9 +786,6 @@ func (iama *IamApiServer) CreatePolicyVersion(s3cfg *iam_pb.S3ApiConfiguration, 
 	if err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
-	if _, err := GetActions(&policyDocument); err != nil {
-		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
-	}
 
 	policies := Policies{}
 	if err = iama.s3ApiConfig.GetPolicies(&policies); err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
@@ -854,7 +873,7 @@ func (iama *IamApiServer) GetPolicyVersion(s3cfg *iam_pb.S3ApiConfiguration, val
 	}
 
 	isDefault := true
-	document := string(policyDocumentJSON)
+	document := iamlib.PolicyDocumentText(policyDocumentJSON)
 	resp.GetPolicyVersionResult.PolicyVersion = iam.PolicyVersion{
 		VersionId:        &versionId,
 		IsDefaultVersion: &isDefault,
@@ -1136,8 +1155,8 @@ func GetActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
 		}
 		for _, resource := range statement.Resource.Strings() {
-			// Parse "arn:aws:s3:::my-bucket/shared/*"
-			res := strings.Split(resource, ":")
+			// Parse "arn:aws:s3:::my-bucket/shared/*"; the path may hold colons itself
+			res := strings.SplitN(resource, ":", 6)
 			if len(res) != 6 || res[0] != "arn" || res[1] != "aws" || res[2] != "s3" {
 				continue
 			}
@@ -1361,6 +1380,25 @@ func persistIdentity(ctx context.Context, cm *credential.CredentialManager, s3cf
 	return cm.UpdateUser(ctx, userName, ident)
 }
 
+// persistGroupAction writes the one group that a group action changed in s3cfg through the
+// credential manager. It does nothing and returns false for the other actions.
+func persistGroupAction(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (bool, error) {
+	groupName := values.Get("GroupName")
+	switch values.Get("Action") {
+	case "DeleteGroup":
+		return true, cm.DeleteGroup(ctx, groupName)
+	case "UpdateGroup", "AddUserToGroup", "RemoveUserFromGroup", "AttachGroupPolicy", "DetachGroupPolicy":
+	default:
+		return false, nil
+	}
+	for _, g := range s3cfg.Groups {
+		if g.Name == groupName {
+			return true, cm.UpdateGroup(ctx, g)
+		}
+	}
+	return true, credential.ErrGroupNotFound
+}
+
 // persistRenamedIdentity writes a user renamed from oldName to newName by UpdateUser through the
 // credential manager: the identity, the groups that listed the old name and the service accounts
 // it parented. UpdateUser under the old name moves the record in stores that treat a changed Name
@@ -1408,6 +1446,94 @@ func deleteIdentity(ctx context.Context, cm *credential.CredentialManager, userN
 	return nil
 }
 
+// persistRenamedGroup moves a group renamed by UpdateGroup to its new name through the credential
+// manager. The old group stays complete until the new one is, so a failure does not change what
+// members may do.
+func persistRenamedGroup(ctx context.Context, cm *credential.CredentialManager, s3cfg *iam_pb.S3ApiConfiguration, oldName, newName string) error {
+	policyNames, err := cm.ListGroupInlinePolicies(ctx, oldName)
+	if err != nil {
+		return fmt.Errorf("list inline policies for group %s: %w", oldName, err)
+	}
+	var group *iam_pb.Group
+	for _, g := range s3cfg.Groups {
+		if g.Name == newName {
+			group = g
+		}
+	}
+	if err := createEmptyGroup(ctx, cm, newName); err != nil {
+		return err
+	}
+	for _, policyName := range policyNames {
+		var doc *policy_engine.PolicyDocument
+		if doc, err = cm.GetGroupInlinePolicy(ctx, oldName, policyName); err == nil && doc != nil {
+			err = cm.PutGroupInlinePolicy(ctx, newName, policyName, *doc)
+		}
+		if err != nil {
+			err = fmt.Errorf("copy inline policy %s to group %s: %w", policyName, newName, err)
+			break
+		}
+	}
+	if err == nil {
+		// The group gets its members last, when all of its policies are in place.
+		err = cm.UpdateGroup(ctx, group)
+	}
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if cleanupErr := removeGroup(cleanupCtx, cm, newName, policyNames); cleanupErr != nil {
+			glog.Warningf("remove group %s after a failed rename: %v", newName, cleanupErr)
+		}
+		return err
+	}
+	if err := removeGroup(ctx, cm, oldName, policyNames); err != nil {
+		glog.Warningf("group %s is renamed to %s but is still stored under its old name; delete group %s to finish: %v", oldName, newName, oldName, err)
+		return err
+	}
+	return nil
+}
+
+// createEmptyGroup creates a group that has nothing yet, not even the inline policies that an
+// earlier group left under the name.
+func createEmptyGroup(ctx context.Context, cm *credential.CredentialManager, groupName string) error {
+	if err := cm.CreateGroup(ctx, &iam_pb.Group{Name: groupName}); err != nil {
+		return fmt.Errorf("create group %s: %w", groupName, err)
+	}
+	policyNames, err := cm.ListGroupInlinePolicies(ctx, groupName)
+	if err == nil {
+		err = deleteGroupInlinePolicies(ctx, cm, groupName, policyNames)
+	}
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if cleanupErr := cm.DeleteGroup(cleanupCtx, groupName); cleanupErr != nil {
+			glog.Warningf("remove group %s after a failed creation: %v", groupName, cleanupErr)
+		}
+		return fmt.Errorf("clear the inline policies of an earlier group %s: %w", groupName, err)
+	}
+	return nil
+}
+
+// removeGroup deletes a group's record and then its inline policies, so that a group is never
+// left with only some of them. A policy that stays behind goes when the name is used again.
+func removeGroup(ctx context.Context, cm *credential.CredentialManager, groupName string, policyNames []string) error {
+	if err := cm.DeleteGroup(ctx, groupName); err != nil {
+		return fmt.Errorf("delete group %s: %w", groupName, err)
+	}
+	if err := deleteGroupInlinePolicies(ctx, cm, groupName, policyNames); err != nil {
+		glog.Warningf("after deleting group %s: %v", groupName, err)
+	}
+	return nil
+}
+
+func deleteGroupInlinePolicies(ctx context.Context, cm *credential.CredentialManager, groupName string, policyNames []string) error {
+	for _, policyName := range policyNames {
+		if err := cm.DeleteGroupInlinePolicy(ctx, groupName, policyName); err != nil {
+			return fmt.Errorf("remove inline policy %s from group %s: %w", policyName, groupName, err)
+		}
+	}
+	return nil
+}
+
 func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	// Lock to prevent concurrent read-modify-write race conditions
 	policyLock.Lock()
@@ -1429,7 +1555,7 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	glog.V(4).Infof("DoActions: %+v", iamlib.RedactSensitiveFormValues(values))
 	var response iamlib.RequestIDSetter
 	changed := true
-	// persisted is set by the actions that wrote one identity through the credential manager
+	// persisted is set by the actions that wrote one record through the credential manager
 	// instead of SaveConfiguration; the in-memory identity maps are reloaded after them too.
 	persisted := false
 	switch r.Form.Get("Action") {
@@ -1722,6 +1848,15 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 			writeIamErrorResponse(w, r, reqID, err)
 			return
 		}
+		if iama.iam != nil {
+			if cm := iama.iam.GetCredentialManager(); cm != nil {
+				if err := createEmptyGroup(r.Context(), cm, values.Get("GroupName")); err != nil {
+					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
+					return
+				}
+				changed, persisted = false, true
+			}
+		}
 	case "DeleteGroup":
 		var err *IamError
 		response, err = iama.DeleteGroup(s3cfg, values)
@@ -1735,6 +1870,25 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeIamErrorResponse(w, r, reqID, err)
 			return
+		}
+		// A rename moves the group's inline policies too, which a full save does not.
+		groupName, newGroupName := values.Get("GroupName"), values.Get("NewGroupName")
+		if newGroupName != "" && newGroupName != groupName {
+			var cm *credential.CredentialManager
+			if iama.iam != nil {
+				cm = iama.iam.GetCredentialManager()
+			}
+			if cm == nil {
+				if err := migrateGroupInlinePolicies(iama, groupName, newGroupName); err != nil {
+					glog.Warningf("Failed to migrate inline policies for group rename %s -> %s: %v", groupName, newGroupName, err)
+				}
+			} else {
+				if err := persistRenamedGroup(r.Context(), cm, s3cfg, groupName, newGroupName); err != nil {
+					writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
+					return
+				}
+				changed, persisted = false, true
+			}
 		}
 	case "GetGroup":
 		var err *IamError
@@ -1827,6 +1981,18 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 		errorResponse := newErrorResponse("InvalidAction", fmt.Sprintf("The action %s is not valid for this endpoint", values.Get("Action")), reqID)
 		s3err.WriteXMLResponse(w, r, http.StatusNotFound, errorResponse)
 		return
+	}
+	if changed && iama.iam != nil {
+		if cm := iama.iam.GetCredentialManager(); cm != nil {
+			// A full save would also write back every other record as it was loaded, and remove
+			// those that another server has added since.
+			var err error
+			if persisted, err = persistGroupAction(r.Context(), cm, s3cfg, values); err != nil {
+				writeIamErrorResponse(w, r, reqID, &IamError{Code: s3api.CredentialErrToIamErrCode(err), Error: err})
+				return
+			}
+			changed = !persisted
+		}
 	}
 	if changed {
 		err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg)

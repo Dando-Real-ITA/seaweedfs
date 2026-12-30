@@ -49,6 +49,21 @@ type DataNode struct {
 	// diskMetas holds each physical disk's tags, type, and capacity from the
 	// heartbeat DiskTags, including disks with no volumes or EC shards.
 	diskMetas map[uint32]diskMeta
+	// stalledDisks is nil while the server finishes its writes to every disk.
+	// Read on the assign path without the node lock.
+	stalledDisks atomic.Pointer[stalledDisks]
+}
+
+// stalledDisks are the disks of a server on which a write has been running for
+// several seconds, as its heartbeat tells.
+type stalledDisks struct {
+	// disks are all disks of the server as last reported
+	disks []*master_pb.DiskTag
+	// volumes are those the server reported on such a disk
+	volumes map[needle.VolumeId]bool
+	// slots are the free volume slots of the server at that time, by disk type,
+	// and otherSlots those on its other disks
+	slots, otherSlots map[types.DiskType]int64
 }
 
 type diskMeta struct {
@@ -234,12 +249,11 @@ func (dn *DataNode) DeltaUpdateVolumes(newVolumes, deletedVolumes []storage.Volu
 	return
 }
 
+// AdjustMaxVolumeCounts records the volume slots a volume server reports per
+// disk type. Disks that fail, or are low on space and empty, have 0. A type that
+// is not reported keeps its count: heartbeats that carry only changes have none.
 func (dn *DataNode) AdjustMaxVolumeCounts(maxVolumeCounts map[string]uint32) {
 	for diskType, maxVolumeCount := range maxVolumeCounts {
-		if maxVolumeCount == 0 {
-			// the volume server may have set the max to zero
-			continue
-		}
 		dt := types.ToDiskType(diskType)
 		currentDiskUsage := dn.diskUsages.getOrCreateDisk(dt)
 		currentDiskUsageMaxVolumeCount := atomic.LoadInt64(&currentDiskUsage.maxVolumeCount)
@@ -255,14 +269,13 @@ func (dn *DataNode) AdjustMaxVolumeCounts(maxVolumeCounts map[string]uint32) {
 
 // AdjustDiskUsageBytes records the physical filesystem capacity a volume server
 // reports per disk type, applied as a delta so it flows through the same
-// aggregation as the volume counts. Mirrors AdjustMaxVolumeCounts; entries with a
-// zero total are treated as "not reported" and skipped.
+// aggregation as the volume counts. Mirrors AdjustMaxVolumeCounts.
 func (dn *DataNode) AdjustDiskUsageBytes(diskTotalBytes, diskFreeBytes map[string]uint64) {
 	for diskType, totalBytes := range diskTotalBytes {
-		// Unlike maxVolumeCount, a 0 here is not "unset" but "not reported": let it
-		// flow through so a later heartbeat that drops physical-capacity reporting
-		// (e.g. statfs starts failing) clears the stale bytes and the gate falls
-		// back to slot-only instead of trusting outdated capacity.
+		// A 0 here is "not reported": let it flow through so a later heartbeat
+		// that drops physical-capacity reporting (e.g. statfs starts failing)
+		// clears the stale bytes and the gate falls back to slot-only instead of
+		// trusting outdated capacity.
 		dt := types.ToDiskType(diskType)
 		currentDiskUsage := dn.diskUsages.getOrCreateDisk(dt)
 		currentTotal := atomic.LoadInt64(&currentDiskUsage.diskTotalBytes)
@@ -587,4 +600,21 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 	dn.Lock()
 	dn.diskMetas = metas
 	dn.Unlock()
+}
+
+// onStalledDisk reports whether the node's copy of vid is on a stalled disk.
+func (dn *DataNode) onStalledDisk(vid needle.VolumeId) bool {
+	stalled := dn.stalledDisks.Load()
+	return stalled != nil && stalled.volumes[vid]
+}
+
+// slotsOffStalledDisks lowers free, the volume slots left on the node for
+// diskType, to those left on disks that are not stalled. The server puts a new
+// volume on one of these first, so a slot taken since its report was there.
+func (dn *DataNode) slotsOffStalledDisks(diskType types.DiskType, free int64) int64 {
+	if stalled := dn.stalledDisks.Load(); stalled != nil {
+		taken := max(0, stalled.slots[diskType]-free)
+		return min(free, stalled.otherSlots[diskType]-taken)
+	}
+	return free
 }

@@ -87,9 +87,6 @@ func checkPreconditions(w http.ResponseWriter, r *http.Request, entry *filer.Ent
 	return false
 }
 
-// etagListMatches reports whether an If-Match or If-None-Match value, "*" or a
-// list of entity tags, matches etag (RFC 9110 13.1.1, 13.1.2). If-Match uses the
-// strong comparison, so a weak tag never matches; If-None-Match the weak one.
 func setDefaultTextCharset(mimeType string) string {
 	if mimeType == "" {
 		return ""
@@ -121,50 +118,8 @@ func setDefaultTextCharset(mimeType string) string {
 	return mimeType
 }
 
-func etagListMatches(header, etag string, weak bool) bool {
-	if strings.TrimSpace(header) == "*" {
-		return true
-	}
-	for _, tag := range splitETagList(header) {
-		tag = strings.TrimSpace(tag)
-		if strings.HasPrefix(tag, "W/") {
-			if !weak {
-				continue
-			}
-			tag = tag[len("W/"):]
-		}
-		// Empty list elements are ignored, so padding like a trailing
-		// comma cannot match an empty opaque tag.
-		if tag == "" {
-			continue
-		}
-		if util.CanonicalizeETag(tag) == util.CanonicalizeETag(etag) {
-			return true
-		}
-	}
-	return false
-}
-
-// splitETagList splits an entity-tag list on the commas between tags; a comma
-// inside a quoted opaque tag does not split.
-func splitETagList(header string) []string {
-	var tags []string
-	start, quoted := 0, false
-	for i := 0; i < len(header); i++ {
-		switch header[i] {
-		case '"':
-			quoted = !quoted
-		case ',':
-			if !quoted {
-				tags = append(tags, header[start:i])
-				start = i + 1
-			}
-		}
-	}
-	return append(tags, header[start:])
-}
-
 func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(filer.WithReplicaRead(r.Context()))
 	ctx := r.Context()
 	path := r.URL.Path
 	isForDirectory := strings.HasSuffix(path, "/")
@@ -314,19 +269,21 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 		if entry.IsInRemoteOnly() {
 			dir, name := entry.FullPath.DirAndName()
 			readDir, readName := fs.filer.RemoteReadPath(entry, dir, name)
+			// Every part is shorter than the content, so a whole read is not one.
+			multipart := strings.Contains(r.Header.Get("Range"), ",") && size != totalSize
 			var mountedLocation *remote_pb.RemoteStorageLocation
 			if fs.filer.RemoteStorage != nil {
 				_, mountedLocation = fs.filer.RemoteStorage.FindMountDirectory(entry.FullPath)
 			}
 			cacheWait := remote_storage.CacheWaitTimeout(entry.Remote.RemoteSize, mountedLocation)
 			if cacheWait <= 0 {
-				streamFn, err := fs.streamFromRemoteOnly(ctx, r, readDir, readName, offset, size, statOrigin)
+				streamFn, err := fs.streamFromRemoteOnly(ctx, multipart, readDir, readName, offset, size, statOrigin)
 				if errors.Is(err, filer_pb.ErrNotFound) && (readDir != dir || readName != name) {
 					// the pending copy finished and its source went away since
 					// the entry was read; serve what the entry names now
 					if fresh, findErr := fs.filer.FindEntry(ctx, entry.FullPath); findErr == nil {
 						freshDir, freshName := fs.filer.RemoteReadPath(fresh, dir, name)
-						return fs.streamFromRemoteOnly(ctx, r, freshDir, freshName, offset, size, statOriginAt(freshDir, freshName))
+						return fs.streamFromRemoteOnly(ctx, multipart, freshDir, freshName, offset, size, statOriginAt(freshDir, freshName))
 					}
 				}
 				return streamFn, err
@@ -335,7 +292,7 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 			// serve straight from the origin once the wait expires while the
 			// detached cache keeps filling for later reads.
 			cacheCtx, cancelCache := context.WithTimeout(ctx, cacheWait)
-			resp, err := fs.CacheRemoteObjectToLocalCluster(cacheCtx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+			resp, err := fs.CacheRemoteObjectToLocalCluster(filer.WithPrimaryRead(cacheCtx), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 				Directory: dir,
 				Name:      name,
 			})
@@ -355,17 +312,34 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 				// A multipart Range prepares every part before writing any, which
 				// would hold one open origin connection per part and leak them
 				// when a later prepare fails; keep those on the 503 retry path.
-				if !strings.Contains(r.Header.Get("Range"), ",") {
+				if !multipart {
 					glog.V(1).InfofCtx(ctx, "stream %s from remote while caching: %v", entry.FullPath, err)
-					if streamFn, remoteErr := fs.streamFromRemote(ctx, readDir, readName, offset, size); remoteErr == nil {
-						return streamFn, nil
-					} else {
-						glog.WarningfCtx(ctx, "stream %s from remote: %v", entry.FullPath, remoteErr)
+					etag, replaced := entry.Remote.RemoteETag, false
+					var remoteErr error
+					if IsPermanentCacheError(err) {
+						// without a fill nothing has the entry follow a replaced object
+						etag, replaced, remoteErr = fs.liveRemoteObject(ctx, r, entry, readDir, readName)
 					}
+					var streamFn filer.DoStreamContent
+					if remoteErr == nil {
+						streamFn, remoteErr = fs.streamFromRemote(ctx, readDir, readName, etag, offset, size)
+					}
+					if remoteErr == nil {
+						if replaced {
+							w.Header().Del("ETag")
+						}
+						return streamFn, nil
+					}
+					glog.WarningfCtx(ctx, "stream %s from remote: %v", entry.FullPath, remoteErr)
 				}
 				// Origin unreadable: tag with sentinel so caller maps to 503 + Retry-After.
 				glog.WarningfCtx(ctx, "CacheRemoteObjectToLocalCluster %s: %v", entry.FullPath, err)
 				return nil, fmt.Errorf("cache %s: %w", entry.FullPath, ErrCacheNotReady)
+			}
+			// The headers already answer with the size and ETag of the entry, and an
+			// entry that changed during the fill comes back without chunks.
+			if src := entry.ToProtoEntry(); len(resp.Entry.GetChunks()) == 0 || !sameRemoteObject(src, resp.Entry) || filer.FileSize(resp.Entry) != filer.FileSize(src) {
+				return nil, fmt.Errorf("%s changed while it was cached: %w", entry.FullPath, ErrCacheNotReady)
 			}
 			chunks = resp.Entry.GetChunks()
 		}
@@ -406,16 +380,16 @@ func (fs *FilerServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request) 
 // caching, leaving the origin as its only source. A multipart Range prepares
 // every part before writing any, so those open the origin at write time instead
 // of holding one connection per part through the whole preparation.
-func (fs *FilerServer) streamFromRemoteOnly(ctx context.Context, r *http.Request, dir, name string, offset, size int64, statOrigin func() error) (filer.DoStreamContent, error) {
+func (fs *FilerServer) streamFromRemoteOnly(ctx context.Context, multipart bool, dir, name string, offset, size int64, statOrigin func() error) (filer.DoStreamContent, error) {
 	fullPath := util.FullPath(dir).Child(name)
-	if strings.Contains(r.Header.Get("Range"), ",") {
+	if multipart {
 		// Stat first so a missing or unreachable origin still picks the response
 		// status, which the multipart body would otherwise have committed.
 		if err := statOrigin(); err != nil {
 			return nil, fs.remoteReadError(ctx, fullPath, err)
 		}
 		return func(writer io.Writer) error {
-			streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, offset, size)
+			streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, "", offset, size)
 			if remoteErr != nil {
 				stats.FilerHandlerCounter.WithLabelValues(stats.ErrorReadStream).Inc()
 				return remoteErr
@@ -423,7 +397,7 @@ func (fs *FilerServer) streamFromRemoteOnly(ctx context.Context, r *http.Request
 			return streamFn(writer)
 		}, nil
 	}
-	streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, offset, size)
+	streamFn, remoteErr := fs.streamFromRemote(ctx, dir, name, "", offset, size)
 	if remoteErr != nil {
 		return nil, fs.remoteReadError(ctx, fullPath, remoteErr)
 	}
@@ -440,6 +414,29 @@ func (fs *FilerServer) remoteReadError(ctx context.Context, fullPath util.FullPa
 		return filer_pb.ErrNotFound
 	}
 	return fmt.Errorf("read %s: %w", fullPath, ErrCacheNotReady)
+}
+
+// liveRemoteObject names the object that the origin has at dir/name now, to pin
+// a read that no fill vouches for. Only an object of the entry's size fits the
+// headers already set, and only the entry's own object a request conditional on
+// its version.
+func (fs *FilerServer) liveRemoteObject(ctx context.Context, r *http.Request, entry *filer.Entry, dir, name string) (etag string, replaced bool, err error) {
+	client, remoteLocation, err := fs.mountedRemoteClient(ctx, dir, name)
+	if err != nil {
+		return "", false, err
+	}
+	live, err := client.StatFile(remoteLocation)
+	if err != nil {
+		return "", false, err
+	}
+	if live.RemoteSize != entry.Remote.RemoteSize {
+		return "", false, fmt.Errorf("the origin has %d bytes, the entry %d", live.RemoteSize, entry.Remote.RemoteSize)
+	}
+	replaced = !remote_storage.StillCurrent(entry.Remote, live)
+	if replaced && (r.Header.Get("If-Match") != "" || r.Header.Get("If-Unmodified-Since") != "" || r.Header.Get("If-Range") != "") {
+		return "", false, errors.New("the origin has another object than the request is conditional on")
+	}
+	return live.RemoteETag, replaced, nil
 }
 
 // mountedRemoteClient resolves the origin of dir/name into a client that can
@@ -460,12 +457,14 @@ func (fs *FilerServer) mountedRemoteClient(ctx context.Context, dir, name string
 }
 
 // streamFromRemote serves a byte range of a remote-only entry straight from the
-// mounted origin, so a first read is not blocked by the full local caching.
-func (fs *FilerServer) streamFromRemote(ctx context.Context, dir, name string, offset, size int64) (filer.DoStreamContent, error) {
+// mounted origin, so a first read is not blocked by the full local caching. With
+// an etag it serves no other object than that one.
+func (fs *FilerServer) streamFromRemote(ctx context.Context, dir, name, etag string, offset, size int64) (filer.DoStreamContent, error) {
 	client, remoteLocation, err := fs.mountedRemoteClient(ctx, dir, name)
 	if err != nil {
 		return nil, err
 	}
+	remoteLocation.IfMatchEtag = etag
 	reader, err := client.(remote_storage.RemoteStorageStreamReader).ReadFileAsStream(ctx, remoteLocation, offset, size)
 	if err != nil {
 		return nil, err

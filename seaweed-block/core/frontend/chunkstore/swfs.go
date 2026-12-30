@@ -7,6 +7,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,11 @@ type SWFSConfig struct {
 	Collection  string // collection for chunk needles (empty = filer default / storage rule)
 	Replication string // replication for chunk needles (empty = filer default / storage rule)
 	AssignPath  string // path passed to AssignVolume so filer storage rules (fsync, collection) apply
-	HTTPTimeout time.Duration
+	// RequireStoreSync refuses an upload whose assign answer does not fsync
+	// (a named volume's client): read at each write, before any byte is
+	// posted. A legacy volume's client uploads as before.
+	RequireStoreSync bool
+	HTTPTimeout      time.Duration
 	// TLS is the client identity toward a SeaweedFS cluster whose gRPC has
 	// TLS on: the filer link and the masters the single-filer census asks
 	// (link.SeaweedFSCredentials). Zero: plaintext.
@@ -47,10 +52,34 @@ type SWFS struct {
 	http *http.Client
 
 	mu       sync.Mutex
-	vidCache map[string][]string // volume id -> volume server urls
+	vidCache map[string][]string  // volume id -> volume server urls
+	late     map[string]time.Time // volume server url -> when a read last waited blobAnswerWait for it
 
 	probeCleanupCancel context.CancelFunc
 	probeCleanupDone   <-chan struct{}
+}
+
+// SetAssignPath sets the path the client's object writes assign under, so
+// the filer's rules for that path (collection, replication, sync) govern
+// them. A caller that dialed with only the filer's address sets it once,
+// before the client's first write.
+func (c *SWFS) SetAssignPath(p string) {
+	c.cfg.AssignPath = p
+}
+
+// SetRequireStoreSync makes the client refuse an upload whose assign answer
+// does not fsync (SWFSConfig.RequireStoreSync). Set once, before the
+// client's first write.
+func (c *SWFS) SetRequireStoreSync(on bool) {
+	c.cfg.RequireStoreSync = on
+}
+
+// storeNotSynced is the refusal of one upload under a rule that does not
+// fsync, with its cure. This object was not posted; objects posted earlier
+// by the same cut or start may remain.
+func storeNotSynced(path string) error {
+	return catErr(CodeStoreNotSynced, true, storage.ErrChunkStoreNotSynced,
+		"the filer's storage rule for %q does not fsync: a committed checkpoint could be lost by a power cut of a store node; this object was not posted; cure: weed shell fs.configure -locationPrefix=%s -fsync=true -apply, then only a cut that commits data clears it (an explicit cut bypasses the hold; an automatic one waits at least the cut timer); a refused named-start-from is run again", path, path)
 }
 
 // filerNotFoundText is the text of seaweed-mono's filer_pb.ErrNotFound
@@ -73,7 +102,7 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 			return nil, fmt.Errorf("chunkstore: filer %s TLS: %w", cfg.FilerGRPC, err)
 		}
 	}
-	conn, err := link.DialSeaweedFS(cfg.FilerGRPC, tls,
+	conn, err := link.DialSeaweedFS(cfg.FilerGRPC, tls, link.FilerReconnect(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(64<<20)))
 	if err != nil {
 		return nil, fmt.Errorf("chunkstore: dial filer %s: %w", cfg.FilerGRPC, err)
@@ -85,6 +114,7 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 		tls:      tls,
 		http:     newBlobHTTPClient(cfg.HTTPTimeout),
 		vidCache: map[string][]string{},
+		late:     map[string]time.Time{},
 	}, nil
 }
 
@@ -296,6 +326,9 @@ func (c *SWFS) Put(ctx context.Context, data []byte) (string, error) {
 		if ar.GetFileId() == "" || ar.GetLocation().GetUrl() == "" {
 			return "", fmt.Errorf("chunkstore: assign returned no fid/location")
 		}
+		if c.cfg.RequireStoreSync && !ar.GetFsync() {
+			return "", storeNotSynced(c.cfg.AssignPath)
+		}
 		if err := c.upload(ctx, ar.Location.Url, ar.FileId, ar.GetAuth(), ar.GetFsync(), data); err != nil {
 			return "", err
 		}
@@ -343,22 +376,70 @@ func (c *SWFS) Get(ctx context.Context, fid string) ([]byte, error) {
 	})
 }
 
-// getFromAll tries each location in turn. On failure lastErr is the last
-// location's error and allNotFound whether every location answered 404.
+// blobAnswerWait is how long a read waits for a location to start its answer
+// before it asks the next one too. A location that hangs (a stalled disk, a
+// one-way network fault) can stay registered with the master, and would
+// otherwise use up the caller's whole time. It is short enough for a guest
+// read to get the second location's answer within its own budget.
+const blobAnswerWait = 2 * time.Second
+
+// getFromAll asks the locations in turn, the next one when one has failed or
+// has not started to answer within blobAnswerWait. A location that is late
+// stays asked, and the first needle to arrive is the answer. On failure lastErr
+// is the last answer's error, or a timeout if there was one, and allNotFound
+// whether every location answered 404.
 func (c *SWFS) getFromAll(ctx context.Context, urls []string, fid string) (b []byte, allNotFound bool, lastErr error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // ends what is still asked
+	type reply struct {
+		b   []byte
+		err error
+	}
+	replies, late := make(chan reply, len(urls)), make(chan struct{}, len(urls))
+	ask := func(host string) {
+		wait := time.AfterFunc(blobAnswerWait, func() {
+			c.mu.Lock()
+			c.late[host] = time.Now()
+			c.mu.Unlock()
+			late <- struct{}{}
+		})
+		defer wait.Stop()
+		b, err := c.getFrom(ctx, host, fid, wait)
+		replies <- reply{b, err}
+	}
+	urls = c.lateLast(urls)
 	allNotFound = true
-	for _, host := range urls {
-		b, err := c.getFrom(ctx, host, fid)
-		if err == nil {
-			return b, false, nil
+	for asked, replied := 0, 0; replied < len(urls); {
+		if asked < len(urls) {
+			go ask(urls[asked])
+			asked++
 		}
-		lastErr = err
-		var se *blobStatusError
-		if !errors.As(err, &se) || se.code != http.StatusNotFound {
-			allNotFound = false
+		select {
+		case <-late:
+		case r := <-replies:
+			if r.err == nil {
+				return r.b, false, nil
+			}
+			replied++
+			if !errors.Is(lastErr, context.DeadlineExceeded) { // maintenanceCall reads again after a timeout
+				lastErr = r.err
+			}
+			var se *blobStatusError
+			if !errors.As(r.err, &se) || se.code != http.StatusNotFound {
+				allNotFound = false
+			}
 		}
 	}
 	return nil, allNotFound && lastErr != nil, lastErr
+}
+
+// lateLast is urls in the order to ask them: those that were never late as
+// they come, then the others, the one that was late the longest ago first. A
+// location that hangs so costs one wait, not one for every read.
+func (c *SWFS) lateLast(urls []string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.SortedStableFunc(slices.Values(urls), func(a, b string) int { return c.late[a].Compare(c.late[b]) })
 }
 
 // blobStatusError is a volume server's non-200 answer to a needle GET.
@@ -377,7 +458,9 @@ func (e *blobNotFoundError) Error() string        { return e.err.Error() }
 func (e *blobNotFoundError) Unwrap() error        { return e.err }
 func (e *blobNotFoundError) Is(target error) bool { return target == ErrBlobNotFound }
 
-func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
+// getFrom reads a needle from host. It stops wait when the answer starts; a
+// redirect is not one yet: the server that it names can hang.
+func (c *SWFS) getFrom(ctx context.Context, host, fid string, wait *time.Timer) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/"+fid, nil)
 	if err != nil {
 		return nil, err
@@ -386,6 +469,7 @@ func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	wait.Stop()
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		// Drain before close so the connection is reused: a 404 is an

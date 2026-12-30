@@ -30,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -74,6 +75,9 @@ type commandVolumeFsck struct {
 	purgedDirs                map[util.FullPath]struct{}
 	// filer chunks -cutoffTimeAgo left out of the missing-chunk check
 	chunksNewerThanCutoff atomic.Int64
+	// uncheckedChunks counts the chunks a restore was to look at and could not:
+	// their volume is not known to the master, for one.
+	uncheckedChunks atomic.Int64
 }
 
 func (c *commandVolumeFsck) Name() string {
@@ -96,6 +100,19 @@ func (c *commandVolumeFsck) Help() string {
 	1. collect all file ids from all volumes, as set A
 	2. collect all file ids from the filer, as set B
 	3. find out the set B subtract A
+
+	An erasure coded volume is checked once, against its index less the needles
+	that any of its shard holders has journaled as deleted. The command fails
+	when one of them cannot be read.
+
+	With -findMissingChunksInFiler -restoreMissingFromReplica, a chunk that a
+	file references and a replica's index does not know is copied to it from a
+	replica that has it, once -applyRestore is given. The reference tells a write
+	that the replica missed from a delete that a vacuum erased, so this repairs
+	what volume.check.disk -resurrectMissingNeedles has to leave alone. A chunk
+	that a replica has deleted is only reported, and a read-only replica is
+	written to only with -restoreToReadOnly. -restoreFromList checks the chunks
+	listed in a file instead of reading the whole filer.
 
 	-cutoffTimeAgo is used to only check chunks older than the cutoff time.
 	This is important because:
@@ -146,9 +163,28 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	cutoffTimeAgo := fsckCommand.Duration("cutoffTimeAgo", 5*time.Hour, "only include entries on volume servers before this cutoff time to check orphan chunks")
 	modifyTimeAgo := fsckCommand.Duration("modifyTimeAgo", 0, "only include entries after this modify time to check orphan chunks")
 	c.verifyNeedle = fsckCommand.Bool("verifyNeedles", false, "check needles status from volume server")
+	restoreMissing := fsckCommand.Bool("restoreMissingFromReplica", false, "with -findMissingChunksInFiler, find the chunks that one replica lacks and another has; needs no lock without -applyRestore")
+	applyRestore := fsckCommand.Bool("applyRestore", false, "with -restoreMissingFromReplica, copy these chunks to the replicas that lack them")
+	restoreToReadOnly := fsckCommand.Bool("restoreToReadOnly", false, "with -restoreMissingFromReplica -applyRestore, copy to read-only replicas as well: they are writable while the chunks of their volume are copied. Should the command be stopped meanwhile, volume.mark -readonly puts the mark back")
+	restoreFromList := fsckCommand.String("restoreFromList", "", "with -restoreMissingFromReplica, a file with a \"<fid> <path>\" per line: check only these chunks, those that the file at the path still references")
 
 	if err = fsckCommand.Parse(args); err != nil {
 		return err
+	}
+	if !*restoreMissing && (*applyRestore || *restoreToReadOnly || *restoreFromList != "") {
+		return errors.New("-applyRestore, -restoreToReadOnly and -restoreFromList need -restoreMissingFromReplica")
+	}
+	if *restoreMissing && (!*c.findMissingChunksInFiler || *applyPurging || *purgeAbsent) {
+		return errors.New("-restoreMissingFromReplica needs -findMissingChunksInFiler, and neither -reallyDeleteFromVolume nor -reallyDeleteFilerEntries")
+	}
+	var listedChunks []listedChunk
+	if *restoreFromList != "" {
+		if *volumeIds != "" {
+			return errors.New("-restoreFromList names the volumes itself, without -volumeId")
+		}
+		if listedChunks, err = readChunkListFile(util.ResolvePath(*restoreFromList)); err != nil {
+			return err
+		}
 	}
 
 	// The command struct is a singleton registered in init(), so any state
@@ -157,13 +193,20 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 	// suppress -reallyDeleteFromVolume in this session.
 	c.unresolvedManifestEntries.Store(0)
 	c.chunksNewerThanCutoff.Store(0)
+	c.uncheckedChunks.Store(0)
 	c.pastSpanChunks.Clear()
 	c.purgedDirs = make(map[util.FullPath]struct{})
 
-	if err = commandEnv.confirmIsLocked(args); err != nil {
-		return
+	// Looking for chunks to restore only reads.
+	if !*restoreMissing || *applyRestore {
+		if err = commandEnv.confirmIsLocked(args); err != nil {
+			return
+		}
 	}
 	c.volumeIds = make(map[uint32]bool)
+	for _, chunk := range listedChunks {
+		c.volumeIds[uint32(chunk.fid.VolumeId)] = true
+	}
 	if *volumeIds != "" {
 		for _, volumeIdStr := range strings.Split(*volumeIds, ",") {
 			volumeIdStr = strings.TrimSpace(volumeIdStr)
@@ -179,6 +222,9 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	if c.collectionMatcher, err = wildcard.CompileCollectionMatcher(*c.collection); err != nil {
 		return fmt.Errorf("invalid collection pattern %q: %w", *c.collection, err)
+	}
+	if err = printCollectionsWithoutVolumes(commandEnv, c.writer, *c.collection); err != nil {
+		return err
 	}
 
 	c.bucketsPath, err = readFilerBucketsPath(commandEnv)
@@ -288,8 +334,15 @@ func (c *commandVolumeFsck) Do(args []string, commandEnv *CommandEnv, writer io.
 			queuePurge, finishPurge = startPurgeWorkers(*c.purgeConcurrency, c.httpDelete)
 		}
 		err = func() error {
-			if err := c.collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo, *purgeAbsent, queuePurge, collectModifyFromAtNs, collectCutoffFromAtNs); err != nil {
+			if len(listedChunks) > 0 {
+				if err := c.collectListedFileIds(listedChunks, dataNodeVolumeIdToVInfo); err != nil {
+					return fmt.Errorf("collectListedFileIds: %w", err)
+				}
+			} else if err := c.collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo, *purgeAbsent, queuePurge, collectModifyFromAtNs, collectCutoffFromAtNs); err != nil {
 				return fmt.Errorf("collectFilerFileIdAndPaths: %w", err)
+			}
+			if *restoreMissing {
+				return c.restoreMissingChunks(dataNodeVolumeIdToVInfo, *applyRestore, *restoreToReadOnly)
 			}
 			for dataNodeId, volumeIdToVInfo := range dataNodeVolumeIdToVInfo {
 				// for each volume, check filer file ids
@@ -490,20 +543,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 			for item := range outputChan {
 				i := item.(*Item)
 				if w, ok := writers[i.vid]; ok {
-					util.Uint64toBytes(buffer, i.fileKey)
-					util.Uint32toBytes(buffer[8:], i.cookie)
-					util.Uint32toBytes(buffer[12:], uint32(len(i.path)))
-					if _, err := w.Write(buffer); err != nil {
-						return err
-					}
-					if _, err := w.Write([]byte(i.path)); err != nil {
-						return err
-					}
-					util.Uint32toBytes(buffer[:4], uint32(len(i.hardLinkId)))
-					if _, err := w.Write(buffer[:4]); err != nil {
-						return err
-					}
-					if _, err := w.Write(i.hardLinkId); err != nil {
+					if err := i.writeTo(w, buffer); err != nil {
 						return err
 					}
 				} else if *c.findMissingChunksInFiler {
@@ -519,6 +559,7 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 						continue
 					}
 					fmt.Fprintf(c.writer, "%d,%x%08x %s volume not found\n", i.vid, i.fileKey, i.cookie, i.path)
+					c.uncheckedChunks.Add(1)
 					if purgeAbsent && i.purgePath {
 						fmt.Fprintf(c.writer, "deleting path %s after volume not found\n", i.path)
 						queuePurge(purgeItem{path: i.path, hardLinkId: i.hardLinkId})
@@ -693,13 +734,71 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 		fmt.Fprintf(c.writer, "collecting volume %d file ids from %s ...\n", volumeId, vinfo.server)
 	}
 
-	return operation.WithVolumeServerClient(false, vinfo.server, c.env.option.GrpcDialOption,
-		func(volumeServerClient volume_server_pb.VolumeServerClient) error {
-			ext := ".idx"
-			if vinfo.isEcVolume {
-				ext = ".ecx"
-			}
+	var content []byte
+	var err error
+	if vinfo.isEcVolume {
+		content, err = c.copyEcIndex(volumeId, vinfo)
+	} else {
+		content, err = c.copyVolumeFile(vinfo.server, volumeId, vinfo, ".idx")
+	}
+	if err != nil {
+		return err
+	}
 
+	idxFilename := getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)
+	if err = writeToFile(content, idxFilename); err != nil {
+		return fmt.Errorf("failed to store the index of volume %d from %s: %v", volumeId, vinfo.server, err)
+	}
+	return nil
+
+}
+
+// copyEcIndex returns the index of an EC volume with a tombstone for every
+// needle that one of its shard holders has deleted. A holder journals its own
+// deletes in .ecj, and a rebuild there folds them into its own .ecx.
+func (c *commandVolumeFsck) copyEcIndex(volumeId uint32, vinfo VInfo) (content []byte, err error) {
+	var tombstones []byte
+	for _, holder := range vinfo.ecHolders {
+		// The journal first: a delete that a rebuild folds in between is then
+		// in the index.
+		journal, err := c.copyVolumeFile(holder, volumeId, vinfo, ".ecj")
+		if err != nil {
+			return nil, fmt.Errorf("delete journal on %s: %w", holder, err)
+		}
+		if len(journal)%types.NeedleIdSize != 0 {
+			return nil, fmt.Errorf("delete journal on %s: %d bytes is not a whole number of needle ids", holder, len(journal))
+		}
+		for ; len(journal) > 0; journal = journal[types.NeedleIdSize:] {
+			tombstones = append(tombstones, needle_map.ToBytes(types.BytesToNeedleId(journal[:types.NeedleIdSize]), types.Offset{}, types.TombstoneFileSize)...)
+		}
+		index, err := c.copyVolumeFile(holder, volumeId, vinfo, ".ecx")
+		if err != nil {
+			return nil, fmt.Errorf("index on %s: %w", holder, err)
+		}
+		if len(index)%types.NeedleMapEntrySize != 0 {
+			return nil, fmt.Errorf("index on %s: %d bytes is not a whole number of entries", holder, len(index))
+		}
+		if holder == vinfo.server {
+			content = index
+			continue
+		}
+		if err = idx.WalkIndexFile(bytes.NewReader(index), 0, func(key types.NeedleId, _ types.Offset, size types.Size) error {
+			if size.IsDeleted() {
+				tombstones = append(tombstones, needle_map.ToBytes(key, types.Offset{}, types.TombstoneFileSize)...)
+			}
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("index on %s: %w", holder, err)
+		}
+	}
+	return append(content, tombstones...), nil
+}
+
+// copyVolumeFile reads one of the volume's files from server. A .ecj that does
+// not exist reads as empty: nothing was deleted there.
+func (c *commandVolumeFsck) copyVolumeFile(server pb.ServerAddress, volumeId uint32, vinfo VInfo, ext string) (content []byte, err error) {
+	err = operation.WithVolumeServerClient(false, server, c.env.option.GrpcDialOption,
+		func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 			copyFileClient, err := volumeServerClient.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
 				VolumeId:                 volumeId,
 				Ext:                      ext,
@@ -707,7 +806,7 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 				StopOffset:               math.MaxInt64,
 				Collection:               vinfo.collection,
 				IsEcVolume:               vinfo.isEcVolume,
-				IgnoreSourceFileNotFound: false,
+				IgnoreSourceFileNotFound: ext == ".ecj",
 			})
 			if err != nil {
 				return fmt.Errorf("failed to start copying volume %d%s: %v", volumeId, ext, err)
@@ -724,15 +823,10 @@ func (c *commandVolumeFsck) collectOneVolumeFileIds(dataNodeId string, volumeId 
 				}
 				buf.Write(resp.FileContent)
 			}
-			idxFilename := getVolumeFileIdFile(c.tempFolder, dataNodeId, volumeId)
-			err = writeToFile(buf.Bytes(), idxFilename)
-			if err != nil {
-				return fmt.Errorf("failed to copy %d%s from %s: %v", volumeId, ext, vinfo.server, err)
-			}
-
+			content = buf.Bytes()
 			return nil
 		})
-
+	return
 }
 
 type Item struct {
@@ -742,6 +836,26 @@ type Item struct {
 	path       util.FullPath
 	hardLinkId []byte
 	purgePath  bool
+}
+
+// writeTo writes the item as readFilerFileIdItems reads it. buffer has
+// readbufferSize bytes.
+func (i *Item) writeTo(w io.Writer, buffer []byte) error {
+	util.Uint64toBytes(buffer, i.fileKey)
+	util.Uint32toBytes(buffer[8:], i.cookie)
+	util.Uint32toBytes(buffer[12:], uint32(len(i.path)))
+	if _, err := w.Write(buffer); err != nil {
+		return err
+	}
+	if _, err := w.Write([]byte(i.path)); err != nil {
+		return err
+	}
+	util.Uint32toBytes(buffer[:4], uint32(len(i.hardLinkId)))
+	if _, err := w.Write(buffer[:4]); err != nil {
+		return err
+	}
+	_, err := w.Write(i.hardLinkId)
+	return err
 }
 
 // lockedWriter serializes concurrent writers — the traversal, the consumer,
@@ -758,6 +872,14 @@ func (lw *lockedWriter) Write(p []byte) (int, error) {
 }
 
 func (c *commandVolumeFsck) readFilerFileIdFile(volumeId uint32, fn func(needleId types.NeedleId, itemPath util.FullPath, hardLinkId []byte)) error {
+	return c.readFilerFileIdItems(volumeId, func(item *Item) {
+		fn(types.NeedleId(item.fileKey), item.path, item.hardLinkId)
+	})
+}
+
+// readFilerFileIdItems calls fn with each chunk of the volume that a file
+// references. The item is used again for the next one.
+func (c *commandVolumeFsck) readFilerFileIdItems(volumeId uint32, fn func(item *Item)) error {
 	fp, err := os.Open(getFilerFileIdFile(c.tempFolder, volumeId))
 	if err != nil {
 		return err
@@ -805,8 +927,7 @@ func (c *commandVolumeFsck) readFilerFileIdFile(volumeId uint32, fn func(needleI
 				return fmt.Errorf("read fid hard link id for volume %d,%x%08x: %w", volumeId, item.fileKey, item.cookie, err)
 			}
 		}
-		needleId := types.NeedleId(item.fileKey)
-		fn(needleId, item.path, item.hardLinkId)
+		fn(item)
 	}
 	return nil
 }
@@ -1157,6 +1278,10 @@ type VInfo struct {
 	collection string
 	isEcVolume bool
 	isReadOnly bool
+	canDelete  bool // read-only, but it takes deletes
+	// ecHolders are the servers holding shards of an EC volume, on the one
+	// entry that stands for it.
+	ecHolders []pb.ServerAddress
 }
 
 func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[uint32]VInfo, err error) {
@@ -1172,36 +1297,76 @@ func (c *commandVolumeFsck) collectVolumeIds() (volumeIdToServer map[string]map[
 		return
 	}
 
+	// An EC volume is listed once, under a server that holds shards of its last
+	// encode. A server that was away can come back with shards of an earlier one,
+	// which are not part of the volume.
+	ecNodes := make(map[uint32]string)
+	lastEncode := make(map[uint32]int64)
+	eachDataNode(topologyInfo, func(_ DataCenterId, _ RackId, t *master_pb.DataNodeInfo) {
+		for _, diskInfo := range t.DiskInfos {
+			for _, ecShardInfo := range diskInfo.EcShardInfos {
+				if _, found := ecNodes[ecShardInfo.Id]; !found || ecShardInfo.EncodeTsNs > lastEncode[ecShardInfo.Id] {
+					ecNodes[ecShardInfo.Id] = t.GetId()
+					lastEncode[ecShardInfo.Id] = ecShardInfo.EncodeTsNs
+				}
+			}
+		}
+	})
+	ecHolders := make(map[uint32][]pb.ServerAddress)
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, t *master_pb.DataNodeInfo) {
 		var volumeCount, ecShardCount int
 		dataNodeId := t.GetId()
+		server := pb.NewServerAddressFromDataNode(t)
+		volumeIdToServer[dataNodeId] = make(map[uint32]VInfo)
+		hasShards := make(map[uint32]bool)
 		for _, diskInfo := range t.DiskInfos {
-			if _, ok := volumeIdToServer[dataNodeId]; !ok {
-				volumeIdToServer[dataNodeId] = make(map[uint32]VInfo)
-			}
-			for _, vi := range diskInfo.VolumeInfos {
-				volumeIdToServer[dataNodeId][vi.Id] = VInfo{
-					server:     pb.NewServerAddressFromDataNode(t),
-					collection: vi.Collection,
-					isEcVolume: false,
-					isReadOnly: vi.ReadOnly,
-				}
-				volumeCount += 1
-			}
 			for _, ecShardInfo := range diskInfo.EcShardInfos {
+				ecShardCount += 1
+				hasShards[ecShardInfo.Id] = true
+				// zero: the server does not tell
+				if ecShardInfo.EncodeTsNs != 0 && ecShardInfo.EncodeTsNs < lastEncode[ecShardInfo.Id] {
+					continue
+				}
+				if !slices.Contains(ecHolders[ecShardInfo.Id], server) {
+					ecHolders[ecShardInfo.Id] = append(ecHolders[ecShardInfo.Id], server)
+				}
+				if ecNodes[ecShardInfo.Id] != dataNodeId {
+					continue
+				}
 				volumeIdToServer[dataNodeId][ecShardInfo.Id] = VInfo{
-					server:     pb.NewServerAddressFromDataNode(t),
+					server:     server,
 					collection: ecShardInfo.Collection,
 					isEcVolume: true,
 					isReadOnly: true,
 				}
-				ecShardCount += 1
+			}
+		}
+		for _, diskInfo := range t.DiskInfos {
+			for _, vi := range diskInfo.VolumeInfos {
+				volumeCount += 1
+				// Beside shards of the same id, a normal volume's index lacks the
+				// needles of the shards.
+				if hasShards[vi.Id] {
+					continue
+				}
+				volumeIdToServer[dataNodeId][vi.Id] = VInfo{
+					server:     server,
+					collection: vi.Collection,
+					isEcVolume: false,
+					isReadOnly: vi.ReadOnly,
+					canDelete:  vi.ReadOnlyCanDelete,
+				}
 			}
 		}
 		if *c.verbose {
 			fmt.Fprintf(c.writer, "dn %+v collected %d volumes and %d ec shards.\n", dataNodeId, volumeCount, ecShardCount)
 		}
 	})
+	for volumeId, dataNodeId := range ecNodes {
+		vinfo := volumeIdToServer[dataNodeId][volumeId]
+		vinfo.ecHolders = ecHolders[volumeId]
+		volumeIdToServer[dataNodeId][volumeId] = vinfo
+	}
 	return
 }
 

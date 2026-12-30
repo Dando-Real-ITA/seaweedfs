@@ -1,7 +1,9 @@
 package s3api
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -10,8 +12,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -290,4 +295,129 @@ func TestRouting_RenameObject(t *testing.T) {
 	queries, err := match.Route.GetQueriesTemplates()
 	require.NoError(t, err)
 	assert.Equal(t, []string{"renameObject="}, queries)
+}
+
+// A key that others are nested under is renamed by a copy of its data. The
+// chunks of a large object are in manifests, which are not data themselves, and
+// they may overlap when the object was written through a mount.
+func TestRenameKeyHoldingNestedKeysCopiesTheObject(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	filerImpl := &ambiguousPutFiler{volume: volume, apply: true, entries: map[string]*filer_pb.Entry{}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	util_http.InitGlobalHttpClient()
+
+	volume.stored["3,6500000001"] = []byte("newer")
+	volume.stored["3,6600000001"] = []byte("older")
+	held := []*filer_pb.FileChunk{
+		{FileId: "3,6500000001", Offset: 0, Size: 5, ModifiedTsNs: 20},
+		{FileId: "3,6600000001", Offset: 3, Size: 5, ModifiedTsNs: 10},
+	}
+	filer_pb.BeforeEntrySerialization(held)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: held})
+	require.NoError(t, err)
+	volume.stored["3,6700000001"] = manifest
+
+	src := &filer_pb.Entry{
+		Name:       "src",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 8},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,6700000001", Size: 8, IsChunkManifest: true}},
+	}
+	require.Equal(t, s3err.ErrNone, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+
+	dst := filerImpl.entries["/buckets/b/dst"]
+	require.Len(t, dst.GetChunks(), len(held))
+	volume.mu.Lock()
+	defer volume.mu.Unlock()
+	for i, data := range []string{"newer", "older"} {
+		fid := dst.Chunks[i].Fid
+		require.Contains(t, string(volume.stored[fmt.Sprintf("3,%016x%08x", fid.FileKey, fid.Cookie)]), data)
+	}
+	require.Greater(t, dst.Chunks[0].ModifiedTsNs, dst.Chunks[1].ModifiedTsNs)
+}
+
+// The filer may have stored the destination when its create fails or its answer is
+// lost: the create is not sent to the next filer, and the copied chunks are only
+// deleted when the filer refused the create.
+func TestRenameKeyHoldingNestedKeysFailedCreate(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	lost := status.Error(codes.Unavailable, "error reading from server: EOF")
+	newer := &filer_pb.Entry{Name: "dst", Chunks: []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}}}
+	for _, tc := range []struct {
+		name      string
+		createErr error
+		respError string
+		respCode  filer_pb.FilerError
+		apply     bool
+		ownStores bool
+		supersede *filer_pb.Entry
+		want      s3err.ErrorCode
+		deleted   int
+	}{
+		{"stored", lost, "", 0, true, false, nil, s3err.ErrServiceUnavailable, 0},
+		{"replaced since", lost, "", 0, true, false, newer, s3err.ErrServiceUnavailable, 0},
+		{"unknown to the next filer", lost, "", 0, true, true, nil, s3err.ErrServiceUnavailable, 0},
+		{"stored without its parent", nil, "mkdir /buckets/b: failed", 0, true, true, nil, s3err.ErrInternalError, 0},
+		{"refused", nil, "entry name too long", filer_pb.FilerError_ENTRY_NAME_TOO_LONG, false, false, nil, s3err.ErrKeyTooLongError, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			volume.stored["3,6500000001"] = []byte("hello")
+			first := &ambiguousPutFiler{
+				volume:    volume,
+				entries:   map[string]*filer_pb.Entry{},
+				apply:     tc.apply,
+				supersede: tc.supersede,
+				createErr: tc.createErr,
+				respError: tc.respError,
+				respCode:  tc.respCode,
+			}
+			next := first
+			if tc.ownStores {
+				next = &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, first), startFakeFiler(t, next))
+			src := &filer_pb.Entry{
+				Name:       "src",
+				Attributes: &filer_pb.FuseAttributes{FileSize: 5},
+				Chunks:     []*filer_pb.FileChunk{{FileId: "3,6500000001", Size: 5}},
+			}
+			require.Equal(t, tc.want, s3a.renameKeyHoldingNestedKeys("b", "src", "dst", src))
+			require.Len(t, first.conds, 1, "the create was sent again")
+			if tc.ownStores {
+				require.Empty(t, next.conds, "the create was sent to the next filer")
+			}
+			if tc.supersede != nil {
+				require.Same(t, tc.supersede, first.entries["/buckets/b/dst"])
+			}
+			require.Len(t, volume.deleted(), tc.deleted)
+		})
+	}
+}
+
+// renameRefusingFiler refuses a rename as the filer does when the target's
+// storage rule would refuse a create.
+type renameRefusingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	refused error
+}
+
+func (f *renameRefusingFiler) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
+	return nil, status.Errorf(codes.FailedPrecondition, "%s/%s: %v", req.NewDirectory, req.NewName, f.refused)
+}
+
+// A rename the destination's rule refuses answers as a PUT there would.
+func TestRenameObjectRefusedByTheStorageRule(t *testing.T) {
+	for _, tc := range []struct {
+		refused error
+		want    s3err.ErrorCode
+	}{
+		{filer_pb.ErrReadOnly, s3err.ErrAccessDenied},
+		{filer_pb.ErrEntryNameTooLong, s3err.ErrKeyTooLongError},
+	} {
+		s3a := newPutTestServer(t, startFakeFiler(t, &renameRefusingFiler{refused: tc.refused}))
+		got := s3a.renameObjectEntry(context.Background(), "b", "src", "dst", &filer_pb.Entry{Name: "src"}, false)
+		if got != tc.want {
+			t.Errorf("rename refused with %v: %v, want %v", tc.refused, s3err.GetAPIError(got).Code, s3err.GetAPIError(tc.want).Code)
+		}
+	}
 }

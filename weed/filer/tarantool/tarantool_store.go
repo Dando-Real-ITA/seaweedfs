@@ -232,7 +232,8 @@ func (store *TarantoolStore) DeleteEntry(ctx context.Context, fullpath weed_util
 		Opts(delOpts).
 		Context(ctx)
 
-	if _, err := store.pool.Do(req, pool.ModeRW).Get(); err != nil {
+	// crud reports a failure in the reply, which only decoding it shows
+	if err := store.pool.Do(req, pool.ModeRW).GetTyped(&crud.Result{}); err != nil {
 		return fmt.Errorf("delete %s : %v", fullpath, err)
 	}
 
@@ -276,6 +277,7 @@ func (store *TarantoolStore) ListDirectoryEntries(ctx context.Context, dirPath w
 		return lastFileName, fmt.Errorf("list %s: reply is %T, not a list", dirPath, results[0])
 	}
 
+	decode := filer.ListedEntryDecoder(ctx)
 	for _, result := range rows {
 		row, ok := result.([]interface{})
 		if !ok {
@@ -302,7 +304,7 @@ func (store *TarantoolStore) ListDirectoryEntries(ctx context.Context, dirPath w
 			FullPath: util.NewFullPath(string(dirPath), name),
 		}
 		lastFileName = name
-		if decodeErr := entry.DecodeAttributesAndChunks(util.MaybeDecompressData([]byte(data))); decodeErr != nil {
+		if decodeErr := decode(entry, util.MaybeDecompressData([]byte(data))); decodeErr != nil {
 			err = decodeErr
 			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
 			break

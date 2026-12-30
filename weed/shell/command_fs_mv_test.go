@@ -23,6 +23,7 @@ type fsMvTestFilerServer struct {
 
 	lookupReq *filer_pb.LookupDirectoryEntryRequest
 	renameReq *filer_pb.AtomicRenameEntryRequest
+	renameErr error
 }
 
 func (s *fsMvTestFilerServer) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -36,11 +37,17 @@ func (s *fsMvTestFilerServer) LookupDirectoryEntry(_ context.Context, req *filer
 			},
 		}, nil
 	}
+	if req.Directory == "/unreachable" {
+		return nil, status.Error(codes.Internal, "store is down")
+	}
 	return nil, status.Error(codes.NotFound, "not found")
 }
 
 func (s *fsMvTestFilerServer) AtomicRenameEntry(_ context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
 	s.renameReq = req
+	if s.renameErr != nil {
+		return nil, s.renameErr
+	}
 	return &filer_pb.AtomicRenameEntryResponse{}, nil
 }
 
@@ -69,6 +76,55 @@ func TestFsMvMovesIntoExistingDestinationDirectory(t *testing.T) {
 	}
 }
 
+func TestFsMvTakesASourceWithATrailingSlash(t *testing.T) {
+	filerServer := &fsMvTestFilerServer{}
+	commandEnv, cleanup := newFsTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	if err := (&commandFsMv{}).Do([]string{"/src/dir/", "/dst/dir"}, commandEnv, &bytes.Buffer{}); err != nil {
+		t.Fatalf("fs.mv returned error: %v", err)
+	}
+	if filerServer.renameReq.OldDirectory != "/src" || filerServer.renameReq.OldName != "dir" {
+		t.Fatalf("rename source = directory %q name %q, want /src dir", filerServer.renameReq.OldDirectory, filerServer.renameReq.OldName)
+	}
+}
+
+func TestFsMvPrintsOnlyMovesThatHappened(t *testing.T) {
+	filerServer := &fsMvTestFilerServer{}
+	commandEnv, cleanup := newFsTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	var output bytes.Buffer
+	if err := (&commandFsMv{}).Do([]string{"/src/file", "/dst/new"}, commandEnv, &output); err != nil {
+		t.Fatalf("fs.mv returned error: %v", err)
+	}
+	if want := "move: /src/file => /dst/new\n"; output.String() != want {
+		t.Fatalf("fs.mv printed %q, want %q", output.String(), want)
+	}
+
+	output.Reset()
+	filerServer.renameErr = status.Error(codes.Unknown, "no entry is found in filer store")
+	if err := (&commandFsMv{}).Do([]string{"/src/missing", "/dst/new"}, commandEnv, &output); err == nil {
+		t.Fatal("fs.mv returned no error for a rename that failed")
+	}
+	if output.Len() > 0 {
+		t.Fatalf("fs.mv printed %q for a rename that failed", output.String())
+	}
+}
+
+func TestFsMvStopsWhenTheDestinationLookupFails(t *testing.T) {
+	filerServer := &fsMvTestFilerServer{}
+	commandEnv, cleanup := newFsTestCommandEnv(t, filerServer)
+	defer cleanup()
+
+	if err := (&commandFsMv{}).Do([]string{"/src/file", "/unreachable/dir"}, commandEnv, &bytes.Buffer{}); err == nil {
+		t.Fatal("fs.mv returned no error for a destination it could not look up")
+	}
+	if filerServer.renameReq != nil {
+		t.Fatalf("fs.mv renamed to directory %q name %q without knowing the destination", filerServer.renameReq.NewDirectory, filerServer.renameReq.NewName)
+	}
+}
+
 var fsTestEnvs atomic.Int32
 
 func newFsTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerServer) (*CommandEnv, func()) {
@@ -94,8 +150,10 @@ func newFsTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerServer) 
 
 	// Each env gets an address of its own: the gRPC connection to an address is
 	// cached, and one left over from an env whose server stopped would be reused.
+	// An earlier test's TCP server on the same port can have left one too.
 	grpcPort := 47000 + int(fsTestEnvs.Add(1))
 	pb.RegisterLocalGrpcSocket("127.0.0.1", grpcPort, socketPath)
+	pb.InvalidateGrpcConnection(fmt.Sprintf("127.0.0.1:%d", grpcPort))
 
 	cleanup := func() {
 		grpcServer.Stop()

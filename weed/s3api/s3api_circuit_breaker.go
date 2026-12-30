@@ -106,14 +106,35 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 }
 
 func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), action string) (http.HandlerFunc, Action) {
+	return cb.limitHandler(f, action, "")
+}
+
+// LimitObjectData is Limit for an operation that moves object data: while the
+// container is near its memory limit it is refused (see
+// refuseForMemoryPressure) before it charges any upload budget. kind is
+// memoryPressureWrite or memoryPressureRead.
+func (cb *CircuitBreaker) LimitObjectData(f func(w http.ResponseWriter, r *http.Request), action, kind string) (http.HandlerFunc, Action) {
+	return cb.limitHandler(f, action, kind)
+}
+
+func (cb *CircuitBreaker) limitHandler(f func(w http.ResponseWriter, r *http.Request), action, memoryPressureKind string) (http.HandlerFunc, Action) {
 	inner := func(w http.ResponseWriter, r *http.Request) {
-		// Apply upload limiting for write actions if configured
-		if action == s3_constants.ACTION_WRITE && cb.uploadLimited() {
+		if refuseForMemoryPressure(w, r, memoryPressureKind) {
+			return
+		}
+		// DeleteObject uploads nothing, so it takes no upload slot.
+		// AbortMultipartUpload keeps one: clients that stop together abort
+		// together, and only the slot bounds that burst on the filer's store.
+		// DeleteObjects, a POST, keeps one for the body it reads into memory.
+		deleteObject := r.Method == http.MethodDelete && !r.URL.Query().Has("uploadId")
+		releaseUploadSlot := func() {}
+		if action == s3_constants.ACTION_WRITE && !deleteObject && cb.uploadLimited() {
 			charged := cb.uploadCharge(r)
 			if !cb.waitForUploadSlot(w, r, charged) {
 				return
 			}
-			defer cb.releaseUploadSlot(charged)
+			releaseUploadSlot = sync.OnceFunc(func() { cb.releaseUploadSlot(charged) })
+			defer releaseUploadSlot()
 			if cb.s3a.option.ConcurrentUploadLimit > 0 {
 				r = r.WithContext(util.WithUploadCharge(r.Context(), charged))
 			}
@@ -132,17 +153,20 @@ func (cb *CircuitBreaker) Limit(f func(w http.ResponseWriter, r *http.Request), 
 		bucket := vars["bucket"]
 
 		rollback, errCode := cb.limit(r, bucket, action)
-		defer func() {
+		undo := func() {
 			for _, rf := range rollback {
 				rf()
 			}
-		}()
-
-		if errCode == s3err.ErrNone {
-			f(w, r)
+		}
+		if errCode != s3err.ErrNone {
+			// Give back what the refused request holds before its body is drained.
+			undo()
+			releaseUploadSlot()
+			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
-		s3err.WriteErrorResponse(w, r, errCode)
+		defer undo()
+		f(w, r)
 	}
 
 	// The interceptor is consulted per request rather than captured here, so it

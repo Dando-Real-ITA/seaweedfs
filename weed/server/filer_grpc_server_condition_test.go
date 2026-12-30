@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -35,6 +36,7 @@ func TestWriteConditionSatisfied(t *testing.T) {
 	plainDir := &filer.Entry{FullPath: "/test/obj", Attr: filer.Attr{Mode: os.ModeDir | 0755}}
 	objectDir := &filer.Entry{FullPath: "/test/obj", Attr: filer.Attr{Mode: os.ModeDir | 0755, Mime: "text/plain"}}
 
+	numbered := &filer.Entry{FullPath: "/test/obj", Attr: filer.Attr{Inode: 7}, Extended: map[string][]byte{"k": nil}}
 	cases := []struct {
 		name string
 		cond *filer_pb.WriteCondition
@@ -42,6 +44,16 @@ func TestWriteConditionSatisfied(t *testing.T) {
 		want bool
 	}{
 		{"empty-absent", &filer_pb.WriteCondition{}, nil, true},
+		{"ifinode-same", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_INODE, Inode: 7}), numbered, true},
+		{"ifinode-other", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_INODE, Inode: 8}), numbered, false},
+		{"ifinode-unnumbered", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_INODE, Inode: 7}), present, false},
+		{"ifinode-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_INODE}), nil, false},
+		{"extexists-hit", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_EXISTS, ExtKey: "k"}), numbered, true},
+		{"extexists-miss", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_EXISTS, ExtKey: "x"}), numbered, false},
+		{"extexists-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_EXISTS, ExtKey: "k"}), nil, false},
+		{"extnotexists-hit", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS, ExtKey: "k"}), numbered, false},
+		{"extnotexists-miss", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS, ExtKey: "x"}), numbered, true},
+		{"extnotexists-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS, ExtKey: "k"}), nil, true},
 		{"ifnotexists-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}), nil, true},
 		{"ifnotexists-present", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}), present, false},
 		{"ifexists-absent", one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXISTS}), nil, false},
@@ -273,6 +285,48 @@ func TestIfEntryEqualSerializedExpected(t *testing.T) {
 	})
 	if !writeConditionSatisfied(cond, stored) {
 		t.Error("serialized expected entry must equal the deserialized stored entry")
+	}
+}
+
+// While filers of two versions serve one store, an entry read through one from
+// before commit stamps comes without its stamp. Reading it again there never
+// brings the stamp, so the condition must hold without it.
+func TestIfEntryEqualWithoutCommitStamp(t *testing.T) {
+	entry := &filer_pb.Entry{
+		Name:       "f",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 42},
+		Chunks: []*filer_pb.FileChunk{
+			{Fid: &filer_pb.FileId{VolumeId: 3, FileKey: 1, Cookie: 2}, Size: 100},
+		},
+		CommitTsNs: 7,
+	}
+	stored := filer.FromPbEntry("/d", entry)
+	for _, tc := range []struct {
+		name   string
+		change func(expected *filer_pb.Entry)
+		want   bool
+	}{
+		{"its own stamp", func(expected *filer_pb.Entry) {}, true},
+		{"no stamp", func(expected *filer_pb.Entry) { expected.CommitTsNs = 0 }, true},
+		{"another stamp", func(expected *filer_pb.Entry) { expected.CommitTsNs = 8 }, false},
+		{"no stamp, another mtime", func(expected *filer_pb.Entry) {
+			expected.CommitTsNs, expected.Attributes.Mtime = 0, 43
+		}, false},
+		{"no stamp, another chunk", func(expected *filer_pb.Entry) {
+			expected.CommitTsNs, expected.Chunks[0].Fid.FileKey = 0, 9
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := proto.Clone(entry).(*filer_pb.Entry)
+			tc.change(expected)
+			cond := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: expected})
+			if got := writeConditionSatisfied(cond, stored); got != tc.want {
+				t.Errorf("satisfied = %v, want %v", got, tc.want)
+			}
+			if stored.CommitTsNs != 7 {
+				t.Fatalf("the check changed the stored entry's stamp to %d", stored.CommitTsNs)
+			}
+		})
 	}
 }
 
@@ -544,5 +598,64 @@ func TestDeleteEntryKeepsAnEntryModifiedAfterTheCutoff(t *testing.T) {
 				t.Fatalf("kept = %v, want %v", kept, tc.kept)
 			}
 		})
+	}
+}
+
+// An entry without a ctime matches a snapshot of it from any filer: one that
+// sent the stored year-1 value, 0, or the mtime in its place.
+func TestEntryEqualWithoutCtime(t *testing.T) {
+	attr := func(ctime int64, ctimeNs int32) *filer_pb.FuseAttributes {
+		return &filer_pb.FuseAttributes{Mtime: 1_700_000_000, MtimeNs: 5, Ctime: ctime, CtimeNs: ctimeNs, FileMode: 0o644}
+	}
+	current := filer.FromPbEntry("/d", &filer_pb.Entry{Name: "f", Attributes: attr(time.Time{}.Unix(), 0)})
+	for _, sent := range []*filer_pb.FuseAttributes{attr(time.Time{}.Unix(), 0), attr(0, 0), attr(1_700_000_000, 5)} {
+		clause := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: &filer_pb.Entry{Name: "f", Attributes: sent}}
+		if !clauseSatisfied(clause, current) {
+			t.Errorf("a snapshot with the ctime %d does not match the entry without one", sent.Ctime)
+		}
+	}
+	clause := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: &filer_pb.Entry{Name: "f", Attributes: attr(1_700_000_001, 0)}}
+	if clauseSatisfied(clause, current) {
+		t.Error("a snapshot with a later ctime matches the entry without one")
+	}
+}
+
+// A client tells a file that was replaced from an attribute that is not as
+// expected by which condition failed.
+func TestPatchExtendedOfTheSameInode(t *testing.T) {
+	ctx := context.Background()
+	path := util.FullPath("/d/f")
+	fs, _ := newTxnTestServer(t, map[string]*filer.Entry{
+		string(path): {FullPath: path, Attr: filer.Attr{Mode: 0o644, Inode: 7}, Extended: map[string][]byte{"has": []byte("old")}},
+	})
+	for _, tc := range []struct {
+		name   string
+		inode  uint64
+		kind   filer_pb.WriteCondition_Kind
+		key    string
+		code   filer_pb.FilerError
+		failed *int32
+	}{
+		{"another file", 8, filer_pb.WriteCondition_IF_EXTENDED_EXISTS, "has", filer_pb.FilerError_PRECONDITION_FAILED, nil},
+		{"create a present one", 7, filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS, "has", filer_pb.FilerError_PRECONDITION_FAILED, proto.Int32(0)},
+		{"replace an absent one", 7, filer_pb.WriteCondition_IF_EXTENDED_EXISTS, "new", filer_pb.FilerError_PRECONDITION_FAILED, proto.Int32(0)},
+		{"create", 7, filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS, "new", filer_pb.FilerError_OK, nil},
+		{"replace", 7, filer_pb.WriteCondition_IF_EXTENDED_EXISTS, "has", filer_pb.FilerError_OK, nil},
+	} {
+		resp, err := fs.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+			LockKey:   string(path),
+			Condition: one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_INODE, Inode: tc.inode}),
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/d", Name: "f",
+				SetExtended: map[string][]byte{tc.key: []byte(tc.name)},
+				Condition:   one(&filer_pb.WriteCondition_Clause{Kind: tc.kind, ExtKey: tc.key}),
+			}},
+		})
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.code, resp.ErrorCode, "%s: %s", tc.name, resp.Error)
+		require.Equal(t, tc.failed, resp.FailedMutation, tc.name)
+		entry, err := fs.filer.FindEntry(ctx, path)
+		require.NoError(t, err)
+		require.Equal(t, tc.code == filer_pb.FilerError_OK, string(entry.Extended[tc.key]) == tc.name, tc.name)
 	}
 }

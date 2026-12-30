@@ -13,7 +13,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication"
@@ -24,10 +23,12 @@ import (
 	statsCollect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type SyncOptions struct {
@@ -64,6 +65,8 @@ type SyncOptions struct {
 	clientEpoch      atomic.Int64
 	debug            *bool
 	debugPort        *int
+
+	disableErrorRetry *bool
 }
 
 const (
@@ -124,6 +127,7 @@ func init() {
 	syncOptions.bDoDeleteFiles = cmdFilerSynchronize.Flag.Bool("b.doDeleteFiles", true, "delete and update files when synchronizing on filer B")
 	syncOptions.aSecurity = cmdFilerSynchronize.Flag.String("a.security", "", "security.toml file for filer A when clusters use different certificates")
 	syncOptions.bSecurity = cmdFilerSynchronize.Flag.String("b.security", "", "security.toml file for filer B when clusters use different certificates")
+	syncOptions.disableErrorRetry = cmdFilerSynchronize.Flag.Bool("disableErrorRetry", false, "log an entry that keeps failing and move on, instead of retrying it forever. filer.sync.verify lists what is missing")
 	syncOptions.debug = cmdFilerSynchronize.Flag.Bool("debug", false, "serves runtime profiling data via pprof on the port specified by -debug.port")
 	syncOptions.debugPort = cmdFilerSynchronize.Flag.Int("debug.port", 6060, "http port for debugging")
 	syncOptions.clientId = util.RandomInt32()
@@ -182,6 +186,9 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 	// per-cluster HTTPS clients for volume server connections
 	var httpClientA, httpClientB *util_http_client.HTTPClient
 	var jwtForFilerA, jwtForFilerB security.FilerJwtProvider
+	v := util.GetViper()
+	basicAuthA := security.FilerBasicAuth(v.GetString("filer.basic_auth.user"), v.GetString("filer.basic_auth.password"))
+	basicAuthB := basicAuthA
 	tokenSourceA := security.FilerAdminTokenFromFile(*syncOptions.aSecurity)
 	tokenSourceB := security.FilerAdminTokenFromFile(*syncOptions.bSecurity)
 	if *syncOptions.aSecurity != "" {
@@ -192,6 +199,9 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 		if jwtForFilerA, err = security.LoadFilerJwtFromFile(*syncOptions.aSecurity); err != nil {
 			glog.Fatalf("load filer JWT config for filer A: %v", err)
 		}
+		if basicAuthA, err = security.LoadFilerBasicAuthFromFile(*syncOptions.aSecurity); err != nil {
+			glog.Fatalf("load filer basic auth config for filer A: %v", err)
+		}
 	}
 	if *syncOptions.bSecurity != "" {
 		var err error
@@ -200,6 +210,9 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 		}
 		if jwtForFilerB, err = security.LoadFilerJwtFromFile(*syncOptions.bSecurity); err != nil {
 			glog.Fatalf("load filer JWT config for filer B: %v", err)
+		}
+		if basicAuthB, err = security.LoadFilerBasicAuthFromFile(*syncOptions.bSecurity); err != nil {
+			glog.Fatalf("load filer basic auth config for filer B: %v", err)
 		}
 	}
 
@@ -285,6 +298,8 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 				httpClientB,
 				jwtForFilerA,
 				jwtForFilerB,
+				basicAuthA,
+				basicAuthB,
 				tokenSourceA,
 				tokenSourceB)
 			if err != nil {
@@ -332,6 +347,8 @@ func runFilerSynchronize(cmd *Command, args []string) bool {
 					httpClientA,
 					jwtForFilerB,
 					jwtForFilerA,
+					basicAuthB,
+					basicAuthA,
 					tokenSourceB,
 					tokenSourceA)
 				if err != nil {
@@ -365,6 +382,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	replicationStr, collection string, ttlSec int, sinkWriteChunkByFiler bool, diskType string, debug bool, concurrency int, chunkConcurrency int, doDeleteFiles bool, sourceFilerSignature int32, targetFilerSignature int32, statePtr *atomic.Pointer[syncState],
 	sourceHttpClient *util_http_client.HTTPClient, sinkHttpClient *util_http_client.HTTPClient,
 	sourceJwtProvider security.FilerJwtProvider, sinkJwtProvider security.FilerJwtProvider,
+	sourceBasicAuth security.EncodedJwt, sinkBasicAuth security.EncodedJwt,
 	sourceTokenSource security.FilerTokenSource, sinkTokenSource security.FilerTokenSource) error {
 
 	// if first time, start from now
@@ -387,23 +405,28 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	if sourceHttpClient != nil {
 		filerSource.SetHttpClient(sourceHttpClient)
 	}
-	if sourceJwtProvider != nil {
-		filerSource.SetFilerJwtProvider(sourceJwtProvider)
+	if provider := util_http.WithFilerBasicAuth(sourceJwtProvider, sourceBasicAuth); provider != nil {
+		filerSource.SetFilerJwtProvider(provider)
 	}
 	filerSource.SetFilerTokenSource(sourceTokenSource)
 	filerSink := &filersink.FilerSink{}
 	filerSink.DoInitialize(targetFiler.ToHttpAddress(), targetFiler.ToGrpcAddress(), targetPath, replicationStr, collection, ttlSec, diskType, targetGrpcDialOption, sinkWriteChunkByFiler)
 	filerSink.SetChunkConcurrency(chunkConcurrency)
 	if sinkHttpClient != nil {
-		filerSink.SetUploader(operation.NewUploaderWithHttpClient(sinkHttpClient))
+		filerSink.SetHttpClient(sinkHttpClient)
 	}
-	if sinkJwtProvider != nil {
-		filerSink.SetFilerJwtProvider(sinkJwtProvider)
+	if provider := util_http.WithFilerBasicAuth(sinkJwtProvider, sinkBasicAuth); provider != nil {
+		filerSink.SetFilerJwtProvider(provider)
 	}
 	filerSink.SetFilerTokenSource(sinkTokenSource)
 	filerSink.SetSourceFiler(filerSource)
+	filerSink.SetTwoWay(!*syncOptions.isActivePassive)
+	filerSink.SetDisableErrorRetry(*syncOptions.disableErrorRetry)
 
 	persistEventFn := genProcessFunction(sourcePath, targetPath, sourceExcludePaths, nil, nil, nil, filerSink, doDeleteFiles, debug)
+	if *syncOptions.disableErrorRetry {
+		persistEventFn = skipGivenUp(persistEventFn)
+	}
 
 	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
 		message := resp.EventNotification
@@ -416,15 +439,20 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 		return persistEventFn(resp)
 	}
 
-	if concurrency < 0 || concurrency > 1024 {
-		glog.Warningf("invalid concurrency value, using default: %d", DefaultConcurrencyLimit)
-		concurrency = DefaultConcurrencyLimit
-	}
 	clientName := fmt.Sprintf("syncFrom_%s_To_%s", string(sourceFiler), string(targetFiler))
 	processor := NewMetadataProcessor(processEventFn, concurrency, sourceFilerOffsetTsNs)
 	processor.SetMetrics(sourceFiler.String(), targetFiler.String(), clientName, sourcePath)
 
 	cursorName := syncCursorName(targetFilerSignature, signaturePrefix)
+	probes := &cursorProbes{
+		sink: filerSink,
+		load: func() (filer.SyncCursor, error) {
+			return loadSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName)
+		},
+	}
+	if err := probes.seed(); err != nil {
+		glog.V(0).Infof("read sync position on %s: %v", sourceFiler, err)
+	}
 	var storedOffsetTsNs, firstSeenTsNs atomic.Int64
 	storedOffsetTsNs.Store(sourceFilerOffsetTsNs)
 	host, _ := os.Hostname()
@@ -444,12 +472,15 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 	firstSeen := make(chan struct{})
 	cursorTicker := time.NewTicker(time.Minute)
 	defer cursorTicker.Stop()
-	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, func(tsNs int64, checkpointed bool) error {
+	go keepSyncCursor(stopCursorSaves, firstSeen, cursorTicker.C, &storedOffsetTsNs, &firstSeenTsNs, probes.unsaved, func(tsNs int64, checkpointed bool) error {
 		cursor.TsNs = tsNs
 		cursor.Checkpointed = checkpointed
 		cursor.ProcessedTsNs = processor.processedTsWatermark.Load()
 		cursor.OldestFailedTsNs = processor.OldestFailedTsNs()
-		return saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
+		return probes.save(func(servedChunks []string) error {
+			cursor.ServedChunks = servedChunks
+			return saveSyncCursor(sourceGrpcDialOption, sourceFiler, sourceTokenSource, cursorName, cursor)
+		})
 	})
 
 	// update sync state for graceful shutdown checkpoint saving
@@ -571,7 +602,11 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int64, sourceGrpcDi
 		},
 	}
 
-	return pb.FollowMetadata(sourceFiler, sourceGrpcDialOption, metadataFollowOption, processEventFnWithOffset)
+	followErr := pb.FollowMetadata(sourceFiler, sourceGrpcDialOption, metadataFollowOption, processEventFnWithOffset)
+	// Jobs admitted before the stream ended keep running; drain them so the
+	// retry loop's replay cannot race an older write past a newer one.
+	processor.Drain()
+	return followErr
 
 }
 
@@ -721,6 +756,34 @@ func setOffset(grpcDialOption grpc.DialOption, filer pb.ServerAddress, tokenSour
 	})
 }
 
+// onlyTimesChanged reports an update that changed nothing but the entry's
+// times. CommitTsNs is the filer's, new on every stored update.
+func onlyTimesChanged(oldEntry, newEntry *filer_pb.Entry) bool {
+	oldEntry, newEntry = proto.Clone(oldEntry).(*filer_pb.Entry), proto.Clone(newEntry).(*filer_pb.Entry)
+	for _, entry := range []*filer_pb.Entry{oldEntry, newEntry} {
+		entry.CommitTsNs = 0
+		if attr := entry.Attributes; attr != nil {
+			attr.Mtime, attr.MtimeNs, attr.Ctime, attr.CtimeNs, attr.Atime, attr.AtimeNs = 0, 0, 0, 0, 0, 0
+		}
+		filer_pb.BeforeEntrySerialization(entry.Chunks)
+	}
+	return proto.Equal(oldEntry, newEntry)
+}
+
+// skipGivenUp logs the entries that the sink gave up on and those the target
+// refuses for their name. Other errors go back to the processor, which replays
+// the event.
+func skipGivenUp(process func(*filer_pb.SubscribeMetadataResponse) error) func(*filer_pb.SubscribeMetadataResponse) error {
+	return func(resp *filer_pb.SubscribeMetadataResponse) error {
+		err := process(resp)
+		if errors.Is(err, filersink.ErrGaveUp) || filersink.IsNameTooLong(err) {
+			glog.Errorf("skip %s -> %s ts_ns=%d, it is not synced: %v", filer_pb.MetadataEventSourceFullPath(resp), filer_pb.MetadataEventTargetFullPath(resp), resp.TsNs, err)
+			return nil
+		}
+		return err
+	}
+}
+
 func genProcessFunction(sourcePath string, targetPath string, excludePaths []string, reExcludeFileName *regexp.Regexp, excludeFileNames []*wildcard.WildcardMatcher, excludePathPatterns []*wildcard.WildcardMatcher, dataSink sink.ReplicationSink, doDeleteFiles bool, debug bool) func(resp *filer_pb.SubscribeMetadataResponse) error {
 	// process function
 	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
@@ -827,19 +890,7 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 					// root and recursively delete the whole sink tree.
 					if doDeleteFiles && string(sourceOldKey) != sourcePath {
 						oldKey := buildKey(dataSink, message, targetPath, sourceOldKey, sourcePath)
-						if mover, ok := dataSink.(sink.EntryMover); ok {
-							// native atomic move: no re-copy, no descendant gap, no chunk leak.
-							return mover.MoveEntry(oldKey, newKey, message.OldEntry, message.NewEntry, message.Signatures)
-						}
-						// no native move: create the new entry first, then delete the
-						// old, so a crash between the two leaves the entry visible.
-						if err := sink.CreateRenameTarget(dataSink, newKey, sourceNewKey, message.NewEntry, message.Signatures); err != nil {
-							return fmt.Errorf("create entry2 : %w", err)
-						}
-						if err := sink.DeleteEntryVersion(dataSink, oldKey, message.OldEntry, mutationTsNs, false, false, message.Signatures); err != nil {
-							return fmt.Errorf("delete old entry %v: %w", oldKey, err)
-						}
-						return nil
+						return replication.ReplicateRename(dataSink, oldKey, newKey, sourceNewKey, message, mutationTsNs)
 					}
 					// deletes disabled (backup/incremental) or the watched root moved:
 					// create the new entry and keep the old.
@@ -863,10 +914,16 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 					if foundExisting {
 						return err
 					}
-					// old entry missing on the destination; fall through to create it
-					if err = dataSink.DeleteEntry(string(oldKey), message.OldEntry.IsDirectory, false, message.Signatures); err != nil {
-						return fmt.Errorf("delete old entry %v: %w", oldKey, err)
+					// old entry missing on the destination; fall through to create it.
+					// Not for a directory: a concurrent child copy may have created it since.
+					if !message.OldEntry.IsDirectory {
+						if err = dataSink.DeleteEntry(string(oldKey), false, false, message.Signatures); err != nil {
+							return fmt.Errorf("delete old entry %v: %w", oldKey, err)
+						}
 					}
+				} else if message.OldEntry.IsDirectory && message.NewEntry.IsDirectory && onlyTimesChanged(message.OldEntry, message.NewEntry) {
+					// a mount saves a folder's times while files under it change
+					return nil
 				}
 				newKey := buildKey(dataSink, message, targetPath, sourceNewKey, sourcePath)
 				if err := dataSink.CreateEntry(newKey, message.NewEntry, message.Signatures); err != nil {

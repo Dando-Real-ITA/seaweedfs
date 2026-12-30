@@ -54,6 +54,9 @@ message Identity {
     bool routed_locks = 7;
     // the owner its nfs export registrations are stored under (-nfsExport)
     uint32 nfs_owner = 8;
+    // meta_resume_ts_ns is where the stream would resume. Unset by older builds,
+    // some of which hand over the last event under mount_root instead.
+    bool meta_resume_is_stream_position = 9;
 }
 
 message Inode {
@@ -63,6 +66,18 @@ message Inode {
     repeated string extra = 4; // other names of a hard link
     bool is_dir = 5;
     int32 subdirs = 6;
+    LostName lost_name = 7;   // set if another client just took a name from it
+}
+
+// The kernel may still resolve a path by the lost name, and is told once per
+// thread to look it up again. These threads were told.
+message LostName {
+    repeated LostNameUser told = 1;
+}
+
+message LostNameUser {
+    uint32 pid = 1;
+    string name = 2; // what it wants in the directory, if its pid is not known
 }
 
 message NameFixup {
@@ -112,6 +127,11 @@ message FileHandle {
     // through AppendToEntry. Absent, from an older sender or after any other
     // write, it is not known, and the handle flushes the ordinary way.
     bool appends_only = 22;
+    // a name a peer gave the hard-linked file where another file had it here
+    string linked_at = 23;
+    // the commit stamp of the last rename made through this mount, which the
+    // base does not have
+    int64 renamed_ts_ns = 24;
 }
 
 message StreamEntry {
@@ -126,6 +146,7 @@ message DirHandle {
     string last_listed_name = 4;
     int64 snapshot_ts_ns = 5;
     repeated StreamEntry entries = 6;
+    uint64 inode = 7; // 0 if not known
 }
 
 message Lock {

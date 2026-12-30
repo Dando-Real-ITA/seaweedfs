@@ -51,11 +51,15 @@ func (s *Server) handleListViews(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		glog.V(1).Infof("Iceberg: ListViews error: %v", err)
 		writeManagerError(w, err)
+		return
+	}
+
+	if len(listResp.Views) == 0 && s.refuseMissingNamespace(w, r, bucketName, namespace) {
 		return
 	}
 
@@ -132,16 +136,10 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authoritative existence check before touching storage: a registered view
-	// short-circuits with its stored definition (idempotent CreateView) so we
-	// never overwrite the persisted metadata of an existing view.
-	if existsResp, existsErr := s.getView(r, namespace, req.Name); existsErr == nil {
-		result, buildErr := s.buildViewResponse(r, existsResp, bucketName, namespace, req.Name)
-		if buildErr != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", buildErr.Error())
-			return
-		}
-		writeLoadResult(w, http.StatusOK, result)
+	// Authoritative existence check before touching storage, so we never
+	// overwrite the persisted metadata of an existing view.
+	if _, existsErr := s.getView(r, namespace, req.Name); existsErr == nil {
+		writeViewAlreadyExists(w, namespace, req.Name)
 		return
 	} else if !isViewNotFound(existsErr) {
 		glog.V(1).Infof("Iceberg: CreateView existence check failed for %s.%s: %v", flattenNamespacePath(namespace), req.Name, existsErr)
@@ -150,13 +148,22 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeCreateError := func(err error) {
+		var viewErr *s3tables.S3TablesError
 		if isViewAlreadyExists(err) {
-			writeError(w, http.StatusConflict, "AlreadyExistsException", err.Error())
+			message := err.Error()
+			if errors.As(err, &viewErr) {
+				switch {
+				case strings.HasPrefix(viewErr.Message, "a table named "):
+					message = "Table with same name already exists: " + fullName(namespace, req.Name)
+				case strings.HasPrefix(viewErr.Message, "view "):
+					message = "View already exists: " + fullName(namespace, req.Name)
+				}
+			}
+			writeError(w, http.StatusConflict, "AlreadyExistsException", message)
 			return
 		}
-		var viewErr *s3tables.S3TablesError
 		if errors.As(err, &viewErr) && viewErr.Type == s3tables.ErrCodeNoSuchNamespace {
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", namespace))
+			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(namespace))
 			return
 		}
 		glog.V(1).Infof("Iceberg: CreateView error: %v", err)
@@ -214,19 +221,9 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if createResp.MetadataLocation != metadataLocation {
-		// Another create registered the name first; answer with its view.
+		// Another create registered the name first.
 		discardStaged()
-		existsResp, existsErr := s.getView(r, namespace, req.Name)
-		if existsErr != nil {
-			writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s", req.Name))
-			return
-		}
-		result, buildErr := s.buildViewResponse(r, existsResp, bucketName, namespace, req.Name)
-		if buildErr != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", buildErr.Error())
-			return
-		}
-		writeLoadResult(w, http.StatusOK, result)
+		writeViewAlreadyExists(w, namespace, req.Name)
 		return
 	}
 
@@ -253,7 +250,7 @@ func (s *Server) handleLoadView(w http.ResponseWriter, r *http.Request) {
 	getResp, err := s.getView(r, namespace, viewName)
 	if err != nil {
 		if isViewNotFound(err) {
-			writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", viewName))
+			writeError(w, http.StatusNotFound, "NoSuchViewException", "View does not exist: "+fullName(namespace, viewName))
 			return
 		}
 		glog.V(1).Infof("Iceberg: LoadView error: %v", err)
@@ -279,7 +276,12 @@ func (s *Server) handleViewExists(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.getView(r, namespace, viewName); err != nil {
-		w.WriteHeader(http.StatusNotFound)
+		if isViewNotFound(err) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		glog.V(1).Infof("Iceberg: ViewExists error: %v", err)
+		writeManagerError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -306,7 +308,7 @@ func (s *Server) handleDropView(w http.ResponseWriter, r *http.Request) {
 	err := s.dropView(r, namespace, viewName, storedVersionToken)
 	if err != nil {
 		if isViewNotFound(err) {
-			writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", viewName))
+			writeError(w, http.StatusNotFound, "NoSuchViewException", "View does not exist: "+fullName(namespace, viewName))
 			return
 		}
 		glog.V(1).Infof("Iceberg: DropView error: %v", err)
@@ -402,6 +404,11 @@ func isViewNotFound(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "not found")
 }
 
+// writeViewAlreadyExists answers with the REST spec's 409, as table creates do.
+func writeViewAlreadyExists(w http.ResponseWriter, namespace []string, viewName string) {
+	writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s.%s", strings.Join(namespace, "."), viewName))
+}
+
 func isViewAlreadyExists(err error) bool {
 	if err == nil {
 		return false
@@ -450,13 +457,18 @@ func (s *Server) handleRenameView(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &viewErr) {
 			switch viewErr.Type {
 			case s3tables.ErrCodeNoSuchView:
-				writeError(w, http.StatusNotFound, "NoSuchViewException", fmt.Sprintf("View does not exist: %s", req.Source.Name))
+				writeError(w, http.StatusNotFound, "NoSuchViewException", "View does not exist: "+fullName(source, req.Source.Name))
 				return
 			case s3tables.ErrCodeNoSuchNamespace:
-				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", fmt.Sprintf("Namespace does not exist: %v", dest))
+				writeError(w, http.StatusNotFound, "NoSuchNamespaceException", "Namespace does not exist: "+flattenNamespacePath(dest))
 				return
 			case s3tables.ErrCodeViewAlreadyExists:
-				writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s", req.Destination.Name))
+				taken := "View"
+				if _, err := s.getTable(r.Context(), bucketName, dest, req.Destination.Name, identityName); err == nil {
+					taken = "Table"
+				}
+				writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("Cannot rename %s to %s. %s already exists",
+					fullName(source, req.Source.Name), fullName(dest, req.Destination.Name), taken))
 				return
 			case s3tables.ErrCodeInvalidRequest:
 				writeError(w, http.StatusBadRequest, "BadRequestException", viewErr.Message)

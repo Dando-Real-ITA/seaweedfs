@@ -249,12 +249,12 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 }
 
 func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
-	conf := fs.filer.FilerConf
+	conf := fs.filer.FilerConf.Snapshot()
 	if !conf.MatchStorageRule(fullPath).GetWorm() {
 		return false, nil
 	}
 
-	entry, err := fs.filer.FindEntry(ctx, util.FullPath(fullPath))
+	entry, err := fs.findEntryAtOwner(ctx, util.FullPath(fullPath))
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			return false, nil
@@ -270,7 +270,7 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 // directories a WORM rule can reach are listed, from the store itself: the
 // filer's listing deletes expired entries and the directories they leave empty.
 func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
-	conf := fs.filer.FilerConf
+	conf := fs.filer.FilerConf.Snapshot()
 	if !conf.IntersectsWorm(string(dir)) {
 		return false, nil
 	}
@@ -511,6 +511,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			newChunks = append(append([]*filer_pb.FileChunk(nil), entry.GetChunks()...), fileChunks...)
 		}
+		// the new chunks are on volumes with this TTL, so the file gets it too
+		if entry.TtlSec == 0 && len(fileChunks) > 0 {
+			entry.ApplyStorageTtl(so.TtlSeconds)
+		}
 
 	} else {
 		if isAppend && !so.SaveInside && content != nil {
@@ -628,12 +632,15 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 
 	var dbErr error
-	routed := false
+	routed, unsent := false, false
 	if isAppend || isOffsetWrite {
-		routed, dbErr = fs.forwardToWriteOwner(ctx, entryRouteKey(util.FullPath(path)), func(owner pb.ServerAddress) error {
-			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		unsent = true
+		key := entryRouteKey(util.FullPath(path))
+		routed, dbErr = fs.forwardToWriteOwner(ctx, key, func(owner pb.ServerAddress) error {
+			return fs.callWriteOwner(ctx, false, key, owner, func(client filer_pb.SeaweedFilerClient) error {
 				dir, _ := entry.FullPath.DirAndName()
 				forwardCtx := fs.withHTTPForwardAuthContext(context.WithoutCancel(ctx), r)
+				unsent = false
 				return filer_pb.CreateEntry(forwardCtx, client, &filer_pb.CreateEntryRequest{
 					Directory:                dir,
 					Entry:                    entry.ToProtoEntry(),
@@ -650,6 +657,11 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 	if !routed {
 		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
+		if errors.Is(dbErr, filer.ErrFollowsLog) && !isAppend && !isOffsetWrite {
+			// the bucket was handed over during the upload
+			routed = true
+			dbErr = fs.createEntryAtOwner(context.WithValue(context.WithoutCancel(ctx), servedBucketKey{}, nil), entry, so.MaxFileNameLength)
+		}
 	}
 	if dbErr != nil {
 		replyerr = dbErr
@@ -658,8 +670,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		switch {
 		case routed && errors.Is(dbErr, filer_pb.ErrPreconditionFailed):
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
-		case routed && status.Code(dbErr) == codes.Unauthenticated:
-			// The owner refused the call before running it.
+		case routed && (status.Code(dbErr) == codes.Unauthenticated || unsent):
+			// The owner refused the call before running it, or no owner was sent
+			// it. NOT_WRITE_OWNER does not tell: an earlier try can have committed.
 		case routed:
 			// The owner may have committed before the reply was lost, and a
 			// separate local store may not hold that commit yet.
@@ -758,10 +771,16 @@ func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path uti
 func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOption) filer.SaveDataAsChunkFunctionType {
 
 	return func(reader io.Reader, name string, offset int64, tsNs int64, expectedDataSize uint64) (*filer_pb.FileChunk, error) {
+		// A retry sends the data again, and the reader can be read only once.
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			return nil, fmt.Errorf("read input: %w", err)
+		}
+
 		var fileId string
 		var uploadResult *operation.UploadResult
 
-		err := util.Retry("saveAsChunk", func() error {
+		err = util.Retry("saveAsChunk", func() error {
 			// assign one file id for one chunk
 			assignedFileId, urlLocation, auth, assignErr := fs.assignNewFileInfo(ctx, so, expectedDataSize)
 			if assignErr != nil {
@@ -788,7 +807,7 @@ func (fs *FilerServer) saveAsChunk(ctx context.Context, so *operation.StorageOpt
 
 			var uploadErr error
 			uploadCtx := context.WithoutCancel(ctx)
-			uploadResult, uploadErr, _ = uploader.Upload(uploadCtx, reader, uploadOption)
+			uploadResult, uploadErr = uploader.UploadData(uploadCtx, data, uploadOption)
 			if uploadErr != nil {
 				return uploadErr
 			}

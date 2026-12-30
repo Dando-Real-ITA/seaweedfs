@@ -4,26 +4,26 @@ import (
 	"fmt"
 	"os"
 	stdpath "path"
-	"strings"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 )
 
-// Permission constants for clarity and consistency
+// Permission constants for clarity and consistency. They alias the user
+// package so SFTP and WebDAV agree on permission names.
 const (
-	PermRead      = "read"
-	PermWrite     = "write"
-	PermExecute   = "execute"
-	PermList      = "list"
-	PermDelete    = "delete"
-	PermMkdir     = "mkdir"
-	PermTraverse  = "traverse"
-	PermAll       = "*"
-	PermAdmin     = "admin"
-	PermReadWrite = "readwrite"
+	PermRead      = user.PermRead
+	PermWrite     = user.PermWrite
+	PermExecute   = user.PermExecute
+	PermList      = user.PermList
+	PermDelete    = user.PermDelete
+	PermMkdir     = user.PermMkdir
+	PermTraverse  = user.PermTraverse
+	PermAll       = user.PermAll
+	PermAdmin     = user.PermAdmin
+	PermReadWrite = user.PermReadWrite
 )
 
 // errPermissionDenied is os.ErrPermission that clients also see as
@@ -69,7 +69,7 @@ type EntryAttributes struct {
 //   - nil if permission is granted, error otherwise
 func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 
-	if fs.user == nil {
+	if fs.currentPrincipal() == nil {
 		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
 		return errPermissionDenied
 	}
@@ -90,17 +90,6 @@ func (fs *SftpServer) CheckFilePermission(path string, perm string) error {
 		}
 		return fmt.Errorf("failed to get entry for path %s: %w", path, err)
 	}
-	return fs.checkEntryPermission(path, entry, perm)
-}
-
-// checkEntryPermission is CheckFilePermission for an entry already looked up
-// at path, so a caller can decide on the same entry it then acts on.
-func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, perm string) error {
-	if fs.user == nil {
-		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
-		return errPermissionDenied
-	}
-	var err error
 
 	// Handle symlinks by resolving them
 	if target := entry.Attributes.GetSymlinkTarget(); target != "" && !entry.IsDirectory {
@@ -109,23 +98,35 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 			return fmt.Errorf("failed to get entry for resolved path %s: %w", target, err)
 		}
 	}
+	return fs.checkEntryPermission(path, entry, perm)
+}
+
+// checkEntryPermission is CheckFilePermission for an entry already looked up
+// at path, so a caller can decide on the same entry it then acts on. A
+// symlink is judged as itself.
+func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, perm string) error {
+	p := fs.currentPrincipal()
+	if p == nil {
+		glog.V(0).Infof("permission denied. No user associated with the SftpServer.")
+		return errPermissionDenied
+	}
 
 	// Special case: root user always has permission
-	if fs.user.Username == "root" || fs.user.Uid == 0 {
+	if p.Superuser() {
 		return nil
 	}
 
 	// Check if path is within user's home directory and has explicit permissions
-	if isPathInHomeDirectory(fs.user, path) {
+	if isPathInPrincipalHome(p, path) {
 		// Check if user has explicit permissions for this path
-		if HasExplicitPermission(fs.user, path, perm, entry.IsDirectory) {
+		if p.Allowed(path, perm, entry.IsDirectory) {
 			return nil
 		}
 	} else {
 		// For paths outside home directory or without explicit home permissions,
 		// check UNIX-style perms first
-		isOwner := fs.user.Uid == entry.Attributes.Uid
-		isGroup := fs.user.Gid == entry.Attributes.Gid
+		isOwner := p.Uid() == entry.Attributes.Uid
+		isGroup := p.Gid() == entry.Attributes.Gid
 		mode := os.FileMode(entry.Attributes.FileMode)
 
 		if HasUnixPermission(isOwner, isGroup, mode, entry.IsDirectory, perm) {
@@ -133,31 +134,30 @@ func (fs *SftpServer) checkEntryPermission(path string, entry *filer_pb.Entry, p
 		}
 
 		// Then check explicit ACLs
-		if HasExplicitPermission(fs.user, path, perm, entry.IsDirectory) {
+		if p.Allowed(path, perm, entry.IsDirectory) {
 			return nil
 		}
 	}
-	glog.V(0).Infof("permission denied for user %s on path %s for permission %s", fs.user.Username, path, perm)
+	glog.V(0).Infof("permission denied for user %s on path %s for permission %s", p.Name(), path, perm)
 	return errPermissionDenied
 }
 
 // pathWithin reports whether candidate is base itself or a descendant of base,
 // on path-component boundaries so /a does not match /a-sibling.
 func pathWithin(base, candidate string) bool {
-	base = stdpath.Clean(base)
-	candidate = stdpath.Clean(candidate)
-	if base == "/" {
-		return strings.HasPrefix(candidate, "/")
+	return user.PathWithin(base, candidate)
+}
+
+func isPathInPrincipalHome(p user.Principal, path string) bool {
+	if p == nil || p.HomeDir() == "" {
+		return true
 	}
-	return candidate == base || strings.HasPrefix(candidate, base+"/")
+	return pathWithin(p.HomeDir(), path)
 }
 
 // isPathInHomeDirectory checks if a path is in the user's home directory
-func isPathInHomeDirectory(user *user.User, path string) bool {
-	if user.HomeDir == "" {
-		return true
-	}
-	return pathWithin(user.HomeDir, path)
+func isPathInHomeDirectory(u *user.User, path string) bool {
+	return isPathInPrincipalHome(user.NewPrincipal(u), path)
 }
 
 // HasUnixPermission checks if the user has the required Unix permission
@@ -217,64 +217,6 @@ func HasUnixPermission(isOwner, isGroup bool, fileMode os.FileMode, isDirectory 
 }
 
 // HasExplicitPermission checks if the user has explicit permission from user config
-func HasExplicitPermission(user *user.User, filepath, requiredPerm string, isDirectory bool) bool {
-	// Find the most specific permission that applies to this path
-	var bestMatch string
-	var perms []string
-
-	for p, userPerms := range user.Permissions {
-		// The path must be the permission path exactly or under that path
-		cleaned := stdpath.Clean(p)
-		if pathWithin(cleaned, filepath) && len(cleaned) > len(bestMatch) {
-			bestMatch = cleaned
-			perms = userPerms
-		}
-	}
-
-	// No matching permissions found
-	if bestMatch == "" {
-		return false
-	}
-
-	// Check if user has admin role
-	if containsString(perms, PermAdmin) {
-		return true
-	}
-
-	// If user has list permission and is requesting traverse/execute permission, grant it
-	if isDirectory && requiredPerm == PermExecute && containsString(perms, PermList) {
-		return true
-	}
-
-	// Check if the required permission is in the list
-	for _, perm := range perms {
-		if perm == requiredPerm || perm == PermAll {
-			return true
-		}
-
-		// Handle combined permissions
-		if perm == PermReadWrite && (requiredPerm == PermRead || requiredPerm == PermWrite) {
-			return true
-		}
-
-		// Directory-specific permissions
-		if isDirectory && perm == PermList && requiredPerm == PermRead {
-			return true
-		}
-		if isDirectory && perm == PermTraverse && requiredPerm == PermExecute {
-			return true
-		}
-	}
-
-	return false
-}
-
-// Helper function to check if a string is in a slice
-func containsString(slice []string, s string) bool {
-	for _, item := range slice {
-		if item == s {
-			return true
-		}
-	}
-	return false
+func HasExplicitPermission(u *user.User, filepath, requiredPerm string, isDirectory bool) bool {
+	return u.HasPermission(filepath, requiredPerm, isDirectory)
 }

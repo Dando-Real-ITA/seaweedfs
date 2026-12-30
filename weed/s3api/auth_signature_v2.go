@@ -18,12 +18,16 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
+	"net/mail"
+	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,11 +45,13 @@ var resourceList = []string{
 	"accelerate",
 	"acl",
 	"analytics",
+	"annotation",
 	"attributes",
 	"cors",
 	"default-storage-class",
 	"delete",
 	"encryption",
+	"extract",
 	"intelligent-tiering",
 	"inventory",
 	"legal-hold",
@@ -69,8 +75,10 @@ var resourceList = []string{
 	"response-content-language",
 	"response-content-type",
 	"response-expires",
+	"restore",
 	"retention",
 	"seaweedfs-quota",
+	"select",
 	"tagging",
 	"torrent",
 	"uploadId",
@@ -87,6 +95,10 @@ var resourceList = []string{
 func (iam *IdentityAccessManagement) isReqAuthenticatedV2(r *http.Request) (*Identity, s3err.ErrorCode) {
 	if fips140Enforced() {
 		return nil, s3err.ErrSignatureVersionNotSupported
+	}
+	// Signature V2 covers no headers but x-amz-*, so this one is not the signer's.
+	if r.Header.Get(s3_constants.SeaweedFSExtract) != "" {
+		return nil, s3err.ErrSignatureDoesNotMatch
 	}
 	var identity *Identity
 	var errCode s3err.ErrorCode
@@ -161,56 +173,27 @@ func (iam *IdentityAccessManagement) doesSignV2Match(r *http.Request) (*Identity
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-
-	identity, cred, found := iam.lookupByAccessKey(accessKey)
-	if !found {
-		// Log detailed error information for InvalidAccessKeyId (V2 signed)
-		iam.m.RLock()
-		availableKeyCount := len(iam.accessKeyIdent)
-		iam.m.RUnlock()
-
-		glog.Warningf("InvalidAccessKeyId (V2 signed): attempted key '%s' not found. Available keys: %d, Auth enabled: %v",
-			accessKey, availableKeyCount, iam.isAuthEnabled)
-
-		return nil, s3err.ErrInvalidAccessKeyID
+	if errCode := checkDateV2(r.Header); errCode != s3err.ErrNone {
+		return nil, errCode
 	}
 
-	// Check service account expiration
-	if cred.isCredentialExpired() {
-		glog.V(2).Infof("Service account credential %s has expired (expiration: %d, now: %d)",
-			accessKey, cred.Expiration, time.Now().Unix())
-		return nil, s3err.ErrAccessDenied
+	identity, cred, stored, errCode := iam.credentialV2(r, accessKey, "signed")
+	if errCode != s3err.ErrNone {
+		return nil, errCode
 	}
 
 	resource, errCode := iam.encodedResourceV2(r)
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-	expectedAuth := signatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header)
-
-	// Extract signatures from both auth headers
-	v2Signature := ""
-	expectedV2Signature := ""
-
-	// Extract signature from request header
-	if idx := strings.LastIndex(v2Auth, ":"); idx != -1 {
-		v2Signature = v2Auth[idx+1:]
-	}
-
-	// Extract signature from expected auth header
-	// This should always succeed if signatureV2 is working correctly
-	if idx := strings.LastIndex(expectedAuth, ":"); idx != -1 {
-		expectedV2Signature = expectedAuth[idx+1:]
-	} else {
-		// This indicates a bug in signatureV2 function
+	signature := v2Auth[strings.LastIndex(v2Auth, ":")+1:]
+	if !matchesResourceV2(r, resource, func(resource string) bool {
+		expectedAuth := signatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header)
+		return compareSignatureV2(signature, expectedAuth[strings.LastIndex(expectedAuth, ":")+1:])
+	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
-
-	if !compareSignatureV2(v2Signature, expectedV2Signature) {
-		return nil, s3err.ErrSignatureDoesNotMatch
-	}
-	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
-	s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
+	recordCredentialV2(r.Context(), cred, stored)
 	return identity, s3err.ErrNone
 }
 
@@ -245,40 +228,94 @@ func (iam *IdentityAccessManagement) doesPresignV2SignatureMatch(r *http.Request
 		return nil, s3err.ErrMissingFields
 	}
 
-	identity, cred, found := iam.lookupByAccessKey(accessKey)
-	if !found {
-		// Log detailed error information for InvalidAccessKeyId (V2 presigned)
-		iam.m.RLock()
-		availableKeyCount := len(iam.accessKeyIdent)
-		iam.m.RUnlock()
-
-		glog.Warningf("InvalidAccessKeyId (V2 presigned): attempted key '%s' not found. Available keys: %d, Auth enabled: %v",
-			accessKey, availableKeyCount, iam.isAuthEnabled)
-
-		return nil, s3err.ErrInvalidAccessKeyID
-	}
-
-	// Check service account expiration
-	if cred.isCredentialExpired() {
-		glog.V(2).Infof("Service account credential %s has expired (expiration: %d, now: %d)",
-			accessKey, cred.Expiration, time.Now().Unix())
-		return nil, s3err.ErrAccessDenied
+	identity, cred, stored, errCode := iam.credentialV2(r, accessKey, "presigned")
+	if errCode != s3err.ErrNone {
+		return nil, errCode
 	}
 
 	resource, errCode := iam.encodedResourceV2(r)
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}
-	expectedSignature := preSignatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header, expires)
-	if !compareSignatureV2(signature, expectedSignature) {
+	if !matchesResourceV2(r, resource, func(resource string) bool {
+		return compareSignatureV2(signature, preSignatureV2(cred, r.Method, resource, r.URL.Query().Encode(), r.Header, expires))
+	}) {
 		return nil, s3err.ErrSignatureDoesNotMatch
 	}
-	s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
-	s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
+	recordCredentialV2(r.Context(), cred, stored)
 	return identity, s3err.ErrNone
 }
 
-// validateV2AuthHeader validates AWS Signature Version '2' authentication header.
+// recordCredentialV2 keeps what verified the request for those who vend
+// credentials from it: a session ends when it does, and only a configured key
+// is one the identity store knows.
+func recordCredentialV2(ctx context.Context, cred *Credential, stored bool) {
+	s3_constants.RecordAccessKeyId(ctx, cred.AccessKey)
+	s3_constants.RecordCredentialExpiration(ctx, cred.Expiration)
+	if stored {
+		s3_constants.RecordStoredAccessKeyId(ctx, cred.AccessKey, cred.SecretKey)
+	}
+}
+
+// credentialV2 finds the credential a V2 signature names: a configured one, or
+// the temporary one that the request's session token carries. kind says where
+// the signature was, for the log. stored reports a configured credential.
+func (iam *IdentityAccessManagement) credentialV2(r *http.Request, accessKey, kind string) (_ *Identity, _ *Credential, stored bool, _ s3err.ErrorCode) {
+	identity, cred, found := iam.lookupByAccessKey(accessKey)
+	if found {
+		// Check service account expiration
+		if cred.isCredentialExpired() {
+			glog.V(2).Infof("Service account credential %s has expired (expiration: %d, now: %d)",
+				accessKey, cred.Expiration, time.Now().Unix())
+			return nil, nil, false, s3err.ErrAccessDenied
+		}
+		if extractSessionToken(r) != "" {
+			// It adds nothing the signature does not prove, as with V4.
+			*r = *r.WithContext(s3_constants.IgnoreSessionTokenInContext(r.Context()))
+		}
+		return identity, cred, true, s3err.ErrNone
+	}
+	// boto3 writes the query parameter in lower case
+	if token := cmp.Or(extractSessionToken(r), r.URL.Query().Get("x-amz-security-token")); token != "" {
+		// Signature V2 signs the x-amz- parameters of a presigned URL as the
+		// headers they stand for, and authorization reads the token there.
+		r.Header.Set("X-Amz-Security-Token", token)
+		identity, cred, errCode := iam.validateSTSSessionToken(r, token, accessKey)
+		return identity, cred, false, errCode
+	}
+
+	iam.m.RLock()
+	availableKeyCount := len(iam.accessKeyIdent)
+	iam.m.RUnlock()
+
+	glog.Warningf("InvalidAccessKeyId (V2 %s): attempted key '%s' not found. Available keys: %d, Auth enabled: %v",
+		kind, accessKey, availableKeyCount, iam.isAuthEnabled)
+
+	return nil, nil, false, s3err.ErrInvalidAccessKeyID
+}
+
+// matchesResourceV2 reports whether the request's signature matches for resource.
+// The bucket of a path "/bucket" may also be signed as "/bucket/", as boto3 does.
+func matchesResourceV2(r *http.Request, resource string, matches func(resource string) bool) bool {
+	for key, values := range r.URL.Query() {
+		if strings.HasPrefix(key, responseOverridePrefix) && slices.Contains(resourceList, key) && slices.ContainsFunc(values, holdsSignedKeyV2) {
+			return false
+		}
+	}
+	bucketOnly := len(resource) > 1 && strings.LastIndex(resource, "/") == 0 && !strings.Contains(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	return matches(resource) || bucketOnly && matches(resource+"/")
+}
+
+// holdsSignedKeyV2 reports whether a response override reads as a further signed key
+// once it is signed without its escapes, as "x&versionId=1" does. It would pass for
+// the two keys.
+func holdsSignedKeyV2(value string) bool {
+	return slices.ContainsFunc(strings.Split(value, "&")[1:], func(further string) bool {
+		key, _, _ := strings.Cut(further, "=")
+		return slices.Contains(resourceList, key)
+	})
+}
+
 // encodedResourceV2 returns the request path with the virtual-hosted bucket
 // prefixed, as signature V2 signs it.
 func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string, s3err.ErrorCode) {
@@ -292,6 +329,7 @@ func (iam *IdentityAccessManagement) encodedResourceV2(r *http.Request) (string,
 	return "/" + bucket + r.URL.EscapedPath(), s3err.ErrNone
 }
 
+// validateV2AuthHeader validates AWS Signature Version '2' authentication header.
 func validateV2AuthHeader(v2Auth string) (accessKey string, errCode s3err.ErrorCode) {
 	if v2Auth == "" {
 		return "", s3err.ErrAuthHeaderEmpty
@@ -322,6 +360,44 @@ func validateV2AuthHeader(v2Auth string) (accessKey string, errCode s3err.ErrorC
 	}
 
 	return authFields[0], s3err.ErrNone
+}
+
+// checkDateV2 refuses a request whose signed time stamp is missing, unreadable
+// or too far from the server's time. x-amz-date wins over Date even when it is
+// empty, as AWS refuses that request.
+func checkDateV2(headers http.Header) s3err.ErrorCode {
+	date := headers.Get("Date")
+	if amzDate := headers.Values("x-amz-date"); len(amzDate) > 0 {
+		date = amzDate[0]
+	}
+	if date == "" {
+		return s3err.ErrMissingDateHeader
+	}
+	signedAt, err := http.ParseTime(date)
+	if err != nil {
+		signedAt, err = mail.ParseDate(date) // RFC 2822, with a numeric zone
+	}
+	if err != nil {
+		signedAt, err = time.Parse(iso8601Format, date)
+	}
+	if err != nil || endsInLocalZone(date) || signedAt.Before(time.Unix(0, 0)) {
+		return s3err.ErrMissingDateHeader
+	}
+	return checkClockSkew(signedAt)
+}
+
+// endsInLocalZone reports whether date names its zone and that is not UTC. Go
+// takes an abbreviation such as PST for UTC unless the server is in that zone,
+// so the time it reads can be hours off.
+func endsInLocalZone(date string) bool {
+	date, _, _ = strings.Cut(date, "(") // RFC 2822 allows a comment after the zone
+	date = strings.TrimSpace(date)
+	switch zone := date[strings.LastIndexAny(date, " \t")+1:]; zone {
+	case "", "GMT", "UTC", "UT":
+		return false
+	default:
+		return zone[0] >= 'A' && zone[0] <= 'Z'
+	}
 }
 
 // signatureV2 - calculates signature version 2 for request.
@@ -364,12 +440,21 @@ func getStringToSignV2(method string, encodedResource, encodedQuery string, head
 	return stringToSign
 }
 
+// responseOverridePrefix starts the query keys that set a header of the response.
+// Signature V2 signs their values without the escapes of the URL.
+const responseOverridePrefix = "response-"
+
 // canonicalizedResourceV2 - canonicalize the resource string for signature V2.
 func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
 	queries := strings.Split(encodedQuery, "&")
 	keyval := make(map[string][]string)
 	for _, query := range queries {
 		key, val, _ := strings.Cut(query, "=")
+		if strings.HasPrefix(key, responseOverridePrefix) {
+			if unescaped, err := url.QueryUnescape(val); err == nil {
+				val = unescaped
+			}
+		}
 		keyval[key] = append(keyval[key], val)
 	}
 

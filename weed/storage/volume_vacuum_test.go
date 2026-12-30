@@ -14,6 +14,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -257,6 +258,45 @@ func TestCommitCompactKeepsEmptyNeedleWrittenDuringCompaction(t *testing.T) {
 	read.Cookie = empty.Cookie
 	if _, err := v.readNeedle(read, nil, nil); err != nil {
 		t.Fatalf("read empty needle after commit: %v", err)
+	}
+}
+
+// A commit or a cleanup that looked the volume up just before it was unloaded
+// must leave the files alone: another mount of the volume may use them by then.
+func TestVacuumStepsRefuseAClosedVolume(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	before := map[string]os.FileInfo{}
+	for _, ext := range []string{".dat", ".idx", ".cpd", ".cpx"} {
+		if before[ext], err = os.Stat(v.FileName(ext)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v.Close()
+
+	if err := v.cleanupCompact(); !errors.Is(err, ErrVolumeNotFound) {
+		t.Errorf("cleanup on a closed volume returned %v", err)
+	}
+	if err := v.CommitCompact(); !errors.Is(err, ErrVolumeNotFound) {
+		t.Errorf("commit on a closed volume returned %v", err)
+	}
+	for ext, was := range before {
+		if is, err := os.Stat(v.FileName(ext)); err != nil || !os.SameFile(was, is) {
+			t.Errorf("the %s was replaced or removed (%v)", ext, err)
+		}
+	}
+	if v.DataBackend != nil {
+		v.DataBackend.Close()
+		t.Error("the closed volume has its files open again")
 	}
 }
 
@@ -1438,6 +1478,27 @@ func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
 		t.Fatalf("compact: %v", err)
 	}
 
+	// Check the heartbeat again once the commit is saving its .vif, with
+	// both dataFileAccessLock and volumeInfoRWLock held.
+	save := saveVolumeInfoFile
+	defer func() { saveVolumeInfoFile = save }()
+	saveVolumeInfoFile = func(path string, info *volume_server_pb.VolumeInfo) error {
+		reported := make(chan *master_pb.VolumeInformationMessage, 1)
+		go func() {
+			_, m := v.ToVolumeInformationMessage(nil)
+			reported <- m
+		}()
+		select {
+		case m := <-reported:
+			if m == nil || m.FileCount != 3 || m.CompactRevision != 0 {
+				t.Errorf("status during .vif save = %+v, want the volume as the commit started", m)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("status read waited for the .vif save")
+		}
+		return save(path, info)
+	}
+
 	footprint := v.diskFootprint()
 
 	// A reader the commit has to wait out keeps its exclusive lock pending,
@@ -1569,4 +1630,46 @@ func TestCompactingVolumeIsNotTakenForPhantom(t *testing.T) {
 	if _, m := v.ToVolumeInformationMessage(nil); m != nil {
 		t.Fatal("a volume whose .dat is missing was reported")
 	}
+}
+
+func TestVolumeInfoSnapshotDuringCommitCompact(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	for i := uint64(1); i <= 5; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	v.CompactByIndex(nil)
+
+	// The reload replaces volumeInfo; a file-status read must not clone it
+	// mid-replacement.
+	started, done, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(finished)
+		for i := 0; ; i++ {
+			if v.VolumeInfoSnapshot().GetVersion() == 0 {
+				t.Error("snapshot has no version")
+			}
+			if i == 0 {
+				close(started)
+				continue
+			}
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	}()
+	<-started
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit compact: %v", err)
+	}
+	close(done)
+	<-finished
 }

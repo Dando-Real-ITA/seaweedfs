@@ -59,7 +59,11 @@ func listenFiler(t *testing.T, fake filer_pb.SeaweedFilerServer) pb.ServerAddres
 	filer_pb.RegisterSeaweedFilerServer(server, fake)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
-	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+	address := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+	// An earlier test's server can have had this port, and the connection
+	// cached for it can be waiting out a reconnect backoff, failing every call.
+	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+	return address
 }
 
 // A wedged filer must not hold the walk hostage: the call is bounded and the
@@ -198,7 +202,7 @@ func TestDoRenameFailsOverPastWedgedFiler(t *testing.T) {
 
 	var newPathLock *cluster.LiveLock
 	start := time.Now()
-	err := wfs.doRename(context.Background(), &filer_pb.StreamRenameEntryRequest{
+	_, err := wfs.doRename(context.Background(), &filer_pb.StreamRenameEntryRequest{
 		OldDirectory: "/a",
 		OldName:      "f",
 		NewDirectory: "/b",
@@ -238,7 +242,7 @@ func TestRenameRetryRefusedAfterLostStreamReplyIsUnknown(t *testing.T) {
 
 	request := &filer_pb.StreamRenameEntryRequest{OldDirectory: "/a", OldName: "f", NewDirectory: "/b", NewName: "f"}
 	var newPathLock *cluster.LiveLock
-	err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
+	_, err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
 	if err == nil {
 		t.Fatal("doRename succeeded, want the refused retry")
 	}
@@ -276,7 +280,7 @@ func TestRenameRetryRefusedAfterLostUnaryReplyIsUnknown(t *testing.T) {
 
 			request := &filer_pb.StreamRenameEntryRequest{OldDirectory: "/a", OldName: "f", NewDirectory: "/b", NewName: "f"}
 			var newPathLock *cluster.LiveLock
-			err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
+			_, err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
 			if err == nil {
 				t.Fatal("doRename succeeded, want the refusal")
 			}

@@ -5,6 +5,7 @@ use crate::storage::volume::VolumeError;
 
 #[cfg(unix)]
 pub mod debug;
+mod disk_io;
 pub mod grpc_client;
 pub mod grpc_server;
 pub mod handlers;
@@ -16,6 +17,8 @@ pub mod request_id;
 pub mod server_stats;
 pub mod store_ec;
 pub mod ui;
+pub mod upload_intake;
+pub mod upload_pace;
 pub mod volume_server;
 pub mod write_queue;
 

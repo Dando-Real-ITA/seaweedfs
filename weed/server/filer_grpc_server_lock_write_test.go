@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -63,7 +64,8 @@ func (c *twoFilers) create(addr pb.ServerAddress, req *filer_pb.CreateEntryReque
 }
 
 // noteStores gives each filer a metadata aggregator that has seen the other
-// filer's store signature, matching its own or not.
+// filer's store signature, matching its own or not, and that it takes renames
+// by their target.
 func (c *twoFilers) noteStores(t *testing.T, shared bool) {
 	t.Helper()
 	for _, pair := range []struct {
@@ -77,7 +79,7 @@ func (c *twoFilers) noteStores(t *testing.T, shared bool) {
 			pair.fs.filer.MetaAggregator = ma
 			t.Cleanup(ma.Shutdown)
 		}
-		ma.NotePeerStoreForTesting(pair.peer, shared)
+		ma.NotePeerStoreForTesting(pair.peer, shared, filer_pb.CapabilityRenameByTarget)
 	}
 }
 
@@ -353,9 +355,9 @@ func TestCreateEntryUnderLockNeedsMasterMembership(t *testing.T) {
 	expect("after a master change, before the new master's ring", "/reset", filer_pb.FilerError_STORE_NOT_SHARED)
 }
 
-// The ring-change callback runs under the LockRing lock and waits for each
-// moved key's lock gate, which a lock-named write holds while it checks the
-// ring's members; that check must not wait for the callback.
+// The ring-change callback waits for each moved key's lock gate, which a
+// lock-named write holds while it checks the ring's members; that check must
+// not wait for the callback.
 func TestCheckLockPeersShareStoreDuringRingChange(t *testing.T) {
 	c := newTwoFilers(t)
 	setRing(c.fsA, 0, []pb.ServerAddress{c.addrA, c.addrB})
@@ -376,9 +378,8 @@ func TestCheckLockPeersShareStoreDuringRingChange(t *testing.T) {
 	ring.SetSnapshot([]pb.ServerAddress{c.addrA}, 2)
 }
 
-// A ring update installs its snapshot holding the ring's lock, and its
-// callback waits for each held lock's gate. A lock-named write holding that
-// gate must not then wait for the ring's lock.
+// The callback of a ring update waits for each held lock's gate. A lock-named
+// write holding that gate must not then wait for the ring update.
 func TestCreateEntryUnderLockDuringRingUpdates(t *testing.T) {
 	c := newTwoFilers(t)
 	fs := c.fsA
@@ -473,5 +474,108 @@ func TestCreateEntryUnderLockDuringHandoff(t *testing.T) {
 	}
 	if _, found := store.entries[string(p)]; found {
 		t.Fatal("the create reached the local store")
+	}
+}
+
+func TestCreateEntryUnderLockInAnOwnedBucket(t *testing.T) {
+	c := newTwoFilers(t, func(*FilerServer) {})
+	both := []pb.ServerAddress{c.addrA, c.addrB}
+	setRing(c.fsA, 0, both)
+	setRing(c.fsB, 0, both)
+	c.noteStores(t, true)
+	next := lock_manager.NewLockRing(0)
+	next.SetSnapshot(both, 1)
+	name := lockNameServedBy(t, next, c.addrB)
+	token := c.lock(t, c.fsB, name, "", 60)
+	c.fsA.filer.DirBucketsPath = "/buckets"
+	c.fsA.bucketShards.leaseEnd = time.Now().Add(time.Minute)
+	c.fsA.bucketShards.shards = map[string]*master_pb.BucketShard{"b": {Bucket: "b", Version: 1, Owner: string(c.addrA)}}
+	resp, err := c.fsA.CreateEntry(context.Background(), lockedCreate("/buckets/b/f", name, token))
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_STORE_NOT_SHARED {
+		t.Fatalf("lock of another filer: resp=%v err=%v", resp, err)
+	}
+}
+
+// A filer hands its locks to a filer that joined one by one, each with a call that can take
+// seconds. Writes to it go on meanwhile, also those that one filer must arbitrate.
+func TestWritesDuringSlowLockHandoff(t *testing.T) {
+	c := newTwoFilers(t)
+	fs := c.fsA
+	setRing(fs, time.Minute, []pb.ServerAddress{c.addrA})
+	next := lock_manager.NewHashRing(lock_manager.DefaultVnodeCount)
+	next.SetServers([]pb.ServerAddress{c.addrA, c.addrB})
+	key := ""
+	for i := 0; next.GetPrimary(key) != c.addrB; i++ {
+		key = fmt.Sprintf("lock-%d", i)
+	}
+	c.lock(t, fs, key, "", 60)
+
+	create := func(name string, exclusive bool) func() error {
+		return func() error {
+			resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/", OExcl: exclusive,
+				Entry: &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}})
+			if err == nil && resp.Error != "" {
+				err = errors.New(resp.Error)
+			}
+			return err
+		}
+	}
+	for _, name := range []string{"updated", "transacted", "deleted"} {
+		c.seed(t, util.FullPath("/"+name))
+	}
+
+	started, release, installed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	fs.filer.Dlm.TransferFn = func(pb.ServerAddress, *lock_manager.Lock) error {
+		close(started)
+		<-release
+		return nil
+	}
+	ring := fs.filer.Dlm.LockRing
+	ring.SetTakeSnapshotCallback(fs.OnDlmChangeSnapshot)
+	go func() {
+		defer close(installed)
+		ring.SetSnapshot([]pb.ServerAddress{c.addrA, c.addrB}, 2)
+	}()
+	<-started
+	defer func() {
+		close(release)
+		<-installed
+	}()
+
+	for name, write := range map[string]func() error{
+		"plain create":     create("created", false),
+		"exclusive create": create("created-once", true),
+		"conditional update": func() error {
+			_, err := fs.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/",
+				Entry:            &filer_pb.Entry{Name: "updated", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}},
+				ExpectedExtended: map[string][]byte{"v": []byte("seed")}})
+			return err
+		},
+		"object transaction": func() error {
+			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{LockKey: "/transacted", RouteKey: "/transacted",
+				Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: "/", Name: "transacted"}}})
+			if err == nil && resp.Error != "" {
+				err = errors.New(resp.Error)
+			}
+			return err
+		},
+		"delete": func() error {
+			resp, err := fs.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/", Name: "deleted"})
+			if err == nil && resp.Error != "" {
+				err = errors.New(resp.Error)
+			}
+			return err
+		},
+	} {
+		written := make(chan error, 1)
+		go func() { written <- write() }()
+		select {
+		case err := <-written:
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s waited for the lock handoff", name)
+		}
 	}
 }

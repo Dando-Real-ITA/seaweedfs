@@ -50,6 +50,7 @@ func runMount(cmd *Command, args []string) bool {
 		*mountReadRetryTime = time.Second
 	}
 	util.RetryWaitTime = *mountReadRetryTime
+	util.RetryTotalTime = max(*mountRetryTimeLimit, 0)
 
 	// 32 bits, not 64: os.FileMode is uint32, so a wider parse would let a
 	// nonsense umask truncate silently instead of being rejected here.
@@ -289,6 +290,8 @@ type fileSystemParams struct {
 	// the application's close returns, so nothing that reads through the
 	// filer can race an unflushed close.
 	eagerFilerCreate bool
+
+	bucketRootPath string
 }
 
 func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS {
@@ -321,6 +324,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		FilerSigningExpiresAfterSec: util.GetViper().GetInt("jwt.filer_signing.expires_after_seconds"),
 		FilerTokenSource:            mountFilerTokenSource(option),
 		FilerMountRootPath:          p.mountRoot,
+		FilerBucketsPath:            p.bucketRootPath,
 		VolumeReadAuth:              option.volumeReadAuth != nil && *option.volumeReadAuth,
 		Collection:                  *option.collection,
 		Replication:                 *option.replication,
@@ -366,6 +370,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		EnableDistributedLock:       option.distributedLock != nil && *option.distributedLock,
 		ConcurrentWriteMerge:        option.concurrentWriteMerge != nil && *option.concurrentWriteMerge,
 		WritebackCache:              option.writebackCache != nil && *option.writebackCache,
+		AppendDirectIO:              option.appendDirectIO != nil && *option.appendDirectIO,
 		NfsExport:                   option.nfsExport != nil && *option.nfsExport,
 		EagerFilerCreate:            p.eagerFilerCreate || (option.nfsExport != nil && *option.nfsExport && (option.writebackCache == nil || !*option.writebackCache)),
 		PosixDirNlink:               option.posixDirNlink != nil && *option.posixDirNlink,

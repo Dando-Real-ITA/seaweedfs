@@ -205,8 +205,9 @@ type uploadFiler struct {
 	existing       map[string]*filer_pb.Entry
 	mu             sync.Mutex
 	updated        *filer_pb.Entry
+	deleted        *filer_pb.ObjectMutation // the last conditional delete applied
 	assigned       int
-	beforeUpdate   func() // another writer stores the path just before an update
+	beforeUpdate   func() // another writer stores the path just before an update or a conditional delete
 }
 
 func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -251,6 +252,26 @@ func (f *uploadFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntry
 	}
 	f.updated = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (f *uploadFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
+	m := req.Mutations[0]
+	for _, clause := range req.GetCondition().GetClauses() {
+		current, _ := f.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: m.Directory, Name: m.Name})
+		if clause.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(current.GetEntry(), clause.ExpectedEntry) {
+			return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	p := string(util.NewFullPath(m.Directory, m.Name))
+	delete(f.existing, p)
+	delete(f.files, p)
+	f.deleted = m
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func newUploadFiler(t *testing.T) *uploadFiler {
@@ -342,6 +363,29 @@ func TestContentMd5OnlyForWholeInlineContent(t *testing.T) {
 	} {
 		if got := contentMd5(tc.entry) != nil; got != tc.want {
 			t.Errorf("%s: has MD5 = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// An ownCloud client sends the source's mtime on a server-side COPY, and
+// expects "accepted" back; rclone otherwise sends a PROPPATCH, which fails.
+func TestCopyKeepsOCMtime(t *testing.T) {
+	for dst, want := range map[string]int{"/buckets/b/new.txt": http.StatusCreated, "/buckets/b/keep.txt": http.StatusNoContent} {
+		fs, fake := newCopyFS(t)
+		rec := serveDav(davHandler(fs), "COPY", "/buckets/b/empty.txt", map[string]string{
+			"Destination": "http://x" + dst, "X-OC-Mtime": "1577836800",
+		})
+		if rec.Code != want {
+			t.Fatalf("COPY to %s = %d, want %d", dst, rec.Code, want)
+		}
+		if len(fake.creates) != 1 {
+			t.Fatalf("COPY to %s made %d creates", dst, len(fake.creates))
+		}
+		if got := fake.creates[0].Entry.Attributes.Mtime; got != 1577836800 {
+			t.Errorf("COPY to %s stored mtime %d, want the X-OC-Mtime", dst, got)
+		}
+		if got := rec.Header().Get("X-OC-Mtime"); got != "accepted" {
+			t.Errorf("COPY to %s answered X-OC-Mtime %q, want accepted", dst, got)
 		}
 	}
 }

@@ -177,6 +177,15 @@ type volumeFile struct {
 	volumeId     int64
 }
 
+// splitVolumeFileName splits [collection_]id. A collection name may itself
+// hold underscores, so the id follows the last one.
+func splitVolumeFileName(baseFileName string) (collection, volumeIdStr string) {
+	if sepIndex := strings.LastIndex(baseFileName, "_"); sepIndex > 0 {
+		return baseFileName[:sepIndex], baseFileName[sepIndex+1:]
+	}
+	return "", baseFileName
+}
+
 // selectVolumeFile parses a [collection_]id<ext> file name. ok is false when
 // the name does not end in ext or the collection or volumeId filter (when
 // set) excludes it; the filter applies before the range check, so a file it
@@ -186,14 +195,11 @@ func selectVolumeFile(name, ext, collection string, volumeId int64) (vf volumeFi
 	if !strings.HasSuffix(name, ext) {
 		return vf, false, nil
 	}
-	if collection != "" && !strings.HasPrefix(name, collection+"_") {
-		return vf, false, nil
-	}
 	vf.baseFileName = name[:len(name)-len(ext)]
-	idStr := vf.baseFileName
-	if sepIndex := strings.LastIndex(vf.baseFileName, "_"); sepIndex > 0 {
-		vf.collection = vf.baseFileName[:sepIndex]
-		idStr = vf.baseFileName[sepIndex+1:]
+	var idStr string
+	vf.collection, idStr = splitVolumeFileName(vf.baseFileName)
+	if collection != "" && vf.collection != collection {
+		return vf, false, nil
 	}
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err == nil && volumeId != 0 && volumeId != id {
@@ -209,29 +215,33 @@ func selectVolumeFile(name, ext, collection string, volumeId int64) (vf volumeFi
 	return vf, true, nil
 }
 
-// fixEcxFromShardsInDir finds EC volumes in files (identified by their .ec00
-// data shard) and regenerates the .ecx (and .vif when missing) for each,
+// fixEcxFromShardsInDir finds EC volumes in files (identified by any of their
+// .ec## shards) and regenerates the .ecx (and .vif when missing) for each,
 // honoring the -collection and -volumeId filters.
 func fixEcxFromShardsInDir(basePath string, files []fs.DirEntry) bool {
-	const shard0Ext = ".ec00"
+	seen := make(map[string]bool)
 	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), shard0Ext) {
+		// any shard names the volume: .ec00 may be one of those to reconstruct
+		ext := path.Ext(file.Name())
+		if id, err := strconv.Atoi(strings.TrimPrefix(ext, ".ec")); err != nil || id < 0 || id >= erasure_coding.MaxShardCount || ext != erasure_coding.ToExt(id) {
 			continue
 		}
-		if *fixVolumeCollection != "" {
-			if !strings.HasPrefix(file.Name(), *fixVolumeCollection+"_") {
-				continue
-			}
+		baseFileName := strings.TrimSuffix(file.Name(), ext)
+		if seen[baseFileName] {
+			continue
 		}
-		baseFileName := file.Name()[:len(file.Name())-len(shard0Ext)]
-		collection, volumeIdStr := "", baseFileName
-		if sepIndex := strings.LastIndex(baseFileName, "_"); sepIndex > 0 {
-			collection = baseFileName[:sepIndex]
-			volumeIdStr = baseFileName[sepIndex+1:]
+		seen[baseFileName] = true
+		collection, volumeIdStr := splitVolumeFileName(baseFileName)
+		if *fixVolumeCollection != "" && collection != *fixVolumeCollection {
+			continue
 		}
 		volumeId, parseErr := strconv.ParseInt(volumeIdStr, 10, 64)
 		if parseErr != nil {
 			fmt.Printf("Failed to parse volume id from %s: %v\n", baseFileName, parseErr)
+			if *fixIgnoreError || !util.FileExists(path.Join(basePath, baseFileName+erasure_coding.ToExt(0))) {
+				SetCommandExitStatus(1)
+				continue
+			}
 			return false
 		}
 		if *fixVolumeId != 0 && *fixVolumeId != volumeId {
@@ -416,13 +426,16 @@ func doFixOneVolume(basepath string, baseFileName string, collection string, vol
 func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int64) {
 	base := path.Join(basePath, baseFileName)
 
+	// Only volumes holding shard 0 were looked at before, so the others must not
+	// stop the repair of the rest.
+	shardZero, shardZeroErr := os.Stat(base + erasure_coding.ToExt(0))
+	stopOnError := !*fixIgnoreError && shardZeroErr == nil && shardZero.Size() > 0
 	fail := func(err error) {
-		if *fixIgnoreError {
-			glog.Error(err)
-			SetCommandExitStatus(1)
-		} else {
+		if stopOnError {
 			glog.Fatal(err)
 		}
+		glog.Error(err)
+		SetCommandExitStatus(1)
 	}
 
 	ecxName := base + ".ecx"
@@ -674,10 +687,6 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 			os.Remove(ecxName + "." + candidates[i].name)
 		}
 	}
-	if err := os.Rename(ecxName+"."+candidates[bestIdx].name, ecxName); err != nil {
-		fail(fmt.Errorf("volume %d: publish %s: %w", volumeId, ecxName, err))
-		return
-	}
 	if blockSize < 0 {
 		if candidates[bestIdx].name == "uniform" {
 			blockSize = shardSize
@@ -686,12 +695,19 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 		}
 		glog.Infof("volume %d: %s layout indexes %d needles over %d bytes; keeping it", volumeId, candidates[bestIdx].name, bestNeedles, realDatSize)
 	}
-	glog.Infof("volume %d: wrote %s from %d data shards", volumeId, ecxName, dataShards)
 
 	// Regenerate the .vif when it is missing OR unusable (an empty stub, or one
 	// with no EC config): the layout just recovered by the dual scan is the only
 	// record of it, and leaving the stub in place would mount the volume as
-	// legacy on the next start and serve the wrong offsets.
+	// legacy on the next start and serve the wrong offsets. It goes first: a
+	// published .ecx makes the next run skip the volume.
+	candidateEcx := ecxName + "." + candidates[bestIdx].name
+	// synced only once kept: a sync failure says nothing about its layout
+	if err := fsyncFile(candidateEcx); err != nil {
+		os.Remove(candidateEcx)
+		fail(fmt.Errorf("volume %d: sync %s: %w", volumeId, candidateEcx, err))
+		return
+	}
 	if !vifUsable {
 		size := datFileSize
 		if size <= 0 {
@@ -701,6 +717,7 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 		// the same check and fails closed, so an unvalidated write here would
 		// trade a recoverable volume for one that can no longer be opened.
 		if bsErr := erasure_coding.ValidateBlockSize(blockSize); bsErr != nil {
+			os.Remove(candidateEcx)
 			fail(fmt.Errorf("volume %d: refusing to write %s: %w", volumeId, vifName, bsErr))
 			return
 		}
@@ -714,11 +731,21 @@ func doFixEcxFromShards(basePath, baseFileName, collection string, volumeId int6
 			},
 		}
 		if err := volume_info.SaveVolumeInfo(vifName, volumeInfo); err != nil {
+			os.Remove(candidateEcx)
 			fail(fmt.Errorf("volume %d: write %s: %w", volumeId, vifName, err))
 			return
 		}
 		glog.Infof("volume %d: wrote %s (version %d, datFileSize %d, ec %d+%d)", volumeId, vifName, version, size, dataShards, parityShards)
 	}
+	if err := os.Rename(candidateEcx, ecxName); err != nil {
+		fail(fmt.Errorf("volume %d: publish %s: %w", volumeId, ecxName, err))
+		return
+	}
+	if err := util.FsyncDir(path.Dir(ecxName)); err != nil {
+		fail(fmt.Errorf("volume %d: publish %s: %w", volumeId, ecxName, err))
+		return
+	}
+	glog.Infof("volume %d: wrote %s from %d data shards", volumeId, ecxName, dataShards)
 }
 
 // writeEcxFromDat scans a (reconstructed) .dat and writes an ascending-sorted
@@ -793,4 +820,13 @@ func writeEcxFromDat(datPath, ecxPath string) (datFileSize int64, liveNeedles in
 	}
 
 	return datFileSize, liveNeedles, version, nil
+}
+
+func fsyncFile(name string) error {
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }

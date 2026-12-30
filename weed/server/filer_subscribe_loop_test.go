@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,8 @@ type fakeSubscribeStream struct {
 	ctx  context.Context
 	mu   sync.Mutex
 	msgs []*filer_pb.SubscribeMetadataResponse
+	// sending is set once an event reaches Send, also while mu holds it there.
+	sending atomic.Bool
 }
 
 func (s *fakeSubscribeStream) Send(resp *filer_pb.SubscribeMetadataResponse) error {
@@ -53,6 +56,9 @@ func (s *fakeSubscribeStream) Send(resp *filer_pb.SubscribeMetadataResponse) err
 	case <-s.ctx.Done():
 		return s.ctx.Err()
 	default:
+	}
+	if len(eventTimestamps([]*filer_pb.SubscribeMetadataResponse{resp})) > 0 {
+		s.sending.Store(true)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -194,6 +200,7 @@ func newSubscribeHarness(t *testing.T) *subscribeHarness {
 	})
 
 	f := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	f.UniqueFilerId = 0xabcd // testFilerIdSuffix
 	store := &leveldb.LevelDBStore{}
 	if err := store.Initialize(testConfig{"test.dir": t.TempDir()}, "test."); err != nil {
 		t.Fatalf("init store: %v", err)
@@ -302,6 +309,11 @@ func (h *subscribeHarness) appendLogFile(filerId string, startTime time.Time, bu
 			FullPath: fullpath,
 			Attr:     filer.Attr{Crtime: time.Now(), Mtime: time.Now(), Mode: 0644},
 		}
+		writer := testPeerAddress
+		if filerId == testFilerIdSuffix {
+			writer = testSelfAddress
+		}
+		entry.Extended = map[string][]byte{filer.ExtLogWriterKey: []byte(writer)}
 	} else if err != nil {
 		h.t.Errorf("find %s: %v", targetFile, err)
 		return

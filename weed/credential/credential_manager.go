@@ -185,6 +185,9 @@ func (cm *CredentialManager) SaveConfiguration(ctx context.Context, config *iam_
 
 // CreateUser creates a new user
 func (cm *CredentialManager) CreateUser(ctx context.Context, identity *iam_pb.Identity) error {
+	if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
+		return err
+	}
 	return cm.Store.CreateUser(ctx, identity)
 }
 
@@ -195,6 +198,15 @@ func (cm *CredentialManager) GetUser(ctx context.Context, username string) (*iam
 
 // UpdateUser updates an existing user
 func (cm *CredentialManager) UpdateUser(ctx context.Context, username string, identity *iam_pb.Identity) error {
+	if identity != nil && identity.Name == "" {
+		identity = proto.Clone(identity).(*iam_pb.Identity)
+		identity.Name = username
+	}
+	if identity.GetName() != username {
+		if err := ValidateUserOrGroupName(identity.GetName()); err != nil {
+			return err
+		}
+	}
 	return cm.Store.UpdateUser(ctx, username, identity)
 }
 
@@ -273,13 +285,27 @@ func (cm *CredentialManager) UpdatePolicy(ctx context.Context, name string, docu
 	return cm.Store.PutPolicy(ctx, name, document)
 }
 
+// CheckInlinePolicy answers ErrPolicyNotKept for a document that the store
+// would keep without its Condition or Deny, so a caller can refuse it before
+// writing anything.
+func (cm *CredentialManager) CheckInlinePolicy(document policy_engine.PolicyDocument) error {
+	store := cm.Store
+	if propagating, ok := store.(*PropagatingCredentialStore); ok {
+		store = propagating.CredentialStore
+	}
+	if _, ok := store.(InlinePolicyStore); ok {
+		return nil
+	}
+	return unkeptPolicyError(document)
+}
+
 // PutUserInlinePolicy stores a per-user inline policy document.
 // Returns nil without error if the underlying store does not support inline policies.
 func (cm *CredentialManager) PutUserInlinePolicy(ctx context.Context, userName, policyName string, document policy_engine.PolicyDocument) error {
 	if store, ok := cm.Store.(InlinePolicyStore); ok {
 		return store.PutUserInlinePolicy(ctx, userName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 // GetUserInlinePolicy retrieves a per-user inline policy document.
@@ -324,7 +350,7 @@ func (cm *CredentialManager) PutGroupInlinePolicy(ctx context.Context, groupName
 	if store, ok := cm.Store.(GroupInlinePolicyStore); ok {
 		return store.PutGroupInlinePolicy(ctx, groupName, policyName, document)
 	}
-	return nil
+	return unkeptPolicyError(document)
 }
 
 // GetGroupInlinePolicy retrieves a per-group inline policy document.
@@ -371,6 +397,9 @@ func (cm *CredentialManager) RenameUser(ctx context.Context, oldName, newName st
 	store, ok := cm.Store.(UserRenamer)
 	if !ok {
 		return false, nil
+	}
+	if err := ValidateUserOrGroupName(newName); err != nil {
+		return true, err
 	}
 	return true, store.RenameUser(ctx, oldName, newName)
 }
@@ -465,6 +494,9 @@ func (cm *CredentialManager) ListAttachedUserPolicies(ctx context.Context, usern
 // Group Management
 
 func (cm *CredentialManager) CreateGroup(ctx context.Context, group *iam_pb.Group) error {
+	if err := ValidateUserOrGroupName(group.GetName()); err != nil {
+		return err
+	}
 	return cm.Store.CreateGroup(ctx, group)
 }
 

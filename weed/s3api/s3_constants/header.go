@@ -64,6 +64,9 @@ const (
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
+	AmzMetaSnowballPrefix            = "X-Amz-Meta-Minio-Snowball-Prefix"
+	AmzMetaSnowballIgnoreDirs        = "X-Amz-Meta-Minio-Snowball-Ignore-Dirs"
+	AmzMetaSnowballIgnoreErrors      = "X-Amz-Meta-Minio-Snowball-Ignore-Errors"
 	SeaweedFSMultipartPartsCount     = "X-Seaweedfs-Multipart-Parts-Count"
 	SeaweedFSMultipartPartBoundaries = "X-Seaweedfs-Multipart-Part-Boundaries" // JSON: [{part:1,start:0,end:2,etag:"abc"},{part:2,start:2,end:3,etag:"def"}]
 	SeaweedFSExpiresS3               = "X-Seaweedfs-Expires-S3"
@@ -104,6 +107,8 @@ const (
 	AmzSdkChecksumAlgorithm = "X-Amz-Sdk-Checksum-Algorithm"
 	AmzChecksumType         = "X-Amz-Checksum-Type"
 	AmzChecksumMode         = "X-Amz-Checksum-Mode"
+	AmzMpObjectSize         = "X-Amz-Mp-Object-Size"
+	AmzWriteOffsetBytes     = "X-Amz-Write-Offset-Bytes"
 
 	// S3 checksum type values (x-amz-checksum-type). A COMPOSITE checksum is a
 	// checksum-of-per-part-checksums ("base64-N"); a FULL_OBJECT checksum is the
@@ -158,6 +163,10 @@ const (
 
 	// SeaweedFS internal metadata prefix (used to filter internal headers from client responses)
 	SeaweedFSInternalPrefix = "x-seaweedfs-"
+
+	// TusChunkInfoKey is the attribute of a TUS chunk record that says how the
+	// chunk is read back, cipher key included
+	TusChunkInfoKey = SeaweedFSInternalPrefix + "tus-chunk"
 
 	// SeaweedFSPrefixObject marks a directory entry that also holds the object named by
 	// its path without a trailing slash. S3 keys are flat, so "a/b" and "a/b/c" are

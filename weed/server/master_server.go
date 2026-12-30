@@ -2,13 +2,13 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -127,6 +127,10 @@ type MasterServer struct {
 
 	adminLocks *AdminLocks
 
+	bucketLeases        bucketLeases
+	bucketLoads         bucketLoads
+	forgetsBucketShards bool
+
 	Cluster *cluster.Cluster
 	// orders each stream's cluster list change with its lock ring change
 	clusterNodeLock sync.Mutex
@@ -208,6 +212,7 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	writableChangesCtx, stopWritableChanges := context.WithCancel(context.Background())
 	ms.stopWritableChanges = stopWritableChanges
 	go ms.broadcastWritableChanges(writableChangesCtx)
+	go ms.assignBuckets(writableChangesCtx)
 	ms.Topo.SetGrowthFreezeConfig(
 		v.GetBool("master.volume_growth.freeze_on_topology_mismatch"),
 		v.GetDuration("master.volume_growth.state_loss_recovery_wait"))
@@ -371,6 +376,7 @@ func (ms *MasterServer) expectWarmupReports(term uint64) {
 
 func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 	var raftServerName string
+	ms.forgetsBucketShards = raftServer.forgetsState
 
 	ms.Topo.RaftServerAccessLock.Lock()
 	if raftServer.raftServer != nil {
@@ -505,7 +511,12 @@ func (ms *MasterServer) proxyToLeader(f http.HandlerFunc) http.HandlerFunc {
 		leaderAddr, _ := ms.Topo.MaybeLeader()
 		raftServerLeader := leaderAddr.ToHttpAddress()
 		if raftServerLeader == "" {
-			f(w, r)
+			if r.URL.Path == "/" {
+				f(w, r)
+				return
+			}
+			// this master would answer from a topology of its own, or change volumes beside the next leader
+			writeJsonError(w, r, http.StatusServiceUnavailable, errors.New("no leading master yet"))
 			return
 		}
 
@@ -570,8 +581,6 @@ func (ms *MasterServer) startAdminScripts() {
 
 	commandEnv := shell.NewCommandEnv(&shellOptions)
 
-	reg, _ := regexp.Compile(`'.*?'|".*?"|\S+`)
-
 	go commandEnv.MasterClient.KeepConnectedToMaster(context.Background())
 
 	go func() {
@@ -587,8 +596,8 @@ func (ms *MasterServer) startAdminScripts() {
 					continue
 				}
 				for _, line := range scriptLines {
-					for _, c := range strings.Split(line, ";") {
-						processEachCmd(reg, c, commandEnv)
+					for _, c := range shell.SplitCommands(line) {
+						processEachCmd(c, commandEnv)
 					}
 				}
 			}
@@ -596,16 +605,11 @@ func (ms *MasterServer) startAdminScripts() {
 	}()
 }
 
-func processEachCmd(reg *regexp.Regexp, line string, commandEnv *shell.CommandEnv) {
-	cmds := reg.FindAllString(line, -1)
-	if len(cmds) == 0 {
+func processEachCmd(line string, commandEnv *shell.CommandEnv) {
+	cmd, args, ok := shell.SplitScriptCommand(line)
+	if !ok {
 		return
 	}
-	args := make([]string, len(cmds[1:]))
-	for i := range args {
-		args[i] = strings.Trim(string(cmds[1+i]), "\"'")
-	}
-	cmd := cmds[0]
 
 	for _, c := range shell.Commands {
 		if c.Name() == cmd {

@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 )
@@ -39,6 +40,8 @@ type S3IAMIntegration struct {
 	filerAddress   string
 	enabled        bool
 	trustedProxies atomic.Pointer[policy_engine.TrustedProxies]
+	// multipartSSELookup is BucketPolicyEngine.MultipartSSELookup
+	multipartSSELookup func(bucket, object, uploadID string) string
 }
 
 // NewS3IAMIntegration creates a new S3 IAM integration
@@ -139,7 +142,8 @@ func (s3iam *S3IAMIntegration) AuthenticateJWT(ctx context.Context, r *http.Requ
 
 		// Same trust-policy gate as AssumeRoleWithWebIdentity: the role mapping
 		// alone must not grant a role that STS would refuse for this token.
-		if err := s3iam.iamManager.ValidateTrustPolicyForWebIdentity(ctx, identity.RoleArn, sessionToken, nil); err != nil {
+		trustCtx := sts.WithTrustRequest(ctx, s3iam.extractRequestContext(r))
+		if err := s3iam.iamManager.ValidateTrustPolicyForWebIdentity(trustCtx, identity.RoleArn, sessionToken, nil); err != nil {
 			glog.V(3).Infof("OIDC bearer token rejected by trust policy of role %s: %v", identity.RoleArn, err)
 			return nil, s3err.ErrAccessDenied
 		}
@@ -440,6 +444,14 @@ func (s3iam *S3IAMIntegration) extractRequestContext(r *http.Request) map[string
 
 	for key, values := range policy_engine.RequestConditionValues(r) {
 		context[key] = values
+	}
+	const sseKey = "s3:x-amz-server-side-encryption"
+	if _, sent := context[sseKey]; !sent {
+		bucket, object := s3_constants.GetBucketAndObject(r)
+		s3Action := ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object)
+		if sse := inheritedSSE(r, s3Action, bucket, object, s3iam.multipartSSELookup); sse != "" {
+			context[sseKey] = []string{sse}
+		}
 	}
 
 	for key, values := range vectorIAMConditions(r) {

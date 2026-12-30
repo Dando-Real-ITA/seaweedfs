@@ -52,7 +52,11 @@ func hasEligibleDeleteRewrite(
 	meta table.Metadata,
 	predicate *partitionPredicate,
 ) (bool, error) {
-	groups, _, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests, specByID(meta), meta.CurrentSchema())
+	specs, schema := specByID(meta), manifestSchema(meta)
+	if checkManifestSpecs(deleteManifestsOf(manifests), specs, schema) != nil {
+		return false, nil // the rewrite would skip the table
+	}
+	groups, _, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests, specs, schema)
 	if err != nil {
 		return false, err
 	}
@@ -192,7 +196,7 @@ func estimatedDeleteOutputFiles(totalSize, targetSize int64) int {
 }
 
 func manifestEntrySeqNum(entry iceberg.ManifestEntry) *int64 {
-	seqNum := entry.SequenceNum()
+	seqNum := entry.DataSequenceNumber()
 	if seqNum < 0 {
 		return nil
 	}
@@ -200,7 +204,7 @@ func manifestEntrySeqNum(entry iceberg.ManifestEntry) *int64 {
 }
 
 func manifestEntryFileSeqNum(entry iceberg.ManifestEntry) *int64 {
-	if fileSeqNum := entry.FileSequenceNum(); fileSeqNum != nil {
+	if fileSeqNum := entry.FileSequenceNumber(); fileSeqNum != nil {
 		value := *fileSeqNum
 		return &value
 	}
@@ -275,7 +279,13 @@ func (h *Handler) rewritePositionDeleteFiles(
 	if err != nil {
 		return "", nil, fmt.Errorf("load metadata: %w", err)
 	}
+	if err := config.bindRegistration(state); err != nil {
+		return "", nil, err
+	}
 	meta, dataPath := state.Metadata, state.DataPath
+	if mainIsBehind(meta) {
+		return skippedMainBehind, nil, nil
+	}
 
 	currentSnap := meta.CurrentSnapshot()
 	if currentSnap == nil || currentSnap.ManifestList == "" {
@@ -285,7 +295,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 	// delete files must not be added to v3 tables"; v3 writes deletion
 	// vectors), and this rewrite adds new ones. Compaction still applies and
 	// removes existing position deletes.
-	if hasRowLineage(meta.Version()) {
+	if hasRowLineage(meta.FormatVersion()) {
 		return skipDeleteRewriteV3, nil, nil
 	}
 
@@ -299,7 +309,10 @@ func (h *Handler) rewritePositionDeleteFiles(
 	}
 
 	specs := specByID(meta)
-	schema := meta.CurrentSchema()
+	schema := manifestSchema(meta)
+	if err := checkManifestSpecs(deleteManifestsOf(manifests), specs, schema); err != nil {
+		return fmt.Sprintf("rewrite_position_delete_files skipped: %v", err), nil, nil
+	}
 
 	var dataManifests []iceberg.ManifestFile
 	var allEqualityEntries []iceberg.ManifestEntry
@@ -371,9 +384,9 @@ func (h *Handler) rewritePositionDeleteFiles(
 	}
 
 	newSnapID := time.Now().UnixMilli()
-	version := meta.Version()
+	version := meta.FormatVersion()
 	snapshotID := currentSnap.SnapshotID
-	seqNum := currentSnap.SequenceNumber + 1
+	seqNum := nextSequenceNumber(meta)
 	metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
 	dataDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "data")
 	artifactSuffix := compactRandomSuffix()
@@ -539,7 +552,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			manifestPath,
 			version,
 			spec,
-			meta.CurrentSchema(),
+			schema,
 			newSnapID,
 			specEntriesMap[specID].entries,
 			iceberg.ManifestContentDeletes,
@@ -576,7 +589,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			SnapshotID:       newSnapID,
 			ParentSnapshotID: &snapshotID,
 			SequenceNumber:   seqNum,
-			TimestampMs:      newSnapID,
+			TimestampMs:      commitTimestamp(currentMeta),
 			ManifestList:     manifestListLocation,
 			Summary: summary.build(table.OpReplace, cs, map[string]string{
 				"maintenance":            "rewrite_position_delete_files",

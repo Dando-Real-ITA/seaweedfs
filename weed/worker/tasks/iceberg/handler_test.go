@@ -92,32 +92,6 @@ func TestParseOperations(t *testing.T) {
 	}
 }
 
-func TestExtractMetadataVersion(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected int
-	}{
-		{"v1.metadata.json", 1},
-		{"v5.metadata.json", 5},
-		{"v100.metadata.json", 100},
-		{"v0.metadata.json", 0},
-		{"invalid.metadata.json", 0},
-		{"metadata.json", 0},
-		{"", 0},
-		{"v.metadata.json", 0},
-		{"v7-1709766000.metadata.json", 7},
-		{"v42-abc123.metadata.json", 42},
-		{"v5-.metadata.json", 5},
-	}
-
-	for _, tc := range tests {
-		result := extractMetadataVersion(tc.input)
-		if result != tc.expected {
-			t.Errorf("extractMetadataVersion(%q) = %d, want %d", tc.input, result, tc.expected)
-		}
-	}
-}
-
 func TestNeedsMaintenanceNoSnapshots(t *testing.T) {
 	config := Config{
 		SnapshotRetentionMs: hoursToMs(24),
@@ -180,7 +154,7 @@ func TestNeedsMaintenanceSkipsRefPinnedSnapshots(t *testing.T) {
 		{SnapshotID: 2, TimestampMs: now + 1, ManifestList: "metadata/snap-2.avro"},
 	}
 	refs := map[string]table.SnapshotRef{
-		"release": {SnapshotID: 1, SnapshotRefType: table.TagRef},
+		"release": {SnapshotID: 1, Type: table.TagRef},
 	}
 	if needsMaintenance(buildTestMetadata(t, snapshots, refs, 0, nil, nil, nil), config) {
 		t.Error("expected no maintenance when the only old snapshot is tagged")
@@ -1592,16 +1566,16 @@ func buildTestMetadata(t testing.TB, snapshots []table.Snapshot, refs map[string
 		var refErr error
 		switch {
 		case ref.MinSnapshotsToKeep != nil && ref.MaxSnapshotAgeMs != nil:
-			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.SnapshotRefType,
+			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.Type,
 				table.WithMinSnapshotsToKeep(*ref.MinSnapshotsToKeep), table.WithMaxSnapshotAgeMs(*ref.MaxSnapshotAgeMs))
 		case ref.MinSnapshotsToKeep != nil:
-			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.SnapshotRefType,
+			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.Type,
 				table.WithMinSnapshotsToKeep(*ref.MinSnapshotsToKeep))
 		case ref.MaxSnapshotAgeMs != nil:
-			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.SnapshotRefType,
+			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.Type,
 				table.WithMaxSnapshotAgeMs(*ref.MaxSnapshotAgeMs))
 		default:
-			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.SnapshotRefType)
+			refErr = builder.SetSnapshotRef(name, ref.SnapshotID, ref.Type)
 		}
 		if refErr != nil {
 			t.Fatalf("failed to set ref %s: %v", name, refErr)

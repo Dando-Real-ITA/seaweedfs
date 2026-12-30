@@ -12,7 +12,7 @@ Embedded S3 and WebDAV share the filer's instance; standalone S3, mount and WebD
 | --- | --- | --- |
 | `-cacheDir` | empty | Parent directory for reusable download chunks. Empty disables retention. |
 | `-cacheCapacityMB` | `16384` | Retained disk-cache capacity in MiB when `cacheDir` is set. Zero disables retention. |
-| `-cacheInMemoryEntries` | `256` | Maximum small chunks kept in the memory tier. Zero disables memory caching. |
+| `-cacheInMemoryEntries` | `256` | Memory tier budget as a count of 1 MiB chunks (256 = 256 MiB); smaller chunks share it by size. Zero disables memory caching. |
 | `-cacheMinFreeSpace` | `1` | Percentage or explicit size of disk space the cache keeps free. |
 | `-cacheFillWorkers` | `32` | Concurrent detached whole-chunk cache fills. |
 | `-cacheFillQueueSize` | `1024` | Maximum queued cache fills; excess fills are skipped. |

@@ -111,9 +111,9 @@ func (engine *PolicyEngine) HasPolicyForBucket(bucketName string) bool {
 	return exists
 }
 
-// HasExistingObjectTagDeny reports whether the bucket policy has a Deny
-// statement conditioned on s3:ExistingObjectTag/<key>.
-func (engine *PolicyEngine) HasExistingObjectTagDeny(bucketName string) bool {
+// HasExistingObjectTagCondition reports whether the bucket policy has a
+// statement of this effect conditioned on s3:ExistingObjectTag/<key>.
+func (engine *PolicyEngine) HasExistingObjectTagCondition(bucketName string, effect PolicyEffect) bool {
 	engine.mutex.RLock()
 	context, exists := engine.contexts[bucketName]
 	engine.mutex.RUnlock()
@@ -121,14 +121,25 @@ func (engine *PolicyEngine) HasExistingObjectTagDeny(bucketName string) bool {
 		return false
 	}
 	for _, stmt := range context.policy.Statements {
-		if stmt.Statement.Effect != PolicyEffectDeny {
-			continue
+		if stmt.Statement.Effect == effect && HasExistingObjectTagKey(stmt.Statement.Condition) {
+			return true
 		}
-		for _, conditionMap := range stmt.Statement.Condition {
-			for key := range conditionMap {
-				if strings.HasPrefix(key, ExistingObjectTagPrefix) {
-					return true
-				}
+	}
+	return false
+}
+
+// IsExistingObjectTagAction reports whether an Allow can grant this S3 action
+// by a condition on s3:ExistingObjectTag.
+func IsExistingObjectTagAction(action string) bool {
+	return existingObjectTagActions[action]
+}
+
+// HasExistingObjectTagKey reports whether conditions name s3:ExistingObjectTag/<key>.
+func HasExistingObjectTagKey[V any](conditions map[string]map[string]V) bool {
+	for _, conditionMap := range conditions {
+		for key := range conditionMap {
+			if strings.HasPrefix(CanonicalConditionKey(key), ExistingObjectTagPrefix) {
+				return true
 			}
 		}
 	}
@@ -191,6 +202,19 @@ func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value stri
 	return false
 }
 
+// hasUnresolvedVariable reports whether a pattern names a variable the request
+// does not supply.
+func hasUnresolvedVariable(patterns []string, args *PolicyEvaluationArgs) bool {
+	for _, pattern := range patterns {
+		for _, variable := range PolicyVariableRegex.FindAllString(pattern, -1) {
+			if SubstituteVariables(variable, args.Conditions, args.Claims) == variable {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // evaluateStatement evaluates a single policy statement
 func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *PolicyEvaluationArgs) bool {
 	// Check if action matches
@@ -237,6 +261,9 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if !matchedNotResource {
 			matchedNotResource = engine.matchesDynamicPatterns(stmt.DynamicNotResourcePatterns, args.Resource, args)
 		}
+		if !matchedNotResource && stmt.Statement.Effect == PolicyEffectAllow {
+			matchedNotResource = hasUnresolvedVariable(stmt.DynamicNotResourcePatterns, args)
+		}
 
 		if matchedNotResource {
 			return false
@@ -265,10 +292,18 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		}
 	}
 
+	if args.ObjectUnread && stmt.Statement.Effect == PolicyEffectAllow && HasExistingObjectTagKey(stmt.Statement.Condition) {
+		return false
+	}
+
 	// Check conditions
 	if len(stmt.Statement.Condition) > 0 {
+		if args.ObjectTagUse != nil && HasExistingObjectTagKey(stmt.Statement.Condition) {
+			args.ObjectTagUse()
+		}
 		condCtx := args.Conditions
-		// Multipart continuation actions (UploadPart, UploadPartCopy) inherit SSE
+		// Multipart continuation actions (UploadPart, UploadPartCopy,
+		// CompleteMultipartUpload) inherit SSE
 		// from CreateMultipartUpload and do not carry their own SSE header.
 		// Inject the real inherited algorithm so Null/StringEquals conditions
 		// evaluate against the value that was set at upload initiation.
@@ -283,6 +318,13 @@ func (engine *PolicyEngine) evaluateStatement(stmt *CompiledStatement, args *Pol
 		if !match {
 			return false
 		}
+	}
+
+	// The tags of an object do not grant s3:PutObject and others that
+	// IsExistingObjectTagAction leaves out: an Allow has to hold for an object
+	// without tags too. They can keep the caller from any action.
+	if stmt.Statement.Effect == PolicyEffectAllow && !IsExistingObjectTagAction(args.Action) && args.hasObjectTags() {
+		return engine.evaluateStatement(stmt, args.withoutObjectTags())
 	}
 
 	return true
@@ -310,7 +352,7 @@ func SubstituteVariables(pattern string, context map[string][]string, claims map
 		variable := match[2 : len(match)-1]
 
 		// Check standard context first
-		if values, ok := context[variable]; ok && len(values) > 0 {
+		if values, ok := context[CanonicalConditionKey(variable)]; ok && len(values) > 0 {
 			return values[0]
 		}
 
@@ -391,6 +433,7 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 	if !strings.HasPrefix(principal, "arn:aws:") {
 		return vars
 	}
+	vars["aws:PrincipalArn"] = []string{principal}
 
 	// Parse ARN: arn:aws:service::account:resource
 	parts := strings.Split(principal, ":")
@@ -474,9 +517,65 @@ func WithRequestTime(ctx context.Context, t time.Time) context.Context {
 type existingObjectTagsKey struct{}
 
 // WithExistingObjectTags makes RequestConditionValues report the tags held in
-// an object entry's extended attributes as s3:ExistingObjectTag/<key>.
+// an object entry's extended attributes as s3:ExistingObjectTag/<key>, and the
+// prefix alone to say that they were read.
 func WithExistingObjectTags(ctx context.Context, extended map[string][]byte) context.Context {
 	return context.WithValue(ctx, existingObjectTagsKey{}, extended)
+}
+
+// ExistingObjectTags returns the extended attributes WithExistingObjectTags
+// put in ctx, and whether it did.
+func ExistingObjectTags(ctx context.Context) (map[string][]byte, bool) {
+	extended, ok := ctx.Value(existingObjectTagsKey{}).(map[string][]byte)
+	return extended, ok
+}
+
+type objectTagUseKey struct{}
+
+type objectTagUse struct {
+	parent *objectTagUse
+	used   atomic.Bool
+}
+
+// WithObjectTagUse makes the identity policy evaluations under ctx note a
+// statement that applies to the request and has a condition on
+// s3:ExistingObjectTag. The returned function reports whether one did since.
+// The note reaches the WithObjectTagUse contexts ctx derives from too.
+func WithObjectTagUse(ctx context.Context) (context.Context, func() bool) {
+	parent, _ := ctx.Value(objectTagUseKey{}).(*objectTagUse)
+	use := &objectTagUse{parent: parent}
+	return context.WithValue(ctx, objectTagUseKey{}, use), use.used.Load
+}
+
+// NoteObjectTagUse records in ctx that a statement for the request has a
+// condition on s3:ExistingObjectTag.
+func NoteObjectTagUse(ctx context.Context) {
+	use, _ := ctx.Value(objectTagUseKey{}).(*objectTagUse)
+	for ; use != nil; use = use.parent {
+		use.used.Store(true)
+	}
+}
+
+// ObjectTagUseNoted reports whether NoteObjectTagUse was called under ctx.
+func ObjectTagUseNoted(ctx context.Context) bool {
+	use, _ := ctx.Value(objectTagUseKey{}).(*objectTagUse)
+	return use != nil && use.used.Load()
+}
+
+type requestObjectTagsKey struct{}
+
+// WithRequestObjectTags makes RequestConditionValues report tags as the ones
+// the request sets, for an operation that carries them in its body.
+func WithRequestObjectTags(ctx context.Context, tags map[string]string) context.Context {
+	return context.WithValue(ctx, requestObjectTagsKey{}, tags)
+}
+
+type formUploadKey struct{}
+
+// WithFormUpload marks a signed browser-based POST upload, whose signature is a
+// form field that RequestConditionValues cannot see.
+func WithFormUpload(ctx context.Context) context.Context {
+	return context.WithValue(ctx, formUploadKey{}, true)
 }
 
 // RequestConditionValues returns the condition keys read from the request
@@ -506,6 +605,7 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	}
 
 	if extended, ok := r.Context().Value(existingObjectTagsKey{}).(map[string][]byte); ok {
+		values[ExistingObjectTagPrefix] = nil
 		for key, value := range extended {
 			if tagKey, found := strings.CutPrefix(key, s3_constants.AmzObjectTaggingPrefix); found && tagKey != "" {
 				values[ExistingObjectTagPrefix+tagKey] = []string{string(value)}
@@ -521,7 +621,9 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 	}
 
 	// Authentication method
-	if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+	if form, _ := r.Context().Value(formUploadKey{}).(bool); form {
+		values["s3:authType"] = []string{"POST"}
+	} else if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 		if strings.HasPrefix(authHeader, "AWS4-HMAC-SHA256") {
 			values["s3:authType"] = []string{"REST-HEADER"}
 		} else if strings.HasPrefix(authHeader, "AWS ") {
@@ -569,6 +671,9 @@ func RequestConditionValues(r *http.Request) map[string][]string {
 // attached to a read or to a write that never stores it would satisfy a
 // tag-conditioned policy the object cannot meet.
 func requestObjectTags(r *http.Request) map[string]string {
+	if tags, ok := r.Context().Value(requestObjectTagsKey{}).(map[string]string); ok {
+		return tags
+	}
 	tagging := r.Header.Get(s3_constants.AmzObjectTagging)
 	if tagging == "" {
 		return nil
@@ -628,14 +733,7 @@ func storesRequestObjectTags(r *http.Request) bool {
 	if r.Header.Get("X-Amz-Copy-Source") != "" {
 		return r.Header.Get(s3_constants.AmzObjectTaggingDirective) == "REPLACE"
 	}
-	if query.Has("partNumber") || query.Has("uploadId") {
-		return false
-	}
-	// An explicit directory-marker PUT stores no tags.
-	if strings.HasSuffix(r.URL.Path, "/") && r.ContentLength <= 1024 {
-		return false
-	}
-	return true
+	return !query.Has("partNumber") && !query.Has("uploadId")
 }
 
 // isDigits reports whether s is non-empty and all ASCII digits, matching the
@@ -655,14 +753,14 @@ func isDigits(s string) bool {
 // IsMultipartContinuationAction returns true for actions that do not carry
 // their own SSE header because SSE is inherited from CreateMultipartUpload.
 func IsMultipartContinuationAction(action string) bool {
-	return action == "s3:UploadPart" || action == "s3:UploadPartCopy"
+	return action == "s3:UploadPart" || action == "s3:UploadPartCopy" || action == "s3:CompleteMultipartUpload"
 }
 
 // injectSSEForMultipart returns a condition context augmented with the
 // inherited SSE algorithm for multipart continuation actions.
 //
-// UploadPart and UploadPartCopy do not re-send the SSE header because
-// encryption is set once at CreateMultipartUpload. The caller supplies
+// The parts and the completion of an upload do not re-send the SSE header
+// because encryption is set once at CreateMultipartUpload. The caller supplies
 // inheritedSSE (the canonical algorithm, e.g. "AES256" or "aws:kms") so
 // that Null/StringEquals conditions on s3:x-amz-server-side-encryption
 // evaluate against the real value.

@@ -238,3 +238,48 @@ func TestWithFilerClientKeepsTheLiveFilersNotFound(t *testing.T) {
 		}
 	}
 }
+
+// refusingUpdateFiler answers every update with the status refusal.
+type refusingUpdateFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	refusal error
+	updates atomic.Int32
+}
+
+func (f *refusingUpdateFiler) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.updates.Add(1)
+	return nil, f.refusal
+}
+
+// An update that is refused because the entry has changed, or is gone, has its
+// answer from the live filer, whichever filer the walk starts at. A filer that
+// is down must not turn it into a retry, nor must the path in the message.
+func TestWithFilerClientKeepsTheLiveFilersRefusalOfAnUpdate(t *testing.T) {
+	for _, code := range []codes.Code{codes.FailedPrecondition, codes.NotFound} {
+		t.Run(code.String(), func(t *testing.T) {
+			filer := &refusingUpdateFiler{refusal: status.Error(code, "refused: /transport/f")}
+			live, down := listenFiler(t, filer), pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+			wfs := &WFS{option: &Option{
+				FilerAddresses: []pb.ServerAddress{down, live, down},
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			}}
+			for startAt := range int32(3) {
+				atomic.StoreInt32(&wfs.option.filerIndex, startAt)
+				before := filer.updates.Load()
+				err := wfs.withFilerClient(context.Background(), false, time.Second, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+					_, updateErr := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/transport", Entry: &filer_pb.Entry{Name: "f"}})
+					return updateErr
+				})
+				if status.Code(err) != code {
+					t.Fatalf("start at %d: withFilerClient error = %v, want %v", startAt, err, code)
+				}
+				if n := filer.updates.Load() - before; n != 1 {
+					t.Fatalf("start at %d: updates = %d, want 1", startAt, n)
+				}
+				if i := atomic.LoadInt32(&wfs.option.filerIndex); i != 1 {
+					t.Fatalf("start at %d: filerIndex = %d, want the live filer 1", startAt, i)
+				}
+			}
+		})
+	}
+}

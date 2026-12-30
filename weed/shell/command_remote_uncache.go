@@ -2,11 +2,11 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -63,16 +63,9 @@ func (c *commandRemoteUncache) Do(args []string, commandEnv *CommandEnv, writer 
 		return listErr
 	}
 	if *dir != "" {
-		var localMountedDir string
-		for k := range mappings.Mappings {
-			if strings.HasPrefix(*dir, k) {
-				localMountedDir = k
-			}
-		}
-		if localMountedDir == "" {
+		if _, _, notMounted := filer.FindMountedRemoteMapping(mappings, *dir); notMounted != nil {
 			jsonPrintln(writer, mappings)
-			fmt.Fprintf(writer, "%s is not mounted\n", *dir)
-			return nil
+			return notMounted
 		}
 
 		// pull content from remote
@@ -82,18 +75,18 @@ func (c *commandRemoteUncache) Do(args []string, commandEnv *CommandEnv, writer 
 		return nil
 	}
 
+	var errs []error
 	for key, _ := range mappings.Mappings {
-		if err := c.uncacheContentData(commandEnv, writer, util.FullPath(key), fileFiler); err != nil {
-			return err
-		}
+		errs = append(errs, c.uncacheContentData(commandEnv, writer, util.FullPath(key), fileFiler))
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer io.Writer, dirToCache util.FullPath, fileFilter *FileFilter) error {
 
-	return recursivelyTraverseDirectory(commandEnv, dirToCache, func(dir util.FullPath, entry *filer_pb.Entry) bool {
+	failed := 0
+	err := recursivelyTraverseDirectory(commandEnv, dirToCache, func(dir util.FullPath, entry *filer_pb.Entry) bool {
 
 		if !mayHaveCachedToLocal(entry) {
 			return true // true means recursive traversal should continue
@@ -103,7 +96,7 @@ func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer
 			return true
 		}
 
-		if entry.RemoteEntry.LastLocalSyncTsNs < entry.Attributes.Mtime*1e9+int64(entry.Attributes.MtimeNs) {
+		if !isSyncedWithRemote(entry) {
 			return true // should not uncache an entry that is not synchronized with remote
 		}
 
@@ -121,20 +114,36 @@ func (c *commandRemoteUncache) uncacheContentData(commandEnv *CommandEnv, writer
 		}
 		if err != nil {
 			fmt.Fprintf(writer, "uncache %+v: %v\n", dir.Child(entry.Name), err)
+			failed++
 			return false
 		}
 		fmt.Fprintf(writer, "Done\n")
 
 		return true
 	})
+	if failed > 0 {
+		err = errors.Join(err, fmt.Errorf("failed to uncache %d file(s) under %s", failed, dirToCache))
+	}
+	return err
+}
+
+// isSyncedWithRemote reports that the remote object holds the entry's content:
+// nothing was written since the sync stamped it.
+func isSyncedWithRemote(entry *filer_pb.Entry) bool {
+	return entry.RemoteEntry.LastLocalSyncTsNs >= entry.Attributes.Mtime*1e9+int64(entry.Attributes.MtimeNs)
+}
+
+// dropLocalCopy makes the entry remote-only.
+func dropLocalCopy(entry *filer_pb.Entry) {
+	entry.RemoteEntry.LastLocalSyncTsNs = 0
+	entry.Chunks = nil
 }
 
 // uncacheEntry drops the local copy of entry only while the filer still holds
 // it as read, so a write that landed after the read keeps its data.
 func uncacheEntry(client filer_pb.SeaweedFilerClient, dir string, entry *filer_pb.Entry) (stale bool, err error) {
 	readEntry := proto.Clone(entry).(*filer_pb.Entry)
-	entry.RemoteEntry.LastLocalSyncTsNs = 0
-	entry.Chunks = nil
+	dropLocalCopy(entry)
 	return updateEntryIfUnchanged(context.Background(), client, dir, entry, readEntry)
 }
 

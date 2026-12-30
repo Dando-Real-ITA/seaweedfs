@@ -131,6 +131,10 @@ func newDestination(t *Target) destination {
 		return newWebhook(t)
 	case TargetTypeKafka:
 		return newKafka(t)
+	case TargetTypeAwsSqs:
+		return newSqs(t)
+	case TargetTypeGooglePubSub:
+		return newGooglePubSub(t)
 	}
 	return nil
 }

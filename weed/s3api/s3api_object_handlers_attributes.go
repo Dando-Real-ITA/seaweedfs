@@ -47,6 +47,7 @@ type ObjectAttributesParts struct {
 type ObjectAttributesPart struct {
 	PartNumber int   `xml:"PartNumber"`
 	Size       int64 `xml:"Size"`
+	ChecksumResult
 }
 
 // parseObjectAttributes parses the X-Amz-Object-Attributes header.
@@ -156,50 +157,19 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 		if versionId != "" {
 			entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
 			if err != nil {
-				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+				s3err.WriteErrorResponse(w, r, s3a.versionMissCode(bucket, object, versionId, err))
 				return
 			}
 			targetVersionId = versionId
 		} else {
-			bucketDir := s3a.bucketDir(bucket)
-			normalizedObject := s3_constants.NormalizeObjectKey(object)
-			versionsDir := normalizedObject + s3_constants.VersionsFolder
-
-			versionsEntry, versionsErr := s3a.getObjectScopedEntryRoutedByKey(bucket, normalizedObject, bucketDir, versionsDir)
-			if versionsErr == nil && versionsEntry != nil {
-				entry, err = s3a.getLatestObjectVersion(bucket, object)
-				if err != nil {
-					s3err.WriteErrorResponse(w, r, classifyCopySourceError(nil, err))
-					return
-				}
-			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
-				// The null version, kept at the key's own path, as GET resolves it: a
-				// "dir/" key needs its marker there, a key without the slash an object.
-				regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-				if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
-					entry = regularEntry
-					targetVersionId = "null"
-				} else {
-					s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
-					return
-				}
-			} else {
-				entry, err = s3a.getLatestObjectVersion(bucket, object)
-				if err != nil {
-					s3err.WriteErrorResponse(w, r, classifyCopySourceError(nil, err))
-					return
-				}
+			entry, err = s3a.getLatestObjectVersion(bucket, object)
+			if err != nil {
+				s3err.WriteErrorResponse(w, r, classifyCopySourceError(nil, err))
+				return
 			}
-
+			targetVersionId = string(entry.Extended[s3_constants.ExtVersionIdKey])
 			if targetVersionId == "" {
-				if entry.Extended != nil {
-					if versionIdBytes, exists := entry.Extended[s3_constants.ExtVersionIdKey]; exists {
-						targetVersionId = string(versionIdBytes)
-					}
-				}
-				if targetVersionId == "" {
-					targetVersionId = "null"
-				}
+				targetVersionId = "null"
 			}
 		}
 
@@ -269,6 +239,11 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 
 	if entry == nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+
+	if errCode := s3a.checkDirectorySSEAccess(r, entry, s3a.detectPrimarySSEType(entry)); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -362,10 +337,12 @@ func (s3a *S3ApiServer) buildObjectAttributesParts(entry *filer_pb.Entry, maxPar
 		}
 
 		parts.NextPartNumberMarker = b.PartNumber
-		parts.Parts = append(parts.Parts, &ObjectAttributesPart{
+		part := &ObjectAttributesPart{
 			PartNumber: b.PartNumber,
 			Size:       partSize,
-		})
+		}
+		part.SetChecksum(string(entry.Extended[s3_constants.ExtChecksumAlgorithm]), b.Checksum)
+		parts.Parts = append(parts.Parts, part)
 	}
 
 	return parts

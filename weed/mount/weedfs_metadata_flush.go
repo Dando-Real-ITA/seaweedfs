@@ -67,7 +67,7 @@ func (wfs *WFS) flushOpenFiles() bool {
 	var failed atomic.Bool
 	wfs.forEachOpenHandle(false, func(fh *FileHandle) {
 		lock := wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock)
-		dirty := fh.dirtyMetadata || fh.sseStage != nil || fh.sseWriteErr != fuse.OK
+		dirty := fh.dirtyMetadata.Load() || fh.sseStage != nil || fh.sseWriteErr != fuse.OK
 		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 		if !dirty {
 			return
@@ -84,7 +84,7 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 	var handles []*FileHandle
 	wfs.fhMap.RLock()
 	for _, fh := range wfs.fhMap.inode2fh {
-		if !dirtyOnly || fh.dirtyMetadata {
+		if !dirtyOnly || fh.dirtyMetadata.Load() {
 			handles = append(handles, fh)
 		}
 	}
@@ -119,6 +119,11 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 // flushing dirty pages from memory. This updates chunk references in the filer
 // so volume.fsck can see them, while keeping data in the write buffer.
 //
+// A reader elsewhere gets no zeros for that data: the entry ends before the
+// first of it, and chunks that come after are left out. Not twice though, as
+// with a file that is written in several places at once: volume.fsck takes a
+// chunk for an orphan if nothing names it for long.
+//
 // When -dlm is enabled, the distributed lock is already held by the FileHandle
 // from open-for-write through close, so no additional distributed lock is
 // needed here. The local locks below serialize within this mount: like a
@@ -133,7 +138,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	defer release()
 
 	// Double-check dirty flag under lock
-	if !fh.dirtyMetadata {
+	if !fh.dirtyMetadata.Load() {
 		return nil
 	}
 	// Unlink marks under this lock; publishing would recreate the name.
@@ -147,9 +152,23 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		return nil
 	}
 	if fh.linkRefresh != nil {
+		defer fh.lookAgain()
 		if err := wfs.adoptStoredLink(context.Background(), fh, fileFullPath, fh.linkRefresh); err != nil {
 			return err
 		}
+		if fh.nameless() {
+			return nil // the next close or fsync reports it
+		}
+	}
+
+	if !fh.inlineContentStored() {
+		go fh.dirtyPages.SealData() // which waits for a free upload slot
+		return nil                  // a pass after its upload publishes it
+	}
+
+	unstored := fh.unstoredRanges()
+	if fh.dirtyPages.HasLostUploads() {
+		return nil // the bytes are gone, and every flush of the handle fails
 	}
 
 	// Snapshot the current chunk list. Async uploader goroutines call
@@ -159,20 +178,33 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// land after the snapshot back in once we reassign entry.Chunks; without
 	// that, the naked overwrite below clobbers them and the file ends up
 	// missing chunk references for data the volumes already store.
-	var snapshotChunks []*filer_pb.FileChunk
+	var snapshotChunks, leftOut []*filer_pb.FileChunk
 	var snapshotLen int
+	var eof int64
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		// Do not stamp mtime/ctime here. Write/SetAttr already maintain
 		// them on the entry; overwriting at periodic-flush time clobbered
 		// user-set mtime (utimes/touch -m -d) once the timer fired.
 		e.Name = name
 		snapshotLen = len(e.Chunks)
-		if snapshotLen > 0 {
-			snapshotChunks = append([]*filer_pb.FileChunk(nil), e.Chunks...)
+		var from int64
+		for _, c := range e.Chunks {
+			if c.ModifiedTsNs <= fh.leftOutTsNs {
+				from = max(from, c.Offset+int64(c.Size))
+			}
+		}
+		eof = fh.storedEnd(unstored, e.Chunks, from)
+		for _, c := range e.Chunks {
+			if c.Offset < eof {
+				snapshotChunks = append(snapshotChunks, c)
+			} else {
+				leftOut = append(leftOut, c)
+			}
 		}
 	})
+	fh.leftOutTsNs = filer.LatestModifiedTsNs(leftOut)
 
-	if snapshotLen == 0 {
+	if len(snapshotChunks) == 0 {
 		return nil
 	}
 
@@ -194,7 +226,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	}
 	fold := newChunkFold(unfolded, compactedChunks)
 
-	processedPrefix := append(compactedChunks, manifestChunks...)
+	processedPrefix := append(append(compactedChunks, manifestChunks...), leftOut...)
 
 	// Splice the processed snapshot back in, preserving any chunks that
 	// async uploaders appended after our snapshot, and clone the resulting
@@ -212,6 +244,10 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		e.Chunks = append(processedPrefix, tail...)
 		requestEntry = proto.Clone(e).(*filer_pb.Entry)
 	})
+	fh.leftOutTsNs = filer.LatestModifiedTsNs(endEntryAt(requestEntry, eof))
+	// Those bytes fill a hole where they were written, not where the filer
+	// would append them. An upload may have attached its chunk since.
+	hole := unstoredHole(requestEntry, unstored)
 	request := &filer_pb.CreateEntryRequest{
 		Directory:                string(dir),
 		Entry:                    requestEntry,
@@ -224,8 +260,18 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	baseSnapshot := proto.Clone(requestEntry).(*filer_pb.Entry)
 	requestEntry.Chunks = append(requestEntry.Chunks, fh.unpublishedChunks(covered, requestEntry.Chunks)...)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
+	wfs.checkDirectoryOn(context.Background(), request)
 
-	resp, merged, err := wfs.createContentEntry(context.Background(), fh, request, baseSnapshot, true, &contentPublication{}, fold)
+	// The handle's locks are held, and a peer that keeps changing the file has
+	// the request sent again and again: it all shares the time a close has.
+	commit := &commitBudget{left: metadataFlushTimeout}
+	ctx, end := commit.begin(context.Background())
+	publication := &contentPublication{}
+	resp, merged, err := wfs.createContentEntry(ctx, fh, request, baseSnapshot, true, publication, fold)
+	end()
+	if hole && (err == nil || publication.mayStore) {
+		fh.nonAppendWrite = true
+	}
 	if err != nil {
 		fold.revert(fh)
 		return err
@@ -237,7 +283,9 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 		fh.rebaseEntry(merged, requestEntry)
 		baseSnapshot = merged
 	} else {
-		fh.installStoredChunks(wfs.ackedBase(resp, baseSnapshot), baseSnapshot)
+		acked := wfs.ackedBase(resp, baseSnapshot)
+		fh.installStoredChunks(acked, baseSnapshot)
+		fh.adoptIdentity(acked)
 	}
 
 	event := resp.GetMetadataEvent()

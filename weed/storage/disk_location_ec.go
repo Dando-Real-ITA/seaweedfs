@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 )
 
@@ -159,7 +160,7 @@ func (l *DiskLocation) HasEcxFileOnDisk(collection string, vid needle.VolumeId) 
 }
 
 func (l *DiskLocation) LoadEcShard(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId) (*erasure_coding.EcVolume, error) {
-	return l.loadEcShardWithIdxDir(collection, vid, shardId, l.IdxDirectory)
+	return l.loadEcShardWithIdxDir(collection, vid, shardId, l.IdxDirectory, nil)
 }
 
 // loadEcShardWithIdxDir is like LoadEcShard but uses the supplied idxDir as
@@ -167,7 +168,7 @@ func (l *DiskLocation) LoadEcShard(collection string, vid needle.VolumeId, shard
 // orphan-shard reconciliation calls this with a sibling disk's idx folder
 // when shards live on a disk that does not own the index files itself
 // (issue #9212).
-func (l *DiskLocation) loadEcShardWithIdxDir(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, idxDir string) (*erasure_coding.EcVolume, error) {
+func (l *DiskLocation) loadEcShardWithIdxDir(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, idxDir string, mount *ecShardMount) (*erasure_coding.EcVolume, error) {
 
 	// A destroy-in-progress or already-finished one leaves a tombstone; it
 	// stays in the map until a mount clears it, so comparing the channel
@@ -257,6 +258,21 @@ func (l *DiskLocation) loadEcShardWithIdxDir(collection string, vid needle.Volum
 		ecVolumeShard.Close()
 	}
 
+	if mount != nil {
+		// Use one quarantine decision for the override and the mount result.
+		_, _, mount.quarantined = ecVolume.GetIoErrorState()
+		if mount.quarantined {
+			return ecVolume, nil
+		}
+		// Apply the orchestrator-supplied source disk type so the EC
+		// volume reports under it instead of the location's. Empty means
+		// "fall back to location's disk type" (#9423).
+		if mount.sourceDiskType != "" {
+			ecVolume.SetDiskType(types.ToDiskType(mount.sourceDiskType))
+		}
+		mount.diskType = ecVolume.DiskType()
+		mount.shardSize = ecVolume.ShardSize()
+	}
 	return ecVolume, nil
 }
 
@@ -506,7 +522,7 @@ func (l *DiskLocation) loadEcShardsWithIdxDir(shards []string, collection string
 			return fmt.Errorf("shard ID out of range: %d", shardId)
 		}
 
-		ecVolume, err := l.loadEcShardWithIdxDir(collection, vid, erasure_coding.ShardId(shardId), idxDir)
+		ecVolume, err := l.loadEcShardWithIdxDir(collection, vid, erasure_coding.ShardId(shardId), idxDir, nil)
 		if errors.Is(err, erasure_coding.ErrShortShard) {
 			glog.Warningf("leaving ec shard %v unmounted: %v", shard, err)
 			continue
@@ -792,6 +808,38 @@ func (l *DiskLocation) validateEcVolume(collection string, vid needle.VolumeId) 
 		return false
 	}
 	return true
+}
+
+// deleteSourceOfEcShards removes the files of a volume that is not loaded, as the
+// shards made from it are: the volume server was started again before the encode
+// deleted the original. A .dat of another size than the encode recorded is not
+// that original and stays, as in validateEcVolume.
+func (l *DiskLocation) deleteSourceOfEcShards(vid needle.VolumeId) (deleted bool, err error) {
+	ecVolume, found := l.FindEcVolume(vid)
+	if !found {
+		return false, nil
+	}
+	baseFileName := VolumeFileName(l.Directory, ecVolume.Collection, int(vid))
+	datFileInfo, err := os.Stat(baseFileName + ".dat")
+	if err != nil {
+		if os.IsNotExist(err) {
+			err = nil
+		}
+		return false, err
+	}
+	if datFileInfo.Size() != ecVolume.DatFileSize() {
+		glog.Warningf("EC volume %d: %s.dat is not what its shards were made from, not deleted", vid, baseFileName)
+		return false, nil
+	}
+	// The index disk first: while the .dat is there, a delete that failed can be
+	// repeated. The shards need the .vif.
+	if l.IdxDirectory != l.Directory {
+		err = removeVolumeFiles(VolumeFileName(l.IdxDirectory, ecVolume.Collection, int(vid)), true)
+	}
+	if err == nil {
+		err = removeVolumeFiles(baseFileName, true)
+	}
+	return err == nil, err
 }
 
 // ecxIndexesPast reports whether the .ecx the mount would open for

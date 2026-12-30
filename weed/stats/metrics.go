@@ -167,6 +167,14 @@ var (
 			Help:      "Number of writable volumes of a volume layout with a replica on the disk; state=crowded counts those past the grow threshold.",
 		}, []string{"collection", "disk", "rp", "ttl", "data_center", "rack", "node", "disk_id", "state"})
 
+	MasterEcVolumes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemMaster,
+			Name:      "ec_volumes",
+			Help:      "Number of EC volumes by the shards on connected volume servers; state=healthy has all, degraded lacks some, insufficient has fewer than the data shards. Sampled about every 5 minutes, so encoding, shard moves and restarts show up too: alert on values that last for several samples.",
+		}, []string{"collection", "state"})
+
 	// MasterVolumeCreationCounter counts volume creation (growth) operations by result (success, failure).
 	// Volume growth is orchestrated by the master, so this metric is exported by the master process.
 	MasterVolumeCreationCounter = prometheus.NewCounterVec(
@@ -738,6 +746,54 @@ var (
 			Help:      "In flight total upload size.",
 		})
 
+	VolumeServerUploadRate = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "upload_rate_bytes",
+			Help:      "Upload bytes per second the volume server finished while it had a backlog; set only with -concurrentUploadLimitMB, 0 until measured.",
+		})
+
+	VolumeServerUploadQueueSeconds = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "upload_queue_seconds",
+			Help:      "How long the uploads the volume server holds take to finish at its measured rate; set only with -concurrentUploadLimitMB.",
+		})
+
+	MemoryPressureUsedBytes = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "used_bytes",
+			Help:      "Container memory the kernel cannot reclaim at once (cgroup usage minus clean file cache). Set only with -memoryRefusePercent.",
+		})
+
+	MemoryPressureLimitBytes = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "limit_bytes",
+			Help:      "Container memory limit the refuse mark is measured against.",
+		})
+
+	MemoryPressureRefusing = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "refusing",
+			Help:      "1 while new data requests are refused because container memory is above -memoryRefusePercent.",
+		})
+
+	MemoryPressureRefusedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: "memory_pressure",
+			Name:      "refused_total",
+			Help:      "Requests refused because container memory was above -memoryRefusePercent.",
+		}, []string{"server", "type"})
+
 	VolumeServerMasterDisconnections = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -1074,7 +1130,7 @@ var (
 			Namespace: Namespace,
 			Subsystem: subsystemS3,
 			Name:      "bucket_object_count",
-			Help:      "Current number of objects in each S3 bucket (logical count, deduplicated across replicas).",
+			Help:      "Master collection FileCount per S3 bucket, sampled every minute. The count can exceed the number of visible S3 keys because large objects span multiple chunks and old records from overwrites or deletes can persist until vacuum.",
 		}, []string{"bucket"})
 
 	S3BucketQuotaBytesGauge = prometheus.NewGaugeVec(
@@ -1393,6 +1449,12 @@ func init() {
 	Gather.MustRegister(VolumeServerConcurrentUploadLimit)
 	Gather.MustRegister(VolumeServerInFlightDownloadSize)
 	Gather.MustRegister(VolumeServerInFlightUploadSize)
+	Gather.MustRegister(VolumeServerUploadRate)
+	Gather.MustRegister(VolumeServerUploadQueueSeconds)
+	Gather.MustRegister(MemoryPressureUsedBytes)
+	Gather.MustRegister(MemoryPressureLimitBytes)
+	Gather.MustRegister(MemoryPressureRefusing)
+	Gather.MustRegister(MemoryPressureRefusedCounter)
 	Gather.MustRegister(VolumeServerMasterDisconnections)
 	Gather.MustRegister(VolumeServerFileReadFailures)
 	Gather.MustRegister(VolumeServerFileReadInvalidNeedles)
@@ -1410,6 +1472,7 @@ func init() {
 	Gather.MustRegister(VolumeServerEcShardCopyFailures)
 	Gather.MustRegister(MasterUnderReplicatedVolumes)
 	Gather.MustRegister(MasterWritableVolumesPerDisk)
+	Gather.MustRegister(MasterEcVolumes)
 	Gather.MustRegister(MasterVolumeCreationCounter)
 
 	Gather.MustRegister(S3RequestCounter)
@@ -1566,6 +1629,7 @@ func DeleteCollectionMetrics(collection string) {
 	c += MasterVolumeLayoutCrowded.DeletePartialMatch(labels)
 	c += MasterUnderReplicatedVolumes.DeletePartialMatch(labels)
 	c += MasterWritableVolumesPerDisk.DeletePartialMatch(labels)
+	c += MasterEcVolumes.DeletePartialMatch(labels)
 	c += VolumeServerDiskSizeGauge.DeletePartialMatch(labels)
 	c += VolumeServerVolumeGauge.DeletePartialMatch(labels)
 	c += VolumeServerReadOnlyVolumeGauge.DeletePartialMatch(labels)
@@ -1624,7 +1688,9 @@ func bucketMetricTTLControl() {
 // UpdateBucketSizeMetrics updates the bucket size gauges
 // logicalSize is the deduplicated size (accounting for replication)
 // physicalSize is the raw size including all replicas
-// objectCount is the number of objects in the bucket (deduplicated)
+// objectCount is the Master collection's FileCount, sampled every minute.
+// One S3 key can span multiple chunks, and records from overwrites or deletes
+// can still count until vacuum reclaims them.
 func UpdateBucketSizeMetrics(bucket string, logicalSize, physicalSize float64, objectCount float64) {
 	S3BucketSizeBytesGauge.WithLabelValues(bucket).Set(logicalSize)
 	S3BucketPhysicalSizeBytesGauge.WithLabelValues(bucket).Set(physicalSize)
