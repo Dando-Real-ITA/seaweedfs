@@ -218,6 +218,72 @@ func TestChunkFetchHedgesSilentLocation(t *testing.T) {
 	}
 }
 
+// emptyChunkReadHedgeBudget leaves no budget for a hedge, and refills it after the test.
+func emptyChunkReadHedgeBudget(t *testing.T) {
+	t.Cleanup(func() {
+		for range 100 {
+			util_http.EarnChunkReadHedge()
+		}
+	})
+	for util_http.SpendChunkReadHedge() {
+	}
+	for {
+		util_http.EarnChunkReadHedge()
+		if util_http.SpendChunkReadHedge() {
+			return
+		}
+	}
+}
+
+func TestChunkFetchHedgesOnceTheBudgetIsBack(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	shortenStreamHedgeDelays(t, 20*time.Millisecond, 20*time.Millisecond)
+	emptyChunkReadHedgeBudget(t)
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer silent.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRange(w, r, "0123456789")
+	}))
+	defer healthy.Close()
+	time.AfterFunc(200*time.Millisecond, func() {
+		for range 10 {
+			util_http.EarnChunkReadHedge()
+		}
+	})
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	n, err := retriedStreamFetchChunkData(ctx, &out, []string{silent.URL, healthy.URL}, "", nil, false, true, 0, 10, nil)
+	if err != nil || n != 10 || out.String() != "0123456789" {
+		t.Fatalf("written=%d body=%q err=%v", n, out.String(), err)
+	}
+}
+
+func TestChunkFetchLeavesAnUnansweringServerWithoutBudget(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	shortenStreamHedgeDelays(t, 20*time.Millisecond, 20*time.Millisecond)
+	emptyChunkReadHedgeBudget(t)
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer silent.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveRange(w, r, "0123456789")
+	}))
+	defer healthy.Close()
+	// other reads find out meanwhile that the server does not answer
+	time.AfterFunc(100*time.Millisecond, func() { util_http.RecordNoAnswer(silent.URL) })
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	n, err := retriedStreamFetchChunkData(ctx, &out, []string{silent.URL, healthy.URL}, "", nil, false, true, 0, 10, nil)
+	if err != nil || n != 10 || out.String() != "0123456789" {
+		t.Fatalf("written=%d body=%q err=%v", n, out.String(), err)
+	}
+}
+
 type slowWriter struct {
 	out   bytes.Buffer
 	delay time.Duration

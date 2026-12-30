@@ -251,12 +251,30 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 		running    int
 		next       int
 		stopAsking bool
-		hedgeOff   bool
+		noHedgeTil time.Time // no budget was left for a hedge, look again then
 		finalErr   error
 		otherErr   error // a location failed other than with a 404
 	)
 	defer func() {
 		f.mu.Lock()
+		if p.err == nil {
+			// The chunk is here. A location that has not even answered by now
+			// is tried last for a while, like one that cannot be reached, and
+			// the location list it came from may be stale. A request asked
+			// again where the server answered is only waiting for a connection.
+			answered := make(map[string]bool, len(f.requests))
+			for _, r := range f.requests {
+				if r.progress.Answered() {
+					answered[r.url] = true
+				}
+			}
+			for _, r := range f.requests {
+				if !r.finished && !answered[r.url] && time.Since(r.started) >= streamHedgeAnswerDelay {
+					util_http.RecordNoAnswer(r.url)
+					p.failed = true
+				}
+			}
+		}
 		for _, r := range f.requests {
 			if !r.finished {
 				r.dropped = true
@@ -296,18 +314,40 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 		return at, stuck
 	}
 
+	// leavesUnanswering reports whether the read has only asked servers that
+	// did not answer other reads either, unlike the one at url. A read that
+	// starts now asks url first (see ReachableFirst), so this one may as well,
+	// on no budget: all the reads that wait for a server when it hangs are more
+	// than a budget holds, and no other reads fill it once every reader waits.
+	leavesUnanswering := func(url string) bool {
+		if util_http.IsUnanswering(url) {
+			return false
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, r := range f.requests {
+			if !r.finished && !util_http.IsUnanswering(r.url) {
+				return false
+			}
+		}
+		return true
+	}
+
 	askNext()
 	timer := time.NewTimer(streamHedgeAnswerDelay)
 	defer timer.Stop()
 	for running > 0 {
 		var hedge <-chan time.Time
-		if !stopAsking && !hedgeOff && f.hedges < util_http.MaxChunkReadHedges {
+		if !stopAsking && f.hedges < util_http.MaxChunkReadHedges {
 			at, _ := hedgeAt()
 			// a request that answers meanwhile may only be quiet for the
 			// stall delay from then on: look again by then
 			wait := time.Until(at)
 			if wait > streamHedgeStallDelay {
 				wait = streamHedgeStallDelay
+			}
+			if untilBudget := time.Until(noHedgeTil); wait < untilBudget {
+				wait = untilBudget
 			}
 			if wait < time.Millisecond {
 				wait = time.Millisecond
@@ -327,6 +367,8 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 			var url string
 			unasked := next < len(urls)
 			if unasked {
+				// other reads may have found out since which servers do not answer
+				urls = append(urls[:next:next], util_http.ReachableFirst(urls[next:])...)
 				url = urls[next]
 			} else if stuck != nil {
 				// that server answered: only its connection is stuck
@@ -334,8 +376,8 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 			} else {
 				continue
 			}
-			if !util_http.SpendChunkReadHedge() {
-				hedgeOff = true
+			if free := unasked && leavesUnanswering(url); !free && !util_http.SpendChunkReadHedge() {
+				noHedgeTil = time.Now().Add(streamHedgeAnswerDelay)
 				continue
 			}
 			if unasked {
