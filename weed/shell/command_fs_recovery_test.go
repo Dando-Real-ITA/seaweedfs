@@ -9,11 +9,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestRecoveryEventIDIsStable(t *testing.T) {
 	event := &filer_pb.SubscribeMetadataResponse{
-		TsNs: 123,
+		Directory:    "/dir",
+		TsNs:         123,
+		MutationTsNs: 100,
 		EventNotification: &filer_pb.EventNotification{
 			NewEntry: &filer_pb.Entry{Name: "file"},
 		},
@@ -22,20 +25,25 @@ func TestRecoveryEventIDIsStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := recoveryEventID(event)
+	// A later scan may deliver the event under another stream position, or
+	// as the head of a backlog batch carrying its siblings.
+	redelivered := proto.Clone(event).(*filer_pb.SubscribeMetadataResponse)
+	redelivered.TsNs = 456
+	redelivered.Events = []*filer_pb.SubscribeMetadataResponse{{Directory: "/dir", MutationTsNs: 101}}
+	second, err := recoveryEventID(redelivered)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first != second {
-		t.Fatalf("recovery event IDs differ: %q and %q", first, second)
+		t.Fatalf("recovery event IDs differ across deliveries: %q and %q", first, second)
 	}
-	event.TsNs++
+	event.MutationTsNs++
 	third, err := recoveryEventID(event)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if third == first {
-		t.Fatal("different delivery events share an ID")
+		t.Fatal("events committed at different times share an ID")
 	}
 }
 

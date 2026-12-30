@@ -453,8 +453,21 @@ func recoveryEventAction(event treewalk.RecoveryHistoryEvent) string {
 	}
 }
 
+// recoveryEventID names an event by what it changed and when it was committed.
+// The delivery stamp and the batched sibling events a backlog response carries
+// depend on how a scan read the log, so they are left out: a later scan of the
+// same history must yield the same ID.
 func recoveryEventID(event *filer_pb.SubscribeMetadataResponse) (string, error) {
-	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(event)
+	mutationTsNs := event.GetMutationTsNs()
+	if mutationTsNs == 0 {
+		mutationTsNs = event.GetTsNs()
+	}
+	canonical := &filer_pb.SubscribeMetadataResponse{
+		Directory:         event.GetDirectory(),
+		EventNotification: event.GetEventNotification(),
+		MutationTsNs:      mutationTsNs,
+	}
+	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(canonical)
 	if err != nil {
 		return "", err
 	}

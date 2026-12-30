@@ -92,7 +92,10 @@ func (v *Volume) retainedDeletions(cutoff time.Time) (bytes, count uint64) {
 }
 
 // hasRetainedDeletions checks the in-memory tally first, then replays .idx so
-// a volume loaded after restart cannot lose this deletion safeguard.
+// a volume loaded after restart cannot lose this deletion safeguard. It reads
+// only tombstones: a deletion inside the window, or of unknown time, counts
+// whether or not its payload still reads back, so a damaged payload delays the
+// delete until the window passes instead of failing it for good.
 func (v *Volume) hasRetainedDeletions(cutoff time.Time) (bool, error) {
 	if cutoff.IsZero() || v.MemoryMapMaxSizeMb != 0 || v.Version() != needle.Version3 {
 		return false, nil
@@ -120,16 +123,17 @@ func (v *Volume) hasRetainedDeletions(cutoff time.Time) (bool, error) {
 		return false, fmt.Errorf("recovery index has a partial trailing row")
 	}
 	deleted := make(map[NeedleId]vacuumTombstone)
-	if _, err := replayIdxSnapshot(needle_map.NewMemDb(), index, deleted); err != nil {
+	nm := needle_map.NewMemDb()
+	defer nm.Close()
+	if _, err := replayIdxSnapshot(nm, index, deleted); err != nil {
 		return false, fmt.Errorf("scan recovery index: %w", err)
 	}
 	now := time.Now()
 	for _, tombstone := range deleted {
-		payloadAt := tombstone.payload.Offset.ToActualOffset()
-		if _, err := tombstone.readRecord(v.DataBackend, payloadAt, tombstone.payload.Size); err != nil {
-			return false, fmt.Errorf("verify retained payload %s: %w", tombstone.payload.Key, err)
+		if !tombstone.payloadAddressable() {
+			continue
 		}
-		_, deletedAtNs, err := tombstone.readDeletion(v.DataBackend, payloadAt, now)
+		_, deletedAtNs, err := tombstone.readDeletion(v.DataBackend, tombstone.payload.Offset.ToActualOffset(), now)
 		if err != nil {
 			// Compaction restamps an unknown deletion time and retains a readable
 			// payload for one more window, so do not let an empty-volume sweep
@@ -212,7 +216,7 @@ func (r *vacuumRetention) appendTombstones(opts *CompactOptions, deleted map[Nee
 func (t vacuumTombstone) copy(src, dst backend.BackendStorageFile, index io.Writer, cutoff, now time.Time) (written int64, outcome retentionOutcome, deletedAtNs int64, err error) {
 	const version = needle.Version3
 	payloadAt := t.payload.Offset.ToActualOffset()
-	if payloadAt == 0 || t.payload.Size < DataSizeSize || t.payload.Size > math.MaxInt32-NeedleHeaderSize-needle.NeedleChecksumSize-TimestampSize {
+	if !t.payloadAddressable() {
 		glog.Warningf("vacuum: dropping deleted needle %s with invalid payload offset %d size %d", t.payload.Key, payloadAt, t.payload.Size)
 		return 0, retentionDropped, 0, nil
 	}
@@ -263,6 +267,13 @@ func (t vacuumTombstone) copy(src, dst backend.BackendStorageFile, index io.Writ
 		return 0, outcome, deletedAtNs, fmt.Errorf("index retained needle %s: %w", t.payload.Key, err)
 	}
 	return written, outcome, deletedAtNs, nil
+}
+
+// payloadAddressable reports whether the index row of the deleted payload can
+// name a record at all. Compaction drops a payload whose row cannot.
+func (t vacuumTombstone) payloadAddressable() bool {
+	return t.payload.Offset.ToActualOffset() != 0 && t.payload.Size >= DataSizeSize &&
+		t.payload.Size <= math.MaxInt32-NeedleHeaderSize-needle.NeedleChecksumSize-TimestampSize
 }
 
 // readDeletion reads the original tombstone and its deletion time. It fails

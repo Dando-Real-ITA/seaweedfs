@@ -114,10 +114,16 @@ func (f *Filer) LastTs() int64 {
 // SetLastMutationTsNs lets history tests model a delayed delivery whose
 // mutation stamp differs from the position at which it was appended.
 func (f *Filer) SetLastMutationTsNs(tsNs int64) {
+	f.SetMutationTsNs(0, tsNs)
+}
+
+// SetMutationTsNs sets the mutation stamp of the event back places before
+// the last one logged.
+func (f *Filer) SetMutationTsNs(back int, tsNs int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.log) > 0 {
-		f.log[len(f.log)-1].MutationTsNs = tsNs
+	if back < len(f.log) {
+		f.log[len(f.log)-1-back].MutationTsNs = tsNs
 	}
 }
 

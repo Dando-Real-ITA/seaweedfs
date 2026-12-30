@@ -38,6 +38,10 @@ type RecoveryHistoryResult struct {
 // ReadRecoveryHistory reads a bounded mutation-time range. The filer supplies
 // the conservative start of its local retention coverage; older ranges fail
 // closed rather than assuming that retained payloads are available.
+//
+// A rename over an existing file logs the replaced file's delete just before
+// the rename, but stamps it after the rename's commit. The two are one
+// mutation, so the range keeps or drops them together, by the rename's stamp.
 func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clientName, pathPrefix string, sinceNs, untilNs int64, maxEvents int) (*RecoveryHistoryResult, error) {
 	if pathPrefix == "" || pathPrefix[0] != '/' {
 		return nil, fmt.Errorf("recovery history path %q must be absolute", pathPrefix)
@@ -92,6 +96,11 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 		DeliveryCursorThroughNs: deliveryThroughNs,
 	}
 	scanned := 0
+	// Deletes that a later rename onto the same path may have replaced: those
+	// in range by their index, those stamped past untilNs held back.
+	replacedInRange := make(map[string]int)
+	replacedAfterRange := make(map[string]RecoveryHistoryEvent)
+	dropped := make(map[int]bool)
 	err = client.WithFilerClient(true, func(c filer_pb.SeaweedFilerClient) error {
 		stream, err := c.SubscribeMetadata(ctx, &filer_pb.SubscribeMetadataRequest{
 			ClientName:             clientName,
@@ -130,16 +139,42 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 				if mutationTsNs == 0 {
 					mutationTsNs = event.TsNs
 				}
-				if mutationTsNs <= sinceNs || mutationTsNs > untilNs {
-					continue
-				}
-				result.Events = append(result.Events, RecoveryHistoryEvent{
+				item := RecoveryHistoryEvent{
 					DeliveryTsNs: event.TsNs,
 					MutationTsNs: mutationTsNs,
 					SourcePath:   filer_pb.MetadataEventSourceFullPath(event),
 					TargetPath:   filer_pb.MetadataEventTargetFullPath(event),
 					Event:        event,
-				})
+				}
+				oldEntry, newEntry := event.EventNotification.OldEntry, event.EventNotification.NewEntry
+				isDelete := oldEntry != nil && newEntry == nil
+				if oldEntry != nil && newEntry != nil && item.SourcePath != item.TargetPath {
+					if index, found := replacedInRange[item.TargetPath]; found &&
+						result.Events[index].MutationTsNs > mutationTsNs && mutationTsNs <= sinceNs {
+						dropped[index] = true
+					}
+					if replaced, found := replacedAfterRange[item.TargetPath]; found &&
+						replaced.MutationTsNs > mutationTsNs && mutationTsNs > sinceNs && mutationTsNs <= untilNs {
+						result.Events = append(result.Events, replaced)
+					}
+				}
+				for _, touched := range []string{item.SourcePath, item.TargetPath} {
+					delete(replacedInRange, touched)
+					delete(replacedAfterRange, touched)
+				}
+				if mutationTsNs <= sinceNs {
+					continue
+				}
+				if mutationTsNs > untilNs {
+					if isDelete {
+						replacedAfterRange[item.SourcePath] = item
+					}
+					continue
+				}
+				if isDelete {
+					replacedInRange[item.SourcePath] = len(result.Events)
+				}
+				result.Events = append(result.Events, item)
 			}
 		}
 	})
@@ -149,6 +184,15 @@ func ReadRecoveryHistory(ctx context.Context, client filer_pb.FilerClient, clien
 			return nil, fmt.Errorf("%w: read metadata history: %w", ErrIncompleteRecoveryHistory, err)
 		}
 		return nil, err
+	}
+	if len(dropped) > 0 {
+		kept := result.Events[:0]
+		for index, event := range result.Events {
+			if !dropped[index] {
+				kept = append(kept, event)
+			}
+		}
+		result.Events = kept
 	}
 	sort.SliceStable(result.Events, func(i, j int) bool {
 		if result.Events[i].MutationTsNs != result.Events[j].MutationTsNs {

@@ -1535,6 +1535,8 @@ func (s *Store) deleteVolumeGuarded(i needle.VolumeId, onlyEmpty bool, onlyGarba
 		}
 	}
 
+	// Every copy's locks stay held from this check through the delete loop, so
+	// no write or index mutation can invalidate a result before removal.
 	for _, v := range lockedVolumes {
 		if onlyGarbage {
 			retained, err := v.hasRetainedDeletions(retainCutoff)
@@ -1547,22 +1549,6 @@ func (s *Store) deleteVolumeGuarded(i needle.VolumeId, onlyEmpty bool, onlyGarba
 		}
 		if err := v.checkDeletableLocked(onlyEmpty, onlyGarbage); err != nil {
 			return fmt.Errorf("DeleteVolume %d: %w", i, err)
-		}
-	}
-
-	// Recheck every copy immediately before starting destructive work. All
-	// volume locks remain held through the delete loop, so no index mutation
-	// can invalidate these results between validation and removal.
-	for _, v := range lockedVolumes {
-		if !onlyGarbage {
-			continue
-		}
-		retained, err := v.hasRetainedDeletions(retainCutoff)
-		if err != nil {
-			return fmt.Errorf("DeleteVolume %d cannot establish recovery retention state for volume on disk %d: %w", i, v.diskId, err)
-		}
-		if retained {
-			return fmt.Errorf("DeleteVolume %d: %w", i, ErrVolumeHasRetainedDeletions)
 		}
 	}
 

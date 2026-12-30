@@ -5,6 +5,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +18,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -613,5 +619,111 @@ func TestFsVerifyRestoreNestedManifest(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "restored /dir/file manifest "+nested.GetFileIdString()) {
 		t.Errorf("output:\n%s", output)
+	}
+}
+
+// restoreTestHolder is a volume server that keeps the last needle written to
+// it, so a test sees what each holder of a restored needle stores.
+type restoreTestHolder struct {
+	server  *httptest.Server
+	mu      sync.Mutex
+	query   url.Values
+	data    []byte
+	gzipped bool
+	mime    string
+	corrupt bool
+}
+
+func newRestoreTestHolder(t *testing.T) *restoreTestHolder {
+	holder := &restoreTestHolder{}
+	holder.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		holder.mu.Lock()
+		defer holder.mu.Unlock()
+		if r.Method == http.MethodGet {
+			if holder.data == nil {
+				http.NotFound(w, r)
+				return
+			}
+			if holder.gzipped {
+				w.Header().Set("Content-Encoding", "gzip")
+			}
+			_, _ = w.Write(holder.data)
+			return
+		}
+		reader, err := r.MultipartReader()
+		if err != nil {
+			t.Errorf("read upload: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		part, err := reader.NextPart()
+		if err != nil {
+			t.Errorf("read upload part: %v", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		data, _ := io.ReadAll(part)
+		if holder.corrupt {
+			data = append(data, 'x')
+		}
+		holder.query = r.URL.Query()
+		holder.data = data
+		holder.gzipped = part.Header.Get("Content-Encoding") == "gzip"
+		holder.mime = part.Header.Get("Content-Type")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"size":%d}`, len(data))
+	}))
+	t.Cleanup(holder.server.Close)
+	return holder
+}
+
+func (holder *restoreTestHolder) host() string {
+	return strings.TrimPrefix(holder.server.URL, "http://")
+}
+
+func TestRestoredHoldersCoverEveryCopy(t *testing.T) {
+	assign := &filer_pb.AssignVolumeResponse{
+		Location:    &filer_pb.Location{Url: "a:8080"},
+		Replicas:    []*filer_pb.Location{{Url: "a:8080"}, {Url: "b:8080"}},
+		Replication: "001",
+	}
+	holders, err := restoredHolders(assign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(holders) != 2 || holders[0].Url != "a:8080" || holders[1].Url != "b:8080" {
+		t.Fatalf("holders = %v, want a:8080 and b:8080", holders)
+	}
+	assign.Replicas = nil
+	if _, err := restoredHolders(assign); err == nil {
+		t.Fatal("an assignment naming one of two copies was accepted")
+	}
+}
+
+func TestWriteRestoredToHoldersWritesAndReadsEveryCopy(t *testing.T) {
+	data := []byte(strings.Repeat("plain text that a volume server would gzip by mime ", 64))
+	fileId := needle.NewFileId(7, 1, 0xabcdef01).String()
+	for _, corruptSecond := range []bool{false, true} {
+		primary, replica := newRestoreTestHolder(t), newRestoreTestHolder(t)
+		replica.corrupt = corruptSecond
+		assign := &filer_pb.AssignVolumeResponse{FileId: fileId}
+		err := writeRestoredToHolders(context.Background(), []string{primary.host(), replica.host()}, assign, data, false, "text/plain", false)
+		if corruptSecond {
+			if err == nil || !strings.Contains(err.Error(), replica.host()) {
+				t.Fatalf("error = %v, want the replica's read-back mismatch", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, holder := range map[string]*restoreTestHolder{"primary": primary, "replica": replica} {
+			if holder.query.Get("type") != "replicate" || holder.query.Get(operation.ReplicateSourceParam) != operation.ReplicateSourceClient {
+				t.Errorf("%s upload query = %v, want a client fan-out write", name, holder.query)
+			}
+			if !bytes.Equal(holder.data, data) || holder.gzipped || holder.mime != "text/plain" {
+				t.Errorf("%s stored %d bytes gzipped=%v mime=%q, want the plain payload with its mime", name, len(holder.data), holder.gzipped, holder.mime)
+			}
+		}
 	}
 }

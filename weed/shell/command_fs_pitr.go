@@ -42,7 +42,8 @@ func (c *commandFsPitrPlan) Help() string {
 	storage use with the volume of changes during that window. The plan
 	identifies versions by event ID and side, not file IDs or chunk keys. It
 	covers changed paths only, omits post-target additions, excludes unsupported
-	S3 buckets, and does not prove cluster-wide history coverage.
+	S3 buckets, and does not prove cluster-wide history coverage. A plan of /
+	is a preview only: the side copy needs a destination outside the scope.
 `
 }
 
@@ -281,11 +282,14 @@ type pitrPathState struct {
 
 func buildPitrPlan(scope string, at, through time.Time, history *treewalk.RecoveryHistoryResult, events []treewalk.RecoveryHistoryEvent, skipped []recoverySkippedBucket) (*pitrPlanDocument, error) {
 	events = append([]treewalk.RecoveryHistoryEvent(nil), events...)
+	// Fold in log order: a rename onto an existing file publishes the
+	// overwritten file's delete before the rename, yet stamps that delete
+	// after the rename's commit, so mutation order would see the rename first.
 	sort.SliceStable(events, func(i, j int) bool {
-		if events[i].MutationTsNs != events[j].MutationTsNs {
-			return events[i].MutationTsNs < events[j].MutationTsNs
+		if events[i].DeliveryTsNs != events[j].DeliveryTsNs {
+			return events[i].DeliveryTsNs < events[j].DeliveryTsNs
 		}
-		return events[i].DeliveryTsNs < events[j].DeliveryTsNs
+		return events[i].MutationTsNs < events[j].MutationTsNs
 	})
 	states := make(map[string]*pitrPathState)
 	for _, event := range events {
@@ -400,6 +404,13 @@ func buildPitrPlan(scope string, at, through time.Time, history *treewalk.Recove
 			}
 		}
 		planned = append(planned, item)
+	}
+	if scope == "/" {
+		// fs.pitr.apply needs a destination outside the scope, and no path is.
+		blockers = append(blockers, pitrPlanBlocker{
+			Path:   scope,
+			Reason: "a side copy needs a destination outside the scope; plan a subtree instead of /",
+		})
 	}
 
 	doc := &pitrPlanDocument{

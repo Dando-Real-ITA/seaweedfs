@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -580,6 +583,43 @@ func TestRestoreRecoveryEntryCleansUploadsAfterDestinationConflict(t *testing.T)
 	}
 	if len(fixture.cleanupUploads) != 1 {
 		t.Fatalf("cleanup removed %d uploads, want the unreferenced upload", len(fixture.cleanupUploads))
+	}
+}
+
+// A create that may still commit after the lookup finds the destination empty
+// must keep its uploads; only a rejected create can release them.
+func TestRestoreRecoveryEntryKeepsUploadsWhenCommitOutcomeIsUnknown(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		createErr error
+		cleaned   bool
+	}{
+		{"transport", fmt.Errorf("CreateEntry: %w", status.Error(codes.Unavailable, "transport is closing")), false},
+		{"timeout", fmt.Errorf("CreateEntry: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")), false},
+		{"canceled", fmt.Errorf("CreateEntry: %w", context.Canceled), false},
+		{"server internal", fmt.Errorf("CreateEntry: %w", status.Error(codes.Internal, "stream reset")), false},
+		{"invalid argument", fmt.Errorf("CreateEntry: %w", status.Error(codes.InvalidArgument, "chunk auth")), true},
+		{"filer verdict", fmt.Errorf("CreateEntry /recovery/file: %w", filer_pb.ErrReadOnly), true},
+		{"response error", fmt.Errorf("CreateEntry: %w", errors.New("filer refused")), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newRecoveryRestoreTestFixture()
+			oldID := needle.NewFileId(7, 42, 0x10203040).String()
+			content := []byte("hello")
+			fixture.payloads[oldID] = recoveryRestoreTestPayload{data: content}
+			fixture.createErr = test.createErr
+			entry := recoveryTestEntry([]*filer_pb.FileChunk{recoveryTestChunk(oldID, uint64(len(content)), 0, etagOf(content), false)}, uint64(len(content)))
+
+			_, err := restoreRecoveryEntry(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				EventNotification: &filer_pb.EventNotification{OldEntry: entry},
+			}, "/data/old-name", "/recovery/file", fixture.ops())
+			if !errors.Is(err, test.createErr) {
+				t.Fatalf("error = %v, want it to wrap %v", err, test.createErr)
+			}
+			if cleaned := len(fixture.cleanupUploads) == 1; cleaned != test.cleaned {
+				t.Fatalf("cleanup removed %d uploads, want cleaned=%v", len(fixture.cleanupUploads), test.cleaned)
+			}
+		})
 	}
 }
 

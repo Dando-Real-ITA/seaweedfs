@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -394,54 +395,93 @@ func (c *commandFsVerify) uploadRestoredBytesWithAuthAvoidFlags(ctx context.Cont
 	if err != nil {
 		return "", "", fmt.Errorf("assign volume: %w", err)
 	}
-	uploader, err := operation.NewUploader()
-	if err != nil {
-		return "", "", err
-	}
-	url := fmt.Sprintf("http://%s/%s", c.env.AdjustedUrl(assign.Location), assign.FileId)
-	if volumeManifest || !gzipped {
-		parsed, err := neturl.Parse(url)
-		if err != nil {
-			return "", "", fmt.Errorf("parse assigned volume URL: %w", err)
-		}
-		query := parsed.Query()
-		if volumeManifest {
-			query.Set("cm", "true")
-		}
-		if !gzipped {
-			// The volume server otherwise may auto-compress this plain payload by MIME type.
-			query.Set("type", "replicate")
-		}
-		parsed.RawQuery = query.Encode()
-		url = parsed.String()
-	}
-	option := &operation.UploadOption{
-		UploadUrl:         url,
-		MimeType:          mimeType,
-		IsInputCompressed: gzipped,
-		Jwt:               volumeWriteJwt(assign.Auth, assign.FileId),
-	}
-	if !gzipped {
-		// keeps the uploader from compressing; the checksum it computes
-		// on its regular path is supplied here
-		option.IsReplication = true
-		option.ContentCrc32c = needle.ContentCrc32c(data)
-	}
-	result, err := uploader.UploadData(ctx, data, option)
-	if err == nil && result.Error != "" {
-		err = errors.New(result.Error)
-	}
+	locations, err := restoredHolders(assign)
 	if err == nil {
-		err = readBackRestoredContext(ctx, url, assign.FileId, data, gzipped, volumeManifest)
-	}
-	if err == nil && volumeManifest {
-		err = verifyRestoredVolumeManifestFlag(ctx, url, assign.FileId)
+		holders := make([]string, len(locations))
+		for i, location := range locations {
+			holders[i] = c.env.AdjustedUrl(location)
+		}
+		err = writeRestoredToHolders(ctx, holders, assign, data, gzipped, mimeType, volumeManifest)
 	}
 	if err != nil {
 		deleteOrphanedNeedles(c.env, target.path, []orphanedNeedle{newOrphanedNeedle(assign.FileId)}, true)
 		return "", "", fmt.Errorf("upload %s: %w", assign.FileId, err)
 	}
 	return assign.FileId, assign.Auth, nil
+}
+
+// restoredHolders lists every server holding a copy of the assigned volume.
+// An assignment that names fewer holders than its replication keeps copies is
+// refused, as writing only those would leave the restored needle
+// under-replicated.
+func restoredHolders(assign *filer_pb.AssignVolumeResponse) ([]*filer_pb.Location, error) {
+	holders := []*filer_pb.Location{assign.Location}
+	for _, replica := range assign.Replicas {
+		if replica.GetUrl() != "" && !slices.ContainsFunc(holders, func(h *filer_pb.Location) bool { return h.Url == replica.Url }) {
+			holders = append(holders, replica)
+		}
+	}
+	if assign.Replication == "" {
+		return holders, nil
+	}
+	placement, err := super_block.NewReplicaPlacementFromString(assign.Replication)
+	if err != nil {
+		return nil, fmt.Errorf("parse assigned replication %q: %w", assign.Replication, err)
+	}
+	if copies := placement.GetCopyCount(); len(holders) < copies {
+		return nil, fmt.Errorf("assignment names %d holders, replication %s keeps %d copies", len(holders), assign.Replication, copies)
+	}
+	return holders, nil
+}
+
+// writeRestoredToHolders writes the needle to each holder itself and reads it
+// back from each: type=replicate keeps a volume server from re-deriving the
+// payload's compression and mime, but also from forwarding to its replicas.
+// The caller deletes the needle from every holder when this fails.
+func writeRestoredToHolders(ctx context.Context, holders []string, assign *filer_pb.AssignVolumeResponse, data []byte, gzipped bool, mimeType string, volumeManifest bool) error {
+	uploader, err := operation.NewUploader()
+	if err != nil {
+		return err
+	}
+	for _, holder := range holders {
+		readURL := fmt.Sprintf("http://%s/%s", holder, assign.FileId)
+		query := neturl.Values{}
+		query.Set("type", "replicate")
+		query.Set(operation.ReplicateSourceParam, operation.ReplicateSourceClient)
+		if volumeManifest {
+			query.Set("cm", "true")
+			readURL += "?cm=true"
+		}
+		if assign.Fsync {
+			query.Set("fsync", "true")
+		}
+		option := &operation.UploadOption{
+			UploadUrl:         fmt.Sprintf("http://%s/%s?%s", holder, assign.FileId, query.Encode()),
+			MimeType:          mimeType,
+			IsInputCompressed: gzipped,
+			Jwt:               volumeWriteJwt(assign.Auth, assign.FileId),
+		}
+		if !gzipped {
+			// keeps the uploader from compressing; the checksum it computes
+			// on its regular path is supplied here
+			option.IsReplication = true
+			option.ContentCrc32c = needle.ContentCrc32c(data)
+		}
+		result, err := uploader.UploadData(ctx, data, option)
+		if err == nil && result.Error != "" {
+			err = errors.New(result.Error)
+		}
+		if err == nil {
+			err = readBackRestoredContext(ctx, readURL, assign.FileId, data, gzipped, volumeManifest)
+		}
+		if err == nil && volumeManifest {
+			err = verifyRestoredVolumeManifestFlag(ctx, readURL, assign.FileId)
+		}
+		if err != nil {
+			return fmt.Errorf("holder %s: %w", holder, err)
+		}
+	}
+	return nil
 }
 
 // shadowedAssignAttempts bounds how often an assignment on a shadowed volume

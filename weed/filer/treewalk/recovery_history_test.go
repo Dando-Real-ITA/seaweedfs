@@ -49,6 +49,50 @@ func TestReadRecoveryHistorySeparatesMutationAndDeliveryTimeAndTracksRenameSides
 	}
 }
 
+func TestReadRecoveryHistoryKeepsOverwriteRenameTogether(t *testing.T) {
+	f := treewalktest.NewFiler()
+	now := time.Now()
+	f.DeletionRetentionNs = int64(72 * time.Hour)
+	f.RecoveryHistoryStartNs = now.Add(-time.Hour).UnixNano()
+	f.Skew = -time.Second
+	f.Put(util.FullPath(filer.SystemLogDir+"/"+now.Format("2006-01-02")+"/"+now.Format("15-04")+".00000001"), 1, 0)
+	f.Put("/data/target", 10, 0)
+	f.Put("/data/source", 20, 0)
+	f.Skew = 0
+	f.Rename("/data/source", "/data/target")
+	// The filer logs the replaced target's delete first and the rename after
+	// it, but stamps the rename's mutation before the delete's.
+	deleteTsNs := f.LastTs()
+	renameTsNs := deleteTsNs - int64(time.Millisecond)
+	f.SetMutationTsNs(1, deleteTsNs)
+	f.SetMutationTsNs(0, renameTsNs)
+	between := renameTsNs + int64(time.Microsecond)
+	client := treewalktest.Serve(t, f)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	result, err := ReadRecoveryHistory(ctx, client, "recovery-test", "/data", between, f.LastTs(), 100)
+	if err != nil {
+		t.Fatalf("read history after the rename's stamp: %v", err)
+	}
+	if len(result.Events) != 0 {
+		t.Fatalf("history after the rename's stamp = %+v, want the rename and its replaced delete both before it", result.Events)
+	}
+
+	result, err = ReadRecoveryHistory(ctx, client, "recovery-test", "/data", renameTsNs-1, between, 100)
+	if err != nil {
+		t.Fatalf("read history through the rename's stamp: %v", err)
+	}
+	if len(result.Events) != 2 {
+		t.Fatalf("history through the rename's stamp = %d events, want the rename and its replaced delete", len(result.Events))
+	}
+	for _, event := range result.Events {
+		if event.TargetPath != "/data/target" {
+			t.Fatalf("history event targets %q, want /data/target", event.TargetPath)
+		}
+	}
+}
+
 func TestReadRecoveryHistoryRequiresProvableCoverage(t *testing.T) {
 	t.Run("activation unknown", func(t *testing.T) {
 		f := treewalktest.NewFiler()

@@ -102,6 +102,19 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 					})
 					continue
 				}
+				// Only this read has the payload: without a cookie check the
+				// EC delete reads the needle itself, as before, and does not
+				// look for a manifest.
+				if n.IsChunkedManifest() {
+					if manifest, err = vs.deleteNeedleManifestChildren(ctx, fid, n, req.Fsync); err != nil {
+						resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+							FileId: fid,
+							Status: http.StatusInternalServerError,
+							Error:  err.Error(),
+						})
+						continue
+					}
+				}
 			}
 		} else {
 			requestedCookie := n.Cookie
@@ -129,16 +142,7 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 					n.Cookie = fidCookie
 				}
 				if n.IsChunkedManifest() {
-					manifest, err = operation.LoadChunkManifest(n.Data, n.IsCompressed())
-					if err != nil {
-						resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-							FileId: fid,
-							Status: http.StatusInternalServerError,
-							Error:  err.Error(),
-						})
-						continue
-					}
-					if err = vs.deleteChunkManifestChildren(ctx, fid, manifest, req.Fsync); err != nil {
+					if manifest, err = vs.deleteNeedleManifestChildren(ctx, fid, n, req.Fsync); err != nil {
 						resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 							FileId: fid,
 							Status: http.StatusInternalServerError,
@@ -192,6 +196,9 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 					Error:  err.Error()},
 				)
 			} else {
+				if manifest != nil {
+					size = manifest.Size
+				}
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
 					Status: http.StatusAccepted,
@@ -203,6 +210,16 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 
 	return resp, nil
 
+}
+
+// deleteNeedleManifestChildren loads the chunk manifest n holds and deletes
+// its children, so the manifest is tombstoned only once they are gone.
+func (vs *VolumeServer) deleteNeedleManifestChildren(ctx context.Context, fileID string, n *needle.Needle, fsync bool) (*operation.ChunkManifest, error) {
+	manifest, err := operation.LoadChunkManifest(n.Data, n.IsCompressed())
+	if err != nil {
+		return nil, err
+	}
+	return manifest, vs.deleteChunkManifestChildren(ctx, fileID, manifest, fsync)
 }
 
 func (vs *VolumeServer) deleteChunkManifestChildren(ctx context.Context, fileID string, manifest *operation.ChunkManifest, fsync bool) error {
@@ -228,7 +245,15 @@ func (vs *VolumeServer) deleteChunkManifestChildren(ctx context.Context, fileID 
 		return nil
 	}
 
-	deleteCtx := metadata.AppendToOutgoingContext(ctx, volumeManifestDeleteStackKey, fileID)
+	// The handler's context carries the caller's stack as incoming metadata
+	// only; forward all of it, or a cycle longer than one manifest is never
+	// seen and the depth limit never reached.
+	forwarded := make([]string, 0, 2*(len(stack)+1))
+	for _, ancestor := range stack {
+		forwarded = append(forwarded, volumeManifestDeleteStackKey, ancestor)
+	}
+	forwarded = append(forwarded, volumeManifestDeleteStackKey, fileID)
+	deleteCtx := metadata.AppendToOutgoingContext(ctx, forwarded...)
 	lookup := func(volumeIDs []string) (map[string]*operation.LookupResult, error) {
 		return operation.LookupVolumeIdsWithContext(deleteCtx, vs.GetMaster, vs.grpcDialOption, volumeIDs)
 	}
