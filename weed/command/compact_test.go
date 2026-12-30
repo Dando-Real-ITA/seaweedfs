@@ -5,6 +5,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
@@ -14,13 +15,51 @@ import (
 )
 
 func runCompactOnFixTestVolume(t *testing.T, dir, method string) {
+	runCompactOnFixTestVolumeWithRetention(t, dir, method, 0)
+}
+
+func runCompactOnFixTestVolumeWithRetention(t *testing.T, dir, method string, retention time.Duration) {
 	t.Helper()
-	savedDir, savedCollection, savedId, savedMethod, savedStatus := *compactVolumePath, *compactVolumeCollection, *compactVolumeId, *compactMethod, commandExitStatus
+	savedDir, savedCollection, savedId, savedMethod, savedRetention, savedStatus := *compactVolumePath, *compactVolumeCollection, *compactVolumeId, *compactMethod, *compactDeletionRetention, commandExitStatus
 	t.Cleanup(func() {
-		*compactVolumePath, *compactVolumeCollection, *compactVolumeId, *compactMethod, commandExitStatus = savedDir, savedCollection, savedId, savedMethod, savedStatus
+		*compactVolumePath, *compactVolumeCollection, *compactVolumeId, *compactMethod, *compactDeletionRetention, commandExitStatus = savedDir, savedCollection, savedId, savedMethod, savedRetention, savedStatus
 	})
-	*compactVolumePath, *compactVolumeCollection, *compactVolumeId, *compactMethod, commandExitStatus = dir, "fix", 7, method, 0
+	*compactVolumePath, *compactVolumeCollection, *compactVolumeId, *compactMethod, *compactDeletionRetention, commandExitStatus = dir, "fix", 7, method, retention, 0
 	runCompact(cmdCompact, nil)
+}
+
+func TestCompactDataMethodRefusesConfiguredRetention(t *testing.T) {
+	dir := t.TempDir()
+	base, _ := writeFixTestVolume(t, dir, 5, needle.Version3)
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+
+	runCompactOnFixTestVolumeWithRetention(t, dir, "data", time.Hour)
+
+	if CommandExitStatus() == 0 {
+		t.Fatal("data compaction succeeded with deletion retention configured")
+	}
+	for _, ext := range []string{".cpd", ".cpx"} {
+		if _, err := os.Stat(base + ext); !os.IsNotExist(err) {
+			t.Errorf("%s unexpectedly exists: %v", base+ext, err)
+		}
+	}
+}
+
+func TestCompactRetentionRefusesUnsupportedNeedleVersion(t *testing.T) {
+	dir := t.TempDir()
+	base, _ := writeFixTestVolume(t, dir, 5, needle.Version2)
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+
+	runCompactOnFixTestVolumeWithRetention(t, dir, "index", time.Hour)
+
+	if CommandExitStatus() == 0 {
+		t.Fatal("retention-aware compaction succeeded for a volume without deletion timestamps")
+	}
+	for _, ext := range []string{".cpd", ".cpx"} {
+		if _, err := os.Stat(base + ext); !os.IsNotExist(err) {
+			t.Errorf("%s unexpectedly exists: %v", base+ext, err)
+		}
+	}
 }
 
 // compactedKeys returns the keys in the .cpx, and those whose .cpd record

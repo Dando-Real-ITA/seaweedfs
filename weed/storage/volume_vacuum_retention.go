@@ -76,6 +76,12 @@ func (v *Volume) deletionRetentionUnsupported() string {
 	return ""
 }
 
+// DeletionRetentionUnsupported reports why a volume cannot retain deleted
+// needles during index compaction, or returns an empty string when supported.
+func (v *Volume) DeletionRetentionUnsupported() string {
+	return v.deletionRetentionUnsupported()
+}
+
 // retainedDeletions returns the deleted bytes, and their needle count, that a
 // compaction keeping the deletions made since cutoff leaves in place.
 func (v *Volume) retainedDeletions(cutoff time.Time) (bytes, count uint64) {

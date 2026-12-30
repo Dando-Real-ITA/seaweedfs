@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,20 @@ func TestIndexCompactionRetainsDeletedNeedles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			testIndexCompactionRetainsDeletedNeedles(t, kind)
 		})
+	}
+}
+
+func TestCompactByVolumeDataRefusesRetention(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	err = v.CompactByVolumeData(&CompactOptions{RetainDeletedSince: time.Now().Add(-time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "does not support deletion retention") {
+		t.Fatalf("CompactByVolumeData error = %v, want explicit retention refusal", err)
 	}
 }
 
@@ -130,7 +145,7 @@ func testIndexCompactionRetainsDeletedNeedles(t *testing.T, kind NeedleMapKind) 
 	}
 	compact := func(cutoff time.Time) {
 		t.Helper()
-		if err := v.CompactByIndex(&CompactOptions{retainDeletedSince: cutoff}); err != nil {
+		if err := v.CompactByIndex(&CompactOptions{RetainDeletedSince: cutoff}); err != nil {
 			t.Fatal(err)
 		}
 	}

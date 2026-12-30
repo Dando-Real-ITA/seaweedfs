@@ -179,6 +179,10 @@ type CompactOptions struct {
 	MaxBytesPerSecond int64
 	ProgressCallback  ProgressFunc
 
+	// RetainDeletedSince preserves deleted v3 needles whose deletion timestamp
+	// is at or after this cutoff when compacting by index.
+	RetainDeletedSince time.Time
+
 	retainDeletedSince time.Time
 
 	// internal state settings
@@ -196,10 +200,8 @@ func (v *Volume) CompactByVolumeData(opts *CompactOptions) error {
 		// default settings
 		opts = &CompactOptions{}
 	}
-	if !opts.retainDeletedSince.IsZero() {
-		glog.Warningf("volume %d: compacting by volume data without deletion retention", v.Id)
-		stats.VolumeServerVacuumingRetentionCounter.WithLabelValues(v.Collection, "unsupported").Inc()
-		opts.retainDeletedSince = time.Time{}
+	if !opts.retentionCutoff().IsZero() {
+		return fmt.Errorf("volume %d: compacting by volume data does not support deletion retention; use index compaction", v.Id)
 	}
 
 	if v.MemoryMapMaxSizeMb != 0 { //it makes no sense to compact in memory
@@ -265,7 +267,8 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 
 	v.lastCompactRetention = nil
 	retainedIndexSize, unsupported := int64(0), ""
-	if !opts.retainDeletedSince.IsZero() {
+	retainDeletedSince := opts.retentionCutoff()
+	if !retainDeletedSince.IsZero() {
 		if unsupported = v.deletionRetentionUnsupported(); unsupported == "" {
 			// A batch may roll back its index writes if its fsync fails.
 			v.dataFileSyncLock.Lock()
@@ -283,12 +286,13 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 			stats.VolumeServerVacuumingRetentionCounter.WithLabelValues(v.Collection, "unsupported").Inc()
 		}
 	}
-	if opts.retainDeletedSince.IsZero() || unsupported != "" {
+	if retainDeletedSince.IsZero() || unsupported != "" {
 		v.lastCompactIndexOffset = v.IndexFileSize()
 	} else {
-		v.lastCompactRetention = &vacuumRetention{cutoff: opts.retainDeletedSince}
+		v.lastCompactRetention = &vacuumRetention{cutoff: retainDeletedSince}
 		v.lastCompactIndexOffset = uint64(retainedIndexSize)
 	}
+
 	v.lastCompactRevision = v.SuperBlock.CompactionRevision
 	glog.V(3).Infof("creating copies for volume %d ...", v.Id)
 	if v.DataBackend == nil {
@@ -316,6 +320,13 @@ func (v *Volume) CompactByIndex(opts *CompactOptions) error {
 		v.lastCompactRetention.ready = err == nil
 	}
 	return err
+}
+
+func (opts *CompactOptions) retentionCutoff() time.Time {
+	if !opts.RetainDeletedSince.IsZero() {
+		return opts.RetainDeletedSince
+	}
+	return opts.retainDeletedSince
 }
 
 func (v *Volume) CommitCompact() error {
