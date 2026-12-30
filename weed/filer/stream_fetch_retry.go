@@ -326,7 +326,7 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		for _, r := range f.requests {
-			if !r.finished && !util_http.IsUnanswering(r.url) {
+			if !r.finished && !r.dropped && !util_http.IsUnanswering(r.url) {
 				return false
 			}
 		}
