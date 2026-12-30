@@ -5,8 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"mime"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,8 +17,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
-	"github.com/gabriel-vasile/mimetype"
-
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -28,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/contenttype"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 )
 
@@ -580,61 +577,13 @@ func manifestizeCopyChunks(save filer.SaveDataAsChunkFunctionType, deleteChunks 
 	return manifested, nil
 }
 
-// detectMimeType goes by the file name, as the filer does for a file stored
-// without a type, and looks at the content when the name says nothing.
 func detectMimeType(f *os.File) string {
-	if byName := mime.TypeByExtension(filepath.Ext(f.Name())); byName != "" && byName != "application/octet-stream" {
-		return byName
-	}
-	head := make([]byte, 512)
-	f.Seek(0, io.SeekStart)
-	n, err := f.Read(head)
-	if err == io.EOF {
-		return ""
-	}
+	mimeType, err := contenttype.DetectReader(f.Name(), f)
 	if err != nil {
 		fmt.Printf("read head of %v: %v\n", f.Name(), err)
 		return ""
 	}
-	f.Seek(0, io.SeekStart)
-	mimeType := detectMimeTypeFromHead(filepath.Base(f.Name()), head[:n])
-	if mimeType == "application/octet-stream" {
-		// unknown content: the filer picks the type
-		return ""
-	}
 	return mimeType
-}
-
-func detectMimeTypeFromHead(filename string, data []byte) string {
-	libraryType := strings.TrimSpace(mimetype.Detect(data).String())
-	if !isWeakMimeType(libraryType) {
-		return libraryType
-	}
-
-	stdlibType := strings.TrimSpace(http.DetectContentType(data))
-	if !isWeakMimeType(stdlibType) {
-		return stdlibType
-	}
-
-	if extensionType := mime.TypeByExtension(strings.ToLower(filepath.Ext(filename))); extensionType != "" {
-		return extensionType
-	}
-	if stdlibType != "" {
-		return stdlibType
-	}
-	return libraryType
-}
-
-func isWeakMimeType(value string) bool {
-	if value == "" {
-		return true
-	}
-	mediaType, _, err := mime.ParseMediaType(value)
-	if err == nil {
-		value = mediaType
-	}
-	value = strings.ToLower(strings.TrimSpace(value))
-	return value == "application/octet-stream" || value == "text/plain"
 }
 
 func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, filePath string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {

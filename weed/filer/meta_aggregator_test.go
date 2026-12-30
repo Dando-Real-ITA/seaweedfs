@@ -14,6 +14,17 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
+func listenAbove(t *testing.T, minPort int) net.Listener {
+	t.Helper()
+	for port := minPort + 20000; port < 65536; port += 97 {
+		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			return ln
+		}
+	}
+	t.Fatalf("no free port above %d", minPort)
+	return nil
+}
+
 func TestOnPeerUpdateRepeatedAdd(t *testing.T) {
 	peer := pb.ServerAddress("127.0.0.1:1")
 	ma := NewMetaAggregator(nil, pb.ServerAddress("127.0.0.1:2"), nil)
@@ -50,11 +61,9 @@ func TestPeerSubscribeLoopNotesUnreachablePeer(t *testing.T) {
 	// the gRPC dial fail fast and portably: a closed port behaves differently
 	// per OS (Linux sends RST at once, some stacks drop the SYN and make the
 	// dial wait out grpc's 20s connect timeout), which this test must not rely
-	// on. The filer HTTP address is the gRPC port minus 10000.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// on. The filer HTTP address is the gRPC port minus 10000, so the port
+	// must be above 10000 even where the ephemeral range starts lower.
+	ln := listenAbove(t, 10000)
 	defer ln.Close()
 	go func() {
 		for {
@@ -70,7 +79,7 @@ func TestPeerSubscribeLoopNotesUnreachablePeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	grpcPort, err := strconv.Atoi(portStr)
-	if err != nil || grpcPort <= 10000 {
+	if err != nil {
 		t.Fatalf("unexpected listener port %q", portStr)
 	}
 	peer := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d", grpcPort-10000))

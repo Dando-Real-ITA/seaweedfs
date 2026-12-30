@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/contenttype"
 )
 
 // isAppendWrite honors current F_SETFL flags; adapters without flags use the open.
@@ -173,7 +174,7 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	written = uint32(len(data))
 
 	if offset == 0 {
-		fh.contentType = detectMountMimeType(entry.Name, data)
+		fh.contentType = contenttype.Detect(entry.Name, data)
 	}
 
 	fh.dirtyMetadata.Store(true)

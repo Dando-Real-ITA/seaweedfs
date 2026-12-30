@@ -788,6 +788,8 @@ func TestDetectMimeType(t *testing.T) {
 		{"app.js", "console.log(1)", mime.TypeByExtension(".js")},
 		{"logo.SVG", "<svg xmlns='http://www.w3.org/2000/svg'/>", mime.TypeByExtension(".svg")},
 		{"empty.json", "", mime.TypeByExtension(".json")},
+		// the content wins over a name that says otherwise
+		{"picture.txt", "\x89PNG\r\n\x1a\n", "image/png"},
 		// no help from the name: go by the content
 		{"notes", "plain words", "text/plain; charset=utf-8"},
 		{"picture", "\x89PNG\r\n\x1a\n", "image/png"},

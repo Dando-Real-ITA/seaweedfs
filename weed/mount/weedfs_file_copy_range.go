@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/contenttype"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	request_id "github.com/seaweedfs/seaweedfs/weed/util/request_id"
 )
@@ -219,11 +220,10 @@ copying:
 
 		offsetOut := int64(in.OffOut) + totalCopied
 
-		// Detect mime type only during the beginning of our stream, since
-		// DetectContentType is expecting some of the first 512 bytes of the
-		// file. See [http.DetectContentType] for details.
+		// Detect the mime type only at the beginning of the stream, where
+		// content sniffing looks.
 		if offsetOut <= 512 {
-			fhOut.contentType = http.DetectContentType(buff[:numBytesRead])
+			fhOut.contentType = contenttype.Detect(fhOut.entry.Name, buff[:numBytesRead])
 		}
 
 		// Perform the write
