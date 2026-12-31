@@ -280,7 +280,14 @@ func retryFetchWithFreshLocations(ctx context.Context, invalidator CacheInvalida
 }
 
 func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, jwtFunc VolumeServerJwtFunction, chunks []*filer_pb.FileChunk, offset int64, size int64, downloadMaxBytesPs int64) (DoStreamContent, error) {
-	glog.V(4).InfofCtx(ctx, "prepare to stream content for chunks: %d", len(chunks))
+	return PrepareStreamContentWithPrefetch(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs, 1)
+}
+
+// PrepareStreamContentWithPrefetch is PrepareStreamContentWithThrottler with
+// up to prefetchAhead chunk views read at once, each streaming through a pipe
+// (see chunkPrefetcher); 0 or 1 reads them one after another.
+func PrepareStreamContentWithPrefetch(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, jwtFunc VolumeServerJwtFunction, chunks []*filer_pb.FileChunk, offset int64, size int64, downloadMaxBytesPs int64, prefetchAhead int) (DoStreamContent, error) {
+	glog.V(4).InfofCtx(ctx, "prepare to stream content with prefetch=%d for chunks: %d", prefetchAhead, len(chunks))
 	visibles, err := NonOverlappingVisibleIntervals(ctx, masterClient.GetLookupFileIdFunction(), chunks, offset, offset+size)
 	if err != nil {
 		return nil, err
@@ -326,9 +333,18 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 		fileId2Url[chunkView.FileId] = urlStrings
 	}
 
+	invalidator, _ := masterClient.(CacheInvalidator)
+	fetch := func(cv *ChunkView) func(ctx context.Context, w io.Writer) (int64, error) {
+		fileId, urls := cv.FileId, fileId2Url[cv.FileId]
+		return func(ctx context.Context, w io.Writer) (int64, error) {
+			return fetchChunkDataWithRetry(ctx, w, urls, func() string { return jwtFunc(fileId) }, cv.CipherKey, cv.IsGzipped, cv.IsFullChunk(), cv.OffsetInChunk, int(cv.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), fileId))
+		}
+	}
 	return func(writer io.Writer) error {
 		downloadThrottler := util.NewWriteThrottler(downloadMaxBytesPs)
 		remaining := size
+		prefetcher := newChunkPrefetcher(ctx, prefetchAhead, fetch, nil)
+		defer prefetcher.close()
 		for x := chunkViews.Front(); x != nil; x = x.Next {
 			chunkView := x.Value
 			if offset < chunkView.ViewOffset {
@@ -341,11 +357,9 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 				}
 				offset = chunkView.ViewOffset
 			}
-			urlStrings := fileId2Url[chunkView.FileId]
 			start := time.Now()
-			fileId := chunkView.FileId
-			invalidator, _ := masterClient.(CacheInvalidator)
-			_, err := fetchChunkDataWithRetry(ctx, writer, urlStrings, func() string { return jwtFunc(fileId) }, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
+			prefetcher.advance(x)
+			_, err := prefetcher.write(ctx, writer, chunkView, fetch)
 
 			if err != nil && ctx.Err() != nil {
 				return ctx.Err()
@@ -374,12 +388,14 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 }
 
 // PrepareStreamContentWithCache streams retained chunks from the download cache
-// and reads cache misses directly from the volume servers.
+// and reads cache misses directly from the volume servers. Without a cache,
+// and for chunks the cache cannot hold, StreamPrefetchAhead views are read at
+// once.
 func PrepareStreamContentWithCache(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, jwtFunc VolumeServerJwtFunction, chunks []*filer_pb.FileChunk, offset int64, size int64, downloadMaxBytesPs int64, caches ...*DownloadCache) (DoStreamContent, error) {
 	if len(caches) > 0 && caches[0] != nil {
 		return prepareCachedStreamContent(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs, caches[0], nil)
 	}
-	return PrepareStreamContentWithThrottler(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs)
+	return PrepareStreamContentWithPrefetch(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs, StreamPrefetchAhead)
 }
 
 // PrepareStreamContentWithCacheSnapshot records preparation-time cache availability

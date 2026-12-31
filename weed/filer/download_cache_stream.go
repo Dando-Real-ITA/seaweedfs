@@ -144,6 +144,21 @@ func (c *DownloadCache) copyCached(ctx context.Context, writer io.Writer, cv *Ch
 func streamChunksCached(ctx context.Context, writer io.Writer, chunkViews *IntervalList[*ChunkView], fileId2Url map[string][]string, source ChunkSource, offset int64, size int64, downloadMaxBytesPs int64, cache *DownloadCache) error {
 	throttler := util.NewWriteThrottler(downloadMaxBytesPs)
 	remaining := size
+	fetch := func(cv *ChunkView) func(ctx context.Context, w io.Writer) (int64, error) {
+		urls := fileId2Url[cv.FileId]
+		return func(ctx context.Context, w io.Writer) (int64, error) {
+			return fetchChunkDataWithRetry(ctx, w, urls, source.jwtFor(urls, cv.FileId),
+				cv.CipherKey, cv.IsGzipped, cv.IsFullChunk(), cv.OffsetInChunk, int(cv.ViewSize),
+				refreshUrls(ctx, source.Invalidator, source.LookupFn, cv.FileId))
+		}
+	}
+	// Chunks the cache cannot hold are read early like without a cache; the
+	// others are prefetched by fills.
+	prefetcher := newChunkPrefetcher(ctx, StreamPrefetchAhead, fetch, func(cv *ChunkView) bool {
+		return !cache.canFill(cv) && len(fileId2Url[cv.FileId]) != 0 &&
+			!(cache.cacheable(cv) && cache.Cache.HasChunk(cv.FileId, int64(cv.ChunkSize)))
+	})
+	defer prefetcher.close()
 
 	for x := chunkViews.Front(); x != nil; x = x.Next {
 		cv := x.Value
@@ -159,9 +174,14 @@ func streamChunksCached(ctx context.Context, writer io.Writer, chunkViews *Inter
 			cache.prefetch(x.Next, cache.PrefetchCount, fileId2Url, source)
 		}
 
+		prefetcher.advance(x)
 		start := time.Now()
-		hit, err := cache.copyCached(ctx, writer, cv)
-		if err == nil && !hit {
+		var hit bool
+		var err error
+		if !prefetcher.started(cv) {
+			hit, err = cache.copyCached(ctx, writer, cv)
+		}
+		if err == nil && !hit && !prefetcher.started(cv) {
 			// look again even without a pending fill: one may have just ended
 			cache.awaitFill(ctx, cv, fileId2Url[cv.FileId], source, false, cache.fillWait())
 			hit, err = cache.copyCached(ctx, writer, cv)
@@ -184,9 +204,7 @@ func streamChunksCached(ctx context.Context, writer io.Writer, chunkViews *Inter
 			if !cv.IsFullChunk() {
 				cache.TryFillAsync(cv, urls, source)
 			}
-			n, err = fetchChunkDataWithRetry(ctx, writer, urls, source.jwtFor(urls, cv.FileId),
-				cv.CipherKey, cv.IsGzipped, cv.IsFullChunk(), cv.OffsetInChunk, int(cv.ViewSize),
-				refreshUrls(ctx, source.Invalidator, source.LookupFn, cv.FileId))
+			n, err = prefetcher.write(ctx, writer, cv, fetch)
 			if cv.IsFullChunk() && err == nil && n == int64(cv.ViewSize) {
 				cache.TryFillAsync(cv, urls, source)
 			}
