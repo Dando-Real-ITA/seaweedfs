@@ -874,7 +874,7 @@ func TestRetriedStreamFetchChunkDataReportsWriteError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	written, err := retriedStreamFetchChunkData(context.Background(), &failOnWrite{}, []string{srv.URL + "/5,abc"}, "", nil, false, true, 0, 0, nil)
+	written, err := retriedStreamFetchChunkData(context.Background(), &failOnWrite{}, []string{srv.URL + "/5,abc"}, func() string { return "" }, nil, false, true, 0, 0, nil)
 	assert.Error(t, err)
 	assert.Zero(t, written)
 }

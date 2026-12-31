@@ -128,6 +128,10 @@ const (
 	IfModifiedSince   = "If-Modified-Since"
 	IfUnmodifiedSince = "If-Unmodified-Since"
 
+	// S3 conditional delete headers, besides If-Match
+	AmzIfMatchLastModifiedTime = "X-Amz-If-Match-Last-Modified-Time"
+	AmzIfMatchSize             = "X-Amz-If-Match-Size"
+
 	// S3 conditional copy headers
 	AmzCopySourceIfMatch           = "X-Amz-Copy-Source-If-Match"
 	AmzCopySourceIfNoneMatch       = "X-Amz-Copy-Source-If-None-Match"
@@ -481,6 +485,11 @@ func GetIdentityNameFromContext(r *http.Request) string {
 	}
 	return ""
 }
+
+// SessionOwnersClaim is the claim of an identity that has the ARNs of the role or the
+// user whose session it is. The server sets it from the verified session, whatever the
+// attributes of a token say.
+const SessionOwnersClaim = "seaweed:session-owners"
 
 // SetPrincipalArnInContext stores the authenticated principal ARN in the request
 // context. For an STS session the identity name is an opaque session subject, so

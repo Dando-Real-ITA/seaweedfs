@@ -236,6 +236,8 @@ func (t vacuumTombstone) copy(src, dst backend.BackendStorageFile, index io.Writ
 		glog.Warningf("vacuum: dropping unreadable deleted needle %s: %v", t.payload.Key, err)
 		return 0, retentionDropped, deletedAtNs, nil
 	}
+	// The checksum does not cover the header: the record keeps the id the index has.
+	NeedleIdToBytes(payload[CookieSize:CookieSize+NeedleIdSize], t.payload.Key)
 	newPayloadAt, _, err := dst.GetStat()
 	if err != nil {
 		return 0, outcome, deletedAtNs, fmt.Errorf("stat compacted data file: %w", err)
