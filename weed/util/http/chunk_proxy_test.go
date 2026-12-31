@@ -1,11 +1,26 @@
 package http
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+// useSecurityToml points the process-wide configuration at a new
+// security.toml holding contents. A new directory takes effect at once.
+func useSecurityToml(t *testing.T, contents string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "security.toml"), []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved := util.ConfigurationFileDirectory
+	util.ConfigurationFileDirectory = util.DirectoryValueType(dir)
+	t.Cleanup(func() { util.ConfigurationFileDirectory = saved })
+}
 
 func TestIsProxyChunkUrl(t *testing.T) {
 	for _, tc := range []struct {
@@ -31,9 +46,7 @@ func TestJwtForFilerServer(t *testing.T) {
 		writeKey = "filer-write-key"
 		readKey  = "filer-read-key"
 	)
-	v := util.GetViper()
-	v.Set("jwt.filer_signing.key", writeKey)
-	v.Set("jwt.filer_signing.read.key", readKey)
+	useSecurityToml(t, "[jwt.filer_signing]\nkey = \""+writeKey+"\"\n[jwt.filer_signing.read]\nkey = \""+readKey+"\"\n")
 
 	for _, tc := range []struct {
 		name     string
@@ -61,14 +74,36 @@ func TestJwtForFilerServer(t *testing.T) {
 }
 
 func TestJwtForFilerServerWithoutKeys(t *testing.T) {
-	loadFilerJwtConfigOnce.Do(func() {})
-	write, read := filerSigningKey, filerReadSigningKey
-	t.Cleanup(func() { filerSigningKey, filerReadSigningKey = write, read })
-	filerSigningKey, filerReadSigningKey = nil, nil
+	useSecurityToml(t, "")
 
 	for _, isWrite := range []bool{false, true} {
 		if token := JwtForFilerServer(isWrite); token != "" {
 			t.Errorf("unconfigured signing key still produced %q", token)
 		}
+	}
+}
+
+func TestWithFilerBasicAuth(t *testing.T) {
+	useSecurityToml(t, "")
+	basic := security.FilerBasicAuth("admin", "secret")
+
+	if WithFilerBasicAuth(nil, "") != nil {
+		t.Fatal("no Basic credentials must keep the process-wide JWT")
+	}
+	if got := WithFilerBasicAuth(nil, basic)(false); got != basic {
+		t.Errorf("no signing key: got %q, want the Basic credentials", got)
+	}
+	readOnly := func(isWrite bool) security.EncodedJwt {
+		if isWrite {
+			return ""
+		}
+		return "read.jwt"
+	}
+	provider := WithFilerBasicAuth(readOnly, basic)
+	if got := provider(false); got != "read.jwt" {
+		t.Errorf("read with a signing key: got %q, want the JWT", got)
+	}
+	if got := provider(true); got != basic {
+		t.Errorf("write without a signing key: got %q, want the Basic credentials", got)
 	}
 }

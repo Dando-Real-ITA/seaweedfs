@@ -67,7 +67,7 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 	}
 	if clauses := req.GetCondition().GetClauses(); len(clauses) > 0 && !proto.Equal(clauses[0].GetExpectedEntry(), s.entry) {
 		s.conflicts++
-		return nil, status.Error(codes.FailedPrecondition, "entry changed")
+		return nil, status.Errorf(codes.FailedPrecondition, "precondition failed: %s/%s", req.Directory, req.Entry.Name)
 	}
 	s.entry = proto.Clone(req.Entry).(*filer_pb.Entry)
 	if s.afterCommit != nil {
@@ -84,6 +84,40 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 	return &filer_pb.UpdateEntryResponse{LogTsNs: 2000}, nil
 }
 
+func TestChownHardLinkReplaysConflictWithInternalErrorInPath(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	cached := attributeAppendEntry(1)
+	cached.Name = "InternalError.php"
+	cached.HardLinkId = []byte("shared")
+	cached.HardLinkCounter = 5
+	stored := proto.Clone(cached).(*filer_pb.Entry)
+	stored.Attributes.FileMode = 0600
+	fake := &attributeCASFiler{entry: stored}
+	startFakeFiler(t, wfs, fake)
+	path := util.FullPath("/dir/InternalError.php")
+	wfs.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
+	wfs.inodeToPath.Lookup(path, 1, false, true, 42, true)
+	wfs.inodeToPath.Lookup("/other/InternalError.php", 1, false, true, 42, true)
+	wfs.inodeToPath.MarkChildrenCached("/dir")
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", cached), 1); err != nil {
+		t.Fatal(err)
+	}
+	in := &fuse.SetAttrIn{}
+	in.NodeId = 42
+	in.Valid, in.Owner.Uid, in.Owner.Gid = fuse.FATTR_UID|fuse.FATTR_GID, 0, 0
+	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("chown: %v", code)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.updates != 2 || fake.conflicts != 1 {
+		t.Fatalf("updates=%d conflicts=%d, want 2 and 1", fake.updates, fake.conflicts)
+	}
+	if fake.entry.Attributes.Uid != 0 || fake.entry.Attributes.Gid != 0 || fake.entry.Attributes.FileMode != 0600 || fake.entry.HardLinkCounter != 5 {
+		t.Fatalf("unexpected stored entry: %v", fake.entry)
+	}
+}
+
 func TestAttributeOnlyConflictOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -92,9 +126,16 @@ func TestAttributeOnlyConflictOutcomes(t *testing.T) {
 		want    fuse.Status
 		calls   int
 	}{
+		{"busy", 0, func(s *attributeCASFiler) {
+			s.beforeUpdate = func(n int, e *filer_pb.Entry) {
+				if n < maxAttributeUpdates {
+					e.Extended["concurrent"] = []byte(fmt.Sprint(n))
+				}
+			}
+		}, fuse.OK, maxAttributeUpdates},
 		{"bounded", 0, func(s *attributeCASFiler) {
 			s.beforeUpdate = func(n int, e *filer_pb.Entry) { e.Extended["concurrent"] = []byte(fmt.Sprint(n)) }
-		}, fuse.Status(syscall.EAGAIN), 3},
+		}, fuse.Status(syscall.EAGAIN), maxAttributeUpdates},
 		{"replacement", 0, func(s *attributeCASFiler) { s.entry.Attributes.Inode = 99 }, fuse.Status(syscall.ESTALE), 1},
 		{"deleted", 0, func(s *attributeCASFiler) { s.missing = true }, fuse.ENOENT, 1},
 		{"create-existing", xattr_CREATE, func(s *attributeCASFiler) { s.entry.Extended["xattr-user.test"] = []byte("other mount") }, fuse.Status(syscall.EEXIST), 1},
@@ -146,8 +187,10 @@ func TestTruncateEntryReplaysOnOwnerEntry(t *testing.T) {
 	path := util.FullPath("/dir/file")
 	wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
 	wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, 42, proto.Clone(cached).(*filer_pb.Entry), 0, 0)
+	t.Cleanup(fh.dirtyPages.Destroy)
 
-	if code := wfs.truncateEntry(context.Background(), path, cached); code != fuse.OK {
+	if code := wfs.truncateEntry(context.Background(), path, cached, fh); code != fuse.OK {
 		t.Fatalf("truncateEntry: %v", code)
 	}
 	fake.mu.Lock()
@@ -204,7 +247,7 @@ func TestAppendFlushAfterPeerAttributeChange(t *testing.T) {
 				e.Chunks = append(e.Chunks, appended)
 				e.Attributes.FileSize = 512
 			})
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 
 			peer.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
 			peer.inodeToPath.Lookup(path, 1, false, false, 42, true)
@@ -778,6 +821,51 @@ func TestAttributeSaveSurvivesInterrupt(t *testing.T) {
 	}
 }
 
+// The mount's copy of the file is out of date, and one of its filers is down.
+// The live filer's answer decides: the change is made on the entry it has now,
+// or fails because there is none, without waiting for the other filer.
+func TestAttributeSaveOverAStaleCopyWithAFilerDown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		updateErr error
+		want      fuse.Status
+		updates   int
+	}{
+		{"changed", nil, fuse.OK, 2},
+		{"removed", status.Error(codes.NotFound, "not found /dir/file"), fuse.ENOENT, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.atimeMap = make(map[uint64]time.Time)
+			down := wfs.option.FilerAddresses[0]
+			fake := &attributeCASFiler{entry: attributeAppendEntry(300), updateErr: tc.updateErr}
+			startFakeFiler(t, wfs, fake)
+			wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, down)
+			path := util.FullPath("/dir/file")
+			wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
+			wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+			wfs.inodeToPath.MarkChildrenCached(util.FullPath("/dir"))
+			if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", attributeAppendEntry(1)), 1); err != nil {
+				t.Fatal(err)
+			}
+			in := &fuse.SetAttrIn{}
+			in.NodeId = 42
+			in.Valid, in.Mode = fuse.FATTR_MODE, 0600
+			if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != tc.want {
+				t.Fatalf("chmod = %v, want %v", code, tc.want)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.updates != tc.updates {
+				t.Fatalf("the update was sent %d times, want %d", fake.updates, tc.updates)
+			}
+			if len(fake.entry.Chunks) != 300 {
+				t.Fatalf("the file has %d chunks after the chmod, want the 300 it had", len(fake.entry.Chunks))
+			}
+		})
+	}
+}
+
 // The test mount maps local uid 1000 to filer uid 2000, so a file the filer
 // records as uid 1000 reads back as local 1000 and maps forward to 2000.
 func TestAttributeSaveKeepsCollidingFilerIds(t *testing.T) {
@@ -860,6 +948,7 @@ func TestAttributeRetryReadsOwnerFiler(t *testing.T) {
 	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", stale), 1); err != nil {
 		t.Fatal(err)
 	}
+
 	in := &fuse.SetAttrIn{}
 	in.NodeId = 42
 	in.Valid, in.Mode = fuse.FATTR_MODE, 0600

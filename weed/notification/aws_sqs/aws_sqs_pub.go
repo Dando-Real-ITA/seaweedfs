@@ -1,6 +1,7 @@
 package aws_sqs
 
 import (
+	"encoding/base64"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -21,6 +22,7 @@ func init() {
 type AwsSqsPub struct {
 	svc      *sqs.SQS
 	queueUrl string
+	filter   *notification.EventFilter
 }
 
 func (k *AwsSqsPub) GetName() string {
@@ -30,6 +32,7 @@ func (k *AwsSqsPub) GetName() string {
 func (k *AwsSqsPub) Initialize(configuration util.Configuration, prefix string) (err error) {
 	glog.V(0).Infof("filer.notification.aws_sqs.region: %v", configuration.GetString(prefix+"region"))
 	glog.V(0).Infof("filer.notification.aws_sqs.sqs_queue_name: %v", configuration.GetString(prefix+"sqs_queue_name"))
+	k.filter = notification.LoadEventFilter(configuration, prefix)
 	return k.initialize(
 		configuration.GetString(prefix+"aws_access_key_id"),
 		configuration.GetString(prefix+"aws_secret_access_key"),
@@ -70,6 +73,10 @@ func (k *AwsSqsPub) initialize(awsAccessKeyId, awsSecretAccessKey, region, queue
 
 func (k *AwsSqsPub) SendMessage(key string, message proto.Message) (err error) {
 
+	if !k.filter.ShouldPublish(key, message) {
+		return nil
+	}
+
 	text, err := proto.Marshal(message)
 	if err != nil {
 		return fmt.Errorf("send message marshal %+v: %v", message, err)
@@ -83,7 +90,8 @@ func (k *AwsSqsPub) SendMessage(key string, message proto.Message) (err error) {
 				StringValue: aws.String(key),
 			},
 		},
-		MessageBody: aws.String(string(text)),
+		// SQS bodies are text, so the protobuf bytes go in base64.
+		MessageBody: aws.String(base64.StdEncoding.EncodeToString(text)),
 		QueueUrl:    &k.queueUrl,
 	})
 

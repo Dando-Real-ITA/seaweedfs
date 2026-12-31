@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"slices"
 	"time"
@@ -14,9 +15,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
-func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte) error {
+func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte, lastTsNs int64) error {
 
 	chunk, ttlSec, err := f.assignAndUpload(ctx, targetFile, data)
 	if err != nil {
@@ -27,12 +29,30 @@ func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte
 	// expired shutdown deadline does not strand the chunk.
 	ctx = context.WithoutCancel(ctx)
 
-	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec)
+	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec, lastTsNs)
+}
+
+// These name, on a metadata log file, the filer that wrote it. The id in the
+// file's name does not: every start of a filer draws a new one.
+const (
+	ExtLogWriterKey     = "Seaweed-X-Log-Writer"      // its address
+	ExtLogWriterHostKey = "Seaweed-X-Log-Writer-Host" // see logWriterHost
+)
+
+// logWriterHost is the host name and port of this filer. A pod that is started
+// again often has another address, but still this name.
+func (f *Filer) logWriterHost() string {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	_, port, _ := net.SplitHostPort(f.Dlm.Host.ToHttpAddress())
+	return net.JoinHostPort(hostname, port)
 }
 
 // commitAppendedChunk appends an uploaded chunk to the file, releasing the
 // chunk when it cannot be committed: the flush retries with a new upload.
-func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32) error {
+func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32, lastTsNs int64) error {
 	// Expiry cleanup deletes by path under this lock, so it cannot remove the
 	// row this append writes after the old one expired.
 	if lt := f.EntryLockTable; lt != nil {
@@ -54,6 +74,9 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 				TtlSec: ttlSec,
 			},
 		}
+		if f.Dlm != nil && f.Dlm.Host != "" {
+			entry.Extended = map[string][]byte{ExtLogWriterKey: []byte(f.Dlm.Host), ExtLogWriterHostKey: []byte(f.logWriterHost())}
+		}
 		if ttlSec > 0 && entry.Crtime.Add(time.Duration(ttlSec)*time.Second).Before(time.Now()) {
 			f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
 			return fmt.Errorf("%s expired before its commit", fullpath)
@@ -64,6 +87,10 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 	} else {
 		chunk.Offset = int64(TotalSize(entry.GetChunks()))
 	}
+
+	// Readers skip a chunk by its time. So that is on the clock of the stamps in it, and
+	// after them, even if that clock was set back since.
+	chunk.ModifiedTsNs = max(f.metaLogInflight.fence(), lastTsNs)
 
 	// append to existing chunks
 	entry.Chunks = append(entry.GetChunks(), chunk)
@@ -210,6 +237,11 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 
 	// upload data
 	targetUrl := "http://" + assignResult.Url + "/" + assignResult.Fid
+	if _, rule := f.resolveMetadataLogAssignDiskType(targetFile); rule.GetFsync() {
+		// The entry naming this chunk can outlive a crash the chunk's bytes did
+		// not, and readers then fail on it or skip its events.
+		targetUrl = util_http.AppendQueryParameter(targetUrl, "fsync", "true")
+	}
 	uploadOption := &operation.UploadOption{
 		UploadUrl:         targetUrl,
 		Filename:          "",

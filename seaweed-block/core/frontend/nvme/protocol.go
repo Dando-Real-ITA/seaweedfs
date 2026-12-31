@@ -43,8 +43,10 @@ const (
 
 // Log page identifiers.
 const (
-	logPageSMART uint8 = 0x02
-	logPageANA   uint8 = 0x0C
+	logPageError        uint8 = 0x01
+	logPageSMART        uint8 = 0x02
+	logPageFirmwareSlot uint8 = 0x03
+	logPageANA          uint8 = 0x0C
 )
 
 // Fabric command types (FCType).
@@ -52,6 +54,8 @@ const (
 	fcPropertySet uint8 = 0x00
 	fcConnect     uint8 = 0x01
 	fcPropertyGet uint8 = 0x04
+	fcAuthSend    uint8 = 0x05
+	fcAuthReceive uint8 = 0x06
 	fcDisconnect  uint8 = 0x08
 )
 
@@ -61,6 +65,8 @@ const (
 	cnsIdentifyController uint8 = 0x01
 	cnsActiveNSList       uint8 = 0x02
 	cnsNSDescriptorList   uint8 = 0x03
+	// The limits of the command set in CDW11, here only those of a discard.
+	cnsCommandSetController uint8 = 0x06
 )
 
 // Misc constants used by Identify builders. Only the versions
@@ -338,6 +344,12 @@ func (h *H2CDataHeader) Unmarshal(buf []byte) {
 }
 
 // ---------- ConnectData (1024 bytes, payload of Fabric Connect) ----------
+
+// Byte offsets of the Connect data's fields that a refusal names.
+const (
+	connectDataCNTLID uint32 = 16
+	connectDataSubNQN uint32 = 256
+)
 
 type ConnectData struct {
 	HostID  [16]byte

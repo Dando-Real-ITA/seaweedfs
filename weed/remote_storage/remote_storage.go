@@ -30,7 +30,13 @@ func Describes(stamp, object *filer_pb.RemoteEntry) bool {
 	if stamp == nil || object == nil || stamp.RemoteSize != object.RemoteSize {
 		return false
 	}
-	return stamp.RemoteETag == "" || object.RemoteETag == "" || stamp.RemoteETag == object.RemoteETag
+	return stamp.RemoteETag == "" || object.RemoteETag == "" || SameETag(stamp.RemoteETag, object.RemoteETag)
+}
+
+// SameETag compares two ETags without the quotes around them, which are not
+// always reported: Azure leaves them out of a listing, but not of a stat.
+func SameETag(a, b string) bool {
+	return strings.Trim(a, `"`) == strings.Trim(b, `"`)
 }
 
 // StillCurrent reports whether live can still be the object the stored stamp
@@ -47,7 +53,7 @@ func StillCurrent(stamp, live *filer_pb.RemoteEntry) bool {
 		return false
 	}
 	if stamp.GetRemoteETag() != "" {
-		return live.RemoteETag == stamp.RemoteETag
+		return SameETag(live.RemoteETag, stamp.RemoteETag)
 	}
 	return live.RemoteMtime <= stamp.GetRemoteMtime()
 }
@@ -109,6 +115,17 @@ type Bucket struct {
 // ErrRemoteObjectNotFound is returned by StatFile and the ReadFile variants when the object does not exist in the remote storage backend.
 var ErrRemoteObjectNotFound = errors.New("remote object not found")
 
+// CreateBucket returns these when it would fail again with the same name. A name is
+// taken when another account has it, or when the bucket holds what DeleteBucket
+// would delete with it.
+var (
+	ErrBucketNameInvalid = errors.New("the remote does not allow this bucket name")
+	ErrBucketNameTaken   = errors.New("this bucket name is taken on the remote")
+)
+
+// ErrRemoteObjectChanged is returned by the ReadFile variants when the object no longer has the ETag of IfMatchEtag in the location.
+var ErrRemoteObjectChanged = errors.New("remote object changed")
+
 type RemoteStorageClient interface {
 	Traverse(loc *remote_pb.RemoteStorageLocation, visitFn VisitFunc) error
 	ListDirectory(ctx context.Context, loc *remote_pb.RemoteStorageLocation, visitFn VisitFunc) error
@@ -124,6 +141,8 @@ type RemoteStorageClient interface {
 	UpdateFileMetadata(loc *remote_pb.RemoteStorageLocation, oldEntry *filer_pb.Entry, newEntry *filer_pb.Entry) (remoteEntry *filer_pb.RemoteEntry, err error)
 	DeleteFile(loc *remote_pb.RemoteStorageLocation) (err error)
 	ListBuckets() ([]*Bucket, error)
+	// CreateBucket succeeds when the bucket is there and belongs to the account,
+	// unless DeleteBucket would delete objects that are in it.
 	CreateBucket(name string) (err error)
 	// DeleteBucket succeeds when the bucket is already gone.
 	DeleteBucket(name string) (err error)

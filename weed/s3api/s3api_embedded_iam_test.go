@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/credential/memory"
+	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	. "github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -729,7 +730,7 @@ func TestEmbeddedIamDeleteUserPolicy(t *testing.T) {
 	form := url.Values{}
 	form.Set("Action", "DeleteUserPolicy")
 	form.Set("UserName", "TestUser")
-	form.Set("PolicyName", "TestPolicy")
+	form.Set("PolicyName", "TestUser_policy") // as ListUserPolicies names it
 
 	req, _ := http.NewRequest("POST", "/", nil)
 	req.PostForm = form
@@ -753,6 +754,71 @@ func TestEmbeddedIamDeleteUserPolicy(t *testing.T) {
 
 	// Verify actions/policy was cleared
 	assert.Nil(t, api.mockConfig.Identities[0].Actions, "Actions should be cleared")
+}
+
+// The delete of an access key or a policy that is not there is an error, and changes
+// nothing. That of a policy took the actions away that the user had from s3.configure.
+func TestEmbeddedIamDeleteOfWhatIsNotThere(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	config := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{Name: "configured", Actions: []string{"Read", "Write"}, Credentials: []*iam_pb.Credential{{AccessKey: "AKIATESTFAKEKEY00001", SecretKey: "secret"}}},
+			{Name: "with-policy"},
+		},
+		Groups: []*iam_pb.Group{{Name: "group"}},
+	}
+	document := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"arn:aws:s3:::b/*"}]}`
+	_, iamErr := api.PutUserPolicy(config, url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	require.Nil(t, iamErr)
+	_, iamErr = api.PutGroupPolicy(config, url.Values{"GroupName": {"group"}, "PolicyName": {"p"}, "PolicyDocument": {document}})
+	require.Nil(t, iamErr)
+	require.NotEmpty(t, config.Identities[1].Actions)
+	before := proto.Clone(config).(*iam_pb.S3ApiConfiguration)
+
+	do := map[string]func(url.Values) *iamError{
+		"DeleteAccessKey": func(v url.Values) *iamError { _, err := api.DeleteAccessKey(config, v); return err },
+		"ListAccessKeys":  func(v url.Values) *iamError { _, err := api.ListAccessKeys(config, v); return err },
+		"DeleteUserPolicy": func(v url.Values) *iamError {
+			_, err := api.DeleteUserPolicy(config, v, func() error { return nil })
+			return err
+		},
+		"DeleteGroupPolicy": func(v url.Values) *iamError { _, err := api.DeleteGroupPolicy(config, v); return err },
+	}
+	for _, tc := range []struct {
+		action string
+		values url.Values
+	}{
+		{"DeleteAccessKey", url.Values{"UserName": {"configured"}, "AccessKeyId": {"AKIATESTFAKEKEY99999"}}},
+		{"DeleteAccessKey", url.Values{"UserName": {"with-policy"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}}},
+		{"DeleteAccessKey", url.Values{"UserName": {"nobody"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}}},
+		{"ListAccessKeys", url.Values{"UserName": {"nobody"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"configured"}, "PolicyName": {"p"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"with-policy"}, "PolicyName": {"q"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"with-policy"}, "PolicyName": {"with-policy_policy"}}},
+		{"DeleteGroupPolicy", url.Values{"GroupName": {"group"}, "PolicyName": {"q"}}},
+	} {
+		iamErr := do[tc.action](tc.values)
+		require.NotNil(t, iamErr, "%s %v", tc.action, tc.values)
+		require.Equal(t, iam.ErrCodeNoSuchEntityException, iamErr.Code, "%s %v", tc.action, tc.values)
+		require.True(t, proto.Equal(before, config), "%s %v changed the configuration", tc.action, tc.values)
+	}
+
+	for _, tc := range []struct {
+		action string
+		values url.Values
+	}{
+		{"DeleteAccessKey", url.Values{"UserName": {"configured"}, "AccessKeyId": {"AKIATESTFAKEKEY00001"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"configured"}, "PolicyName": {"configured_policy"}}},
+		{"DeleteUserPolicy", url.Values{"UserName": {"with-policy"}, "PolicyName": {"p"}}},
+		{"DeleteGroupPolicy", url.Values{"GroupName": {"group"}, "PolicyName": {"p"}}},
+	} {
+		require.Nil(t, do[tc.action](tc.values), "%s %v", tc.action, tc.values)
+		require.NotNil(t, do[tc.action](tc.values), "%s %v again", tc.action, tc.values)
+	}
+	for _, ident := range config.Identities {
+		require.Empty(t, ident.Actions, ident.Name)
+		require.Empty(t, ident.Credentials, ident.Name)
+	}
 }
 
 // TestEmbeddedIamDeleteUserPolicyUserNotFound tests error when user doesn't exist
@@ -849,6 +915,30 @@ func TestEmbeddedIamListUserPolicies(t *testing.T) {
 	apiRouter.ServeHTTP(rr3, req3)
 
 	assert.Equal(t, http.StatusNotFound, rr3.Code)
+}
+
+// terraform reads a group's Arn and Path and keeps them.
+func TestEmbeddedIamGroupsHaveAnArnAndPath(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	s3cfg := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "u"}}}
+	created, iamErr := api.CreateGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	require.Nil(t, iamErr)
+	s3cfg.Groups[0].Members = []string{"u"}
+	got, iamErr := api.GetGroup(s3cfg, url.Values{"GroupName": {"g"}})
+	require.Nil(t, iamErr)
+	forUser, iamErr := api.ListGroupsForUser(s3cfg, url.Values{"UserName": {"u"}})
+	require.Nil(t, iamErr)
+
+	for name, group := range map[string]*iam.Group{
+		"CreateGroup":       &created.CreateGroupResult.Group,
+		"GetGroup":          &got.GetGroupResult.Group,
+		"ListGroups":        api.ListGroups(s3cfg, url.Values{}).ListGroupsResult.Groups[0],
+		"ListGroupsForUser": forUser.ListGroupsForUserResult.Groups[0],
+	} {
+		assert.Equal(t, "g", aws.StringValue(group.GroupName), name)
+		assert.Equal(t, "arn:aws:iam::000000000000:group/g", aws.StringValue(group.Arn), name)
+		assert.Equal(t, "/", aws.StringValue(group.Path), name)
+	}
 }
 
 // TestEmbeddedIamGroupInlinePolicies_CRUD exercises the Put/Get/List/Delete
@@ -2417,6 +2507,21 @@ func TestEmbeddedIamPutUserPolicyAllResourceWildcard(t *testing.T) {
 	assert.Contains(t, actions, ACTION_ADMIN, "s3:* should map to admin action")
 }
 
+// A resource path may hold colons, a policy variable among them. It was taken
+// for no S3 resource at all, and the policy was refused.
+func TestEmbeddedIamGetActionsColonInResourcePath(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	for _, path := range []string{"b/home/${aws:username}/*", "b/logs/at-12:00.txt"} {
+		policyDoc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + path + `"}]}`
+		policy, err := api.GetPolicyDocument(&policyDoc)
+		require.NoError(t, err)
+
+		actions, err := api.getActions(&policy)
+		require.NoError(t, err, path)
+		assert.Equal(t, []string{"Read:" + path}, actions)
+	}
+}
+
 // TestEmbeddedIamSetUserStatus tests enabling/disabling a user
 func TestEmbeddedIamSetUserStatus(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()
@@ -3129,4 +3234,111 @@ func TestIamAuthErrorCode(t *testing.T) {
 	assert.Equal(t, "RequestTimeTooSkewed", iamAuthErrorCode(s3err.ErrRequestTimeTooSkewed))
 	assert.Equal(t, "InvalidInput", iamAuthErrorCode(s3err.ErrEntityTooLarge))
 	assert.Equal(t, "IncompleteSignature", iamAuthErrorCode(s3err.ErrMissingFields))
+}
+
+// CreatePolicyVersion takes the documents CreatePolicy takes.
+func TestEmbeddedIamCreatePolicyVersionAcceptsCreatePolicyDocuments(t *testing.T) {
+	for name, document := range map[string]string{
+		"deny statement":   `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"no s3 action":     `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:ListUsers","Resource":"*"}]}`,
+		"unlisted actions": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:RestoreObject","Resource":"arn:aws:s3:::b/*"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := NewEmbeddedIamApiForTest()
+			ctx := context.Background()
+			_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {document}}, false, "")
+			require.Nil(t, iamErr)
+			_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {"arn:aws:iam:::policy/p"}, "PolicyDocument": {document}, "SetAsDefault": {"true"}}, false, "")
+			require.Nil(t, iamErr)
+		})
+	}
+}
+
+func TestEmbeddedIamPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing.T) {
+	valid := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
+	for name, invalid := range map[string]string{
+		"lowercase effect":   `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:*","Resource":"*"}]}`,
+		"no version":         `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"misspelt condition": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := NewEmbeddedIamApiForTest()
+			ctx := context.Background()
+			_, iamErr := api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {invalid}}, false, "")
+			require.NotNil(t, iamErr)
+			assert.Equal(t, iam.ErrCodeMalformedPolicyDocumentException, iamErr.Code)
+			_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicy"}, "PolicyName": {"p"}, "PolicyDocument": {valid}}, false, "")
+			require.Nil(t, iamErr)
+			_, iamErr = api.ExecuteAction(ctx, url.Values{"Action": {"CreatePolicyVersion"}, "PolicyArn": {"arn:aws:iam:::policy/p"}, "PolicyDocument": {invalid}, "SetAsDefault": {"true"}}, false, "")
+			require.NotNil(t, iamErr)
+			assert.Equal(t, iam.ErrCodeMalformedPolicyDocumentException, iamErr.Code)
+		})
+	}
+}
+
+func TestEmbeddedIamRefusesUnusableNames(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "alice"}}}
+	require.NoError(t, api.credentialManager.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs"}))
+	for _, params := range []url.Values{
+		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"CreateGroup"}, "GroupName": {".."}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
+	} {
+		_, iamErr := api.ExecuteAction(context.Background(), params, false, "")
+		require.NotNil(t, iamErr, params.Encode())
+		assert.Equal(t, "ValidationError", iamErr.Code, params.Encode())
+	}
+}
+
+func TestEmbeddedIamUpdateGroupWithARefusedNameChangesNothing(t *testing.T) {
+	s3cfg := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "devs"}, {Name: "ops"}}}
+	for _, newName := range []string{"a/b", "ops"} {
+		_, iamErr := NewEmbeddedIamApiForTest().UpdateGroup(s3cfg, url.Values{"GroupName": {"devs"}, "Disabled": {"true"}, "NewGroupName": {newName}})
+		require.NotNil(t, iamErr, newName)
+		assert.Equal(t, "devs", s3cfg.Groups[0].Name, newName)
+		assert.False(t, s3cfg.Groups[0].Disabled, newName)
+	}
+}
+
+// Clients of IAM URL decode the policy documents it answers, others read them
+// as the plain JSON they are. Both have to find what was stored: decoding would
+// turn a "+" into a space and "%25" into "%".
+func TestEmbeddedIamPolicyDocumentsSurviveURLDecoding(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "u"}}}
+	groups := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "g"}}}
+	const resource = "arn:aws:s3:::b/c++ 50%25/*"
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"` + resource + `"}]}`
+	call := func(params ...string) iamlib.RequestIDSetter {
+		values := url.Values{}
+		for i := 0; i < len(params); i += 2 {
+			values.Set(params[i], params[i+1])
+		}
+		resp, iamErr := api.ExecuteAction(context.Background(), values, true, "decode-test")
+		require.Nil(t, iamErr, params[1])
+		return resp
+	}
+	call("Action", "PutUserPolicy", "UserName", "u", "PolicyName", "p", "PolicyDocument", doc)
+	call("Action", "CreatePolicy", "PolicyName", "p", "PolicyDocument", doc)
+	group := url.Values{"GroupName": {"g"}, "PolicyName": {"p"}, "PolicyDocument": {doc}}
+	_, iamErr := api.PutGroupPolicy(groups, group)
+	require.Nil(t, iamErr)
+	groupPolicy, iamErr := api.GetGroupPolicy(groups, group)
+	require.Nil(t, iamErr)
+
+	for name, document := range map[string]string{
+		"GetUserPolicy":    call("Action", "GetUserPolicy", "UserName", "u", "PolicyName", "p").(*iamGetUserPolicyResponse).GetUserPolicyResult.PolicyDocument,
+		"GetGroupPolicy":   groupPolicy.GetGroupPolicyResult.PolicyDocument,
+		"GetPolicyVersion": *call("Action", "GetPolicyVersion", "PolicyArn", "arn:aws:iam:::policy/p", "VersionId", "v1").(*iamGetPolicyVersionResponse).GetPolicyVersionResult.PolicyVersion.Document,
+	} {
+		decoded, err := url.QueryUnescape(document)
+		require.NoError(t, err, name)
+		for _, text := range []string{document, decoded} {
+			var got policy_engine.PolicyDocument
+			require.NoError(t, json.Unmarshal([]byte(text), &got), name)
+			assert.Equal(t, []string{resource}, got.Statement[0].Resource.Strings(), name)
+		}
+	}
 }

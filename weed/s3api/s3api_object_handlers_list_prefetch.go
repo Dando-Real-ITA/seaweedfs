@@ -3,13 +3,14 @@ package s3api
 import (
 	"context"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -21,17 +22,31 @@ const (
 	listReadAheadBytes  = 1 << 20
 )
 
+// listedSize is about the size of an entry's message, for the byte limits above.
+// proto.Size finds out the exact one, by reflection for the extended attributes.
+func listedSize(entry *filer_pb.Entry) int {
+	const fixed, perAttribute, perChunk = 80, 6, 64
+	size := fixed + len(entry.Name) + len(entry.Content) + perChunk*len(entry.Chunks)
+	if attributes := entry.Attributes; attributes != nil {
+		size += len(attributes.Mime) + len(attributes.SymlinkTarget)
+	}
+	for name, value := range entry.Extended {
+		size += perAttribute + len(name) + len(value)
+	}
+	return size
+}
+
 // listPrefetcher reads directories ahead of a recursive listing walk. The walk enters
 // directories one at a time, so a tree of many small directories costs one filer round
 // trip per directory, in series. The prefetcher keeps several of those trips in flight:
 // it reads the first window of each directory the walk will enter, nearest first in
 // walk order ("<path>/" byte order), and hands the window over when the walk gets there.
 // A directory the walk has passed is dropped. The windows held or in flight are capped
-// at ahead, which starts at the worker count and doubles up to maxAhead while the walk
-// keeps finding directories that end inside their first window; a larger directory
-// keeps the walk busy on its own, and the cap falls back so a page ending inside it
-// leaves few windows unread. A window also ends at listPrefetchBytes of entries, and
-// the walk reads the rest of that directory itself.
+// at ahead, which starts at one and doubles up to maxAhead while the walk keeps finding
+// directories that end inside their first window; a larger directory keeps the walk busy
+// on its own, and the cap falls back to one so a page ending inside it leaves hardly any
+// window unread. A window also ends at listPrefetchBytes of entries, and the walk reads
+// the rest of that directory itself.
 type listPrefetcher struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -39,6 +54,8 @@ type listPrefetcher struct {
 	window   uint32
 	maxAhead int
 	workers  int
+	// descends picks the children of a directory that the walk enters
+	descends func(*filer_pb.Entry) bool
 
 	running  sync.WaitGroup
 	mu       sync.Mutex
@@ -46,6 +63,7 @@ type listPrefetcher struct {
 	streamed *sync.Cond
 	closed   bool
 	started  bool
+	broken   bool // a read failed, the walk lists the rest itself
 	ahead    int
 	pos      string
 	queued   []string
@@ -59,25 +77,33 @@ type prefetchedWindow struct {
 	err     error
 }
 
-func newListPrefetcher(ctx context.Context, client filer_pb.SeaweedFilerClient, maxKeys uint16) *listPrefetcher {
+func newListPrefetcher(ctx context.Context, client filer_pb.SeaweedFilerClient, maxKeys uint16, descends func(*filer_pb.Entry) bool) *listPrefetcher {
 	p := &listPrefetcher{
 		client:   client,
 		window:   min(uint32(listPrefetchWindow), uint32(maxKeys)+2),
 		maxAhead: min(listPrefetchAhead, int(maxKeys)),
+		descends: descends,
 		windows:  map[string]*prefetchedWindow{},
 	}
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	p.workers = min(listPrefetchWorkers, p.maxAhead)
-	p.ahead = p.workers
+	p.ahead = 1
 	p.wake = sync.NewCond(&p.mu)
 	p.streamed = sync.NewCond(&p.mu)
 	return p
 }
 
-// listWalkDescends reports whether a recursive walk lists the directory's children.
-func listWalkDescends(entry *filer_pb.Entry) bool {
-	return entry.IsDirectory && entry.Name != s3_constants.MultipartUploadsFolder &&
-		!strings.HasSuffix(entry.Name, s3_constants.VersionsFolder)
+// descends reports whether a recursive walk lists the directory's children.
+func (cursor *ListingCursor) descends(entry *filer_pb.Entry) bool {
+	return entry.IsDirectory && entry.Name != s3_constants.MultipartUploadsFolder && !isHistoryFolder(entry, cursor.unversioned)
+}
+
+// isHistoryFolder reports whether a listing takes entry for the versions of a key.
+// In a bucket that never had versioning, "k.versions" is the folder of the keys
+// "k.versions/...", unless it has the pointer that comes with a version.
+func isHistoryFolder(entry *filer_pb.Entry, unversioned bool) bool {
+	return entry.IsDirectory && strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) &&
+		(!unversioned || len(entry.Extended[s3_constants.ExtLatestVersionIdKey]) > 0 || nullVersionIsLatest(entry))
 }
 
 func (p *listPrefetcher) add(dir string) {
@@ -87,18 +113,8 @@ func (p *listPrefetcher) add(dir string) {
 	key := dir + "/"
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || key <= p.pos || p.windows[key] != nil {
+	if p.closed || key <= p.pos || p.windows[key] != nil || !p.enqueue(key) {
 		return
-	}
-	i := sort.SearchStrings(p.queued, key)
-	if i >= listPrefetchQueued || (i < len(p.queued) && p.queued[i] == key) {
-		return
-	}
-	p.queued = append(p.queued, "")
-	copy(p.queued[i+1:], p.queued[i:])
-	p.queued[i] = key
-	if len(p.queued) > listPrefetchQueued {
-		p.queued = p.queued[:listPrefetchQueued]
 	}
 	if !p.started {
 		p.started = true
@@ -110,6 +126,32 @@ func (p *listPrefetcher) add(dir string) {
 	p.wake.Signal()
 }
 
+// enqueue puts a directory into the queue, in walk order.
+func (p *listPrefetcher) enqueue(key string) bool {
+	i := sort.SearchStrings(p.queued, key)
+	if i >= listPrefetchQueued || (i < len(p.queued) && p.queued[i] == key) {
+		return false
+	}
+	p.queued = slices.Insert(p.queued, i, key)
+	if len(p.queued) > listPrefetchQueued {
+		p.queued = p.queued[:listPrefetchQueued]
+	}
+	return true
+}
+
+// makeRoom gives up windows farther ahead than the directories that wait in the
+// queue. They were read before the nearer directories were known, and the walk would
+// have to list those one by one until it got to the windows.
+func (p *listPrefetcher) makeRoom() {
+	held := slices.Sorted(maps.Keys(p.windows))
+	for len(held) > p.ahead/2 && len(p.queued) > 0 && held[len(held)-1] > p.queued[0] {
+		key := held[len(held)-1]
+		held = held[:len(held)-1]
+		delete(p.windows, key)
+		p.enqueue(key)
+	}
+}
+
 // take hands over the prefetched window for the walk's request, along with the limit
 // the walk must compare the window against: a window shorter than that limit is the
 // end of the directory. ok is false when the request has to go to the filer.
@@ -119,11 +161,13 @@ func (p *listPrefetcher) take(request *filer_pb.ListEntriesRequest) (entries []*
 	}
 	key := request.Directory + "/"
 	p.mu.Lock()
+	waiting := false
 	if key > p.pos {
 		p.pos = key
 		n := sort.SearchStrings(p.queued, key)
 		if n < len(p.queued) && p.queued[n] == key {
 			n++
+			waiting = true
 		}
 		p.queued = p.queued[n:]
 		for k := range p.windows {
@@ -134,6 +178,9 @@ func (p *listPrefetcher) take(request *filer_pb.ListEntriesRequest) (entries []*
 	}
 	w := p.windows[key]
 	delete(p.windows, key)
+	if waiting {
+		p.makeRoom()
+	}
 	p.wake.Broadcast()
 	p.mu.Unlock()
 
@@ -150,7 +197,7 @@ func (p *listPrefetcher) take(request *filer_pb.ListEntriesRequest) (entries []*
 	}
 	p.mu.Lock()
 	if w.more {
-		p.ahead = p.workers
+		p.ahead = 1
 	} else {
 		p.ahead = min(p.ahead*2, p.maxAhead)
 		p.wake.Broadcast()
@@ -183,7 +230,7 @@ func (p *listPrefetcher) run() {
 	defer p.running.Done()
 	for {
 		p.mu.Lock()
-		for !p.closed && (len(p.queued) == 0 || len(p.windows) >= p.ahead) {
+		for !p.closed && (p.broken || len(p.queued) == 0 || len(p.windows) >= p.ahead) {
 			p.wake.Wait()
 		}
 		if p.closed {
@@ -197,6 +244,11 @@ func (p *listPrefetcher) run() {
 		p.mu.Unlock()
 
 		p.read(strings.TrimSuffix(key, "/"), w)
+		if w.err != nil && !isFilerNotFound(w.err) {
+			p.mu.Lock()
+			p.broken = true
+			p.mu.Unlock()
+		}
 	}
 }
 
@@ -204,7 +256,7 @@ func (p *listPrefetcher) read(dir string, w *prefetchedWindow) {
 	defer close(w.done)
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
-	stream, err := p.client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: p.window})
+	stream, err := p.client.ListEntries(ctx, &filer_pb.ListEntriesRequest{Directory: dir, Limit: p.window, ChunksAsEtag: true})
 	if err != nil {
 		w.err = err
 		return
@@ -223,13 +275,13 @@ func (p *listPrefetcher) read(dir string, w *prefetchedWindow) {
 			continue
 		}
 		w.entries = append(w.entries, resp.Entry)
-		if size += proto.Size(resp.Entry); size >= listPrefetchBytes {
+		if size += listedSize(resp.Entry); size >= listPrefetchBytes {
 			w.more = true
 			break
 		}
 	}
 	for _, entry := range w.entries {
-		if listWalkDescends(entry) {
+		if p.descends(entry) {
 			p.add(dir + "/" + entry.Name)
 		}
 	}
@@ -293,7 +345,7 @@ func (a *listAhead) read(stream listEntriesStream, dir string, descends func(*fi
 		}
 		entry := resp.Entry
 		if entry != nil {
-			size := proto.Size(entry)
+			size := listedSize(entry)
 			a.entries = append(a.entries, entry)
 			a.sizes = append(a.sizes, size)
 			a.size += size

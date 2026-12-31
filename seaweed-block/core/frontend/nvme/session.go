@@ -61,6 +61,7 @@ package nvme
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -117,8 +118,9 @@ type Session struct {
 	qid        uint16
 	qidSet     bool
 	ctrl       *adminController
-	queueSize  uint16 // BUG-004
-	flowCtlOff bool   // BUG-004
+	login      *openLogin // set until its host has logged in, if it must; rxLoop only
+	queueSize  uint16     // BUG-004
+	flowCtlOff bool       // BUG-004
 
 	// BUG-004: SQHD tracked atomically; rxLoop advances on parse,
 	// txLoop reads at response-stamp time.
@@ -131,6 +133,10 @@ type Session struct {
 	// pendingCapsules holds CapsuleCmds that arrived during a
 	// prior R2T data collection window. rxLoop-local; no mutex.
 	pendingCapsules []*Request
+
+	// outstanding counts the commands received and not answered yet, those in
+	// pendingCapsules included.
+	outstanding atomic.Int32
 
 	closed atomic.Bool
 }
@@ -169,6 +175,18 @@ func (s *Session) serve(ctx context.Context) error {
 	}()
 
 	rxErr := s.rxLoop(ctx)
+	if rxErr != nil && !errors.Is(rxErr, errDisconnect) {
+		// The connection cannot be used any more. Commands may still wait for
+		// the socket, and a host that does not read would keep them there.
+		_ = s.conn.Close()
+	}
+	if s.qid == 0 && s.ctrl != nil && s.target != nil {
+		var answering *Session
+		if errors.Is(rxErr, errDisconnect) {
+			answering = s
+		}
+		s.target.endLogin(s.ctrl, answering) // no I/O queue outlives its admin queue
+	}
 
 	// The old transport is gone. Unacknowledged commands held by pre-copy
 	// must stop waiting before we join them; they cannot complete this path.
@@ -216,6 +234,15 @@ func (s *Session) maxH2CDataLength() uint32 {
 	return normalizeMaxH2CDataLength(s.target.cfg.MaxH2CDataLength)
 }
 
+// maxInCapsuleData is the limit of the queue: fixed for admin and fabrics
+// commands, and what Identify reports as IOCCSZ for I/O commands.
+func (s *Session) maxInCapsuleData() uint32 {
+	if s.qid == 0 {
+		return adminInCapsuleDataSize
+	}
+	return s.maxH2CDataLength()
+}
+
 // ---------- Phase 2: rxLoop ----------
 
 func (s *Session) rxLoop(ctx context.Context) error {
@@ -245,7 +272,7 @@ func (s *Session) rxLoop(ctx context.Context) error {
 		}
 		switch ch.Type {
 		case pduCapsuleCmd:
-			req, err := s.parseCapsule()
+			req, err := s.receiveCommand()
 			if err != nil {
 				return fmt.Errorf("capsule: %w", err)
 			}
@@ -260,6 +287,20 @@ func (s *Session) rxLoop(ctx context.Context) error {
 	}
 }
 
+// maxOutstandingCommands is twice the queue size that the target reports (MQES
+// and MAXCMD), as in the Linux target. A host may send a command as soon as it
+// has an answer, which can be before writeResponse has counted that answer.
+const maxOutstandingCommands = 128
+
+// receiveCommand reads a capsule. It is an error that ends the connection if the
+// host has more commands outstanding than its queue can hold: each keeps memory.
+func (s *Session) receiveCommand() (*Request, error) {
+	if s.outstanding.Add(1) > maxOutstandingCommands {
+		return nil, fmt.Errorf("the host has more than %d commands outstanding", maxOutstandingCommands)
+	}
+	return s.parseCapsule()
+}
+
 func (s *Session) parseCapsule() (*Request, error) {
 	start := time.Now()
 	var capsule CapsuleCommand
@@ -268,6 +309,9 @@ func (s *Session) parseCapsule() (*Request, error) {
 	}
 	var payload []byte
 	if n := s.wire.Length(); n > 0 {
+		if limit := s.maxInCapsuleData(); n > limit {
+			return nil, fmt.Errorf("%w: %d bytes of in-capsule data exceed the limit of %d", ErrInCapsuleData, n, limit)
+		}
 		payload = make([]byte, n)
 		if err := s.wire.ReceiveData(payload); err != nil {
 			return nil, err
@@ -299,9 +343,12 @@ func (s *Session) advanceSQHD() {
 //     THEN spawn handler goroutine for backend.Write.
 //   - IO Read/Flush/other: handler goroutine.
 func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
+	if s.login != nil {
+		return s.dispatchBeforeLogin(ctx, req)
+	}
 	cmd := &req.capsule
 	if cmd.OpCode == adminFabric {
-		return s.handleFabric(req)
+		return s.handleFabric(ctx, req)
 	}
 	if !s.connected.Load() {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidOpcode, true)
@@ -315,6 +362,16 @@ func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
 		return s.adminDispatch(ctx, req)
 	}
 
+	if cmd.OpCode == ioRead || cmd.OpCode == ioWrite {
+		// Above the MDTS that Identify reports: refused before a buffer of the
+		// size of the transfer is made, or its data requested.
+		if uint64(cmd.LbaLength())*uint64(s.handler.BlockSize()) > uint64(s.maxH2CDataLength()) {
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+			s.enqueueResponse(&response{resp: req.resp})
+			return nil
+		}
+	}
+
 	// IO queue. For Write without inline data, collect R2T data
 	// inline FIRST (this is where pendingCapsules gets populated
 	// via bufferInterleaved during recvH2CData), THEN dispatch.
@@ -322,13 +379,35 @@ func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
 		totalBytes := req.capsule.LbaLength() * s.handler.BlockSize()
 		if len(req.payload) == 0 {
 			s.recordR2TWrite(totalBytes)
-			if err := s.collectR2TData(req); err != nil {
+			if err := s.collectR2TData(req, totalBytes); err != nil {
 				return err
 			}
 		} else {
 			s.recordInlineWrite(uint32(len(req.payload)))
 		}
 		req.dispatchReadyAt = time.Now()
+	}
+	if cmd.OpCode == ioDatasetManagement && s.handler.discardUnit() != 0 {
+		// The host may send a longer buffer than the ranges need (Linux always
+		// sends 4 KiB); the SGL has its length.
+		need, sent := (cmd.D10&0xFF+1)*discardRangeSize, uint32(len(req.payload))
+		if sent == 0 {
+			sent = binary.LittleEndian.Uint32(cmd.DPTR[8:])
+		}
+		if sent < need || sent > maxDiscardRanges*discardRangeSize {
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+			s.enqueueResponse(&response{resp: req.resp})
+			return nil
+		}
+		if len(req.payload) == 0 {
+			if err := s.collectR2TData(req, sent); err != nil {
+				return err
+			}
+			if uint32(len(req.payload)) < need {
+				return nil // the session ended
+			}
+		}
+		req.payload = req.payload[:need]
 	}
 
 	s.cmdWg.Add(1)
@@ -344,9 +423,8 @@ func (s *Session) dispatchFromRx(ctx context.Context, req *Request) error {
 // recvH2CData to collect all H2CData bytes for this Write. This
 // blocks rxLoop; pipelined Cmds arriving during this window are
 // absorbed into pendingCapsules by bufferInterleaved.
-func (s *Session) collectR2TData(req *Request) error {
+func (s *Session) collectR2TData(req *Request, totalBytes uint32) error {
 	start := time.Now()
-	totalBytes := req.capsule.LbaLength() * s.handler.BlockSize()
 
 	r2tDone := make(chan struct{})
 	select {
@@ -427,7 +505,7 @@ func (s *Session) recvH2CData(totalBytes uint32) ([]byte, error) {
 // during H2CData collection, appends it to pendingCapsules for
 // rxLoop to dispatch after collectR2TData returns.
 func (s *Session) bufferInterleaved() error {
-	req, err := s.parseCapsule()
+	req, err := s.receiveCommand()
 	if err != nil {
 		return err
 	}
@@ -467,8 +545,11 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 		s.handleRead(ctx, req)
 	case ioWrite:
 		s.handleWrite(ctx, req)
+	case ioDatasetManagement:
+		s.handleDiscard(ctx, req)
 	case ioFlush:
 		s.recordFlushCommand()
+		acked, _ := s.ctrl.unsyncedWrites()
 		// T3b wire: dispatch to IOHandler.Handle which calls
 		// Backend.Sync(ctx) — error propagates to CapsuleResp
 		// status instead of silent Success.
@@ -476,7 +557,9 @@ func (s *Session) dispatchIO(ctx context.Context, req *Request) {
 			Opcode: req.capsule.OpCode,
 			NSID:   req.capsule.NSID,
 		})
-		if res.AsError() != nil {
+		if res.AsError() == nil {
+			s.ctrl.noteSynced(acked)
+		} else {
 			// CQEs carry status, not the backend's diagnostic. Keep the reason
 			// at the real session boundary so host fsync EIO can be attributed.
 			if s.logger != nil {
@@ -532,6 +615,18 @@ func completeWaiters(resp *response) {
 	}
 }
 
+// errFaultNotKnown ends a connection without an answer. It must not say why.
+var errFaultNotKnown = errors.New("nvme: the volume is closing")
+
+// faultGate is asked by the I/O queues only: an admin command reads and writes
+// nothing of the volume.
+func (s *Session) faultGate() *frontend.FaultGate {
+	if s.qid == 0 || s.target == nil {
+		return nil
+	}
+	return s.target.cfg.FaultGate
+}
+
 func (s *Session) writeResponse(resp *response) error {
 	if resp.r2t != nil {
 		err := s.wire.SendHeaderOnly(pduR2T, resp.r2t, r2tHdrSize)
@@ -539,6 +634,19 @@ func (s *Session) writeResponse(resp *response) error {
 			close(resp.r2tDone)
 		}
 		return err
+	}
+	defer s.outstanding.Add(-1)
+
+	// Before the first byte, a read's data too: what the store said before a disk
+	// fault may be from the kernel's memory alone.
+	if g := s.faultGate(); g != nil && !g.Give() {
+		if !g.Wait() {
+			return errFaultNotKnown
+		}
+		resp.c2hData = nil
+		if resp.resp.Status == 0 {
+			resp.resp.Status = MakeStatusField(SCTGeneric, SCInternalError, true)
+		}
 	}
 
 	if s.flowCtlOff {
@@ -625,19 +733,39 @@ func (s *Session) handleWrite(ctx context.Context, req *Request) {
 			s.logger.Printf("nvme: Write failed qid=%d nsid=%d lba=%d blocks=%d sct=%#x sc=%#x elapsed=%s reason=%q", s.qid, req.capsule.NSID, req.capsule.Lba(), req.capsule.LbaLength(), res.SCT, res.SC, time.Since(arrival), res.Reason)
 		}
 		req.resp.Status = s.completionStatus(res)
+	} else {
+		s.ctrl.noteWrite()
 	}
 	s.enqueueResponse(&response{resp: req.resp, writeCompletion: true, queuedAt: time.Now()})
 }
 
+// handleDiscard serves Dataset Management with the Deallocate attribute. Without
+// it the ranges are only hints about use: there is nothing to do for them.
+func (s *Session) handleDiscard(ctx context.Context, req *Request) {
+	const deallocate = 1 << 2
+	ctx, cancel := frontend.WithBackendWriteBudget(ctx, req.receivedAt, s.handler.backend)
+	defer cancel()
+	cmd := IOCommand{Opcode: req.capsule.OpCode, NSID: req.capsule.NSID}
+	if req.capsule.D11&deallocate != 0 {
+		cmd.Data = req.payload
+	}
+	if res := s.handler.Handle(ctx, cmd); res.AsError() != nil {
+		req.resp.Status = s.completionStatus(res)
+	} else {
+		s.ctrl.noteWrite()
+	}
+	s.enqueueResponse(&response{resp: req.resp})
+}
+
 // ---------- Fabric ----------
 
-func (s *Session) handleFabric(req *Request) error {
+func (s *Session) handleFabric(ctx context.Context, req *Request) error {
 	cmd := &req.capsule
 	switch cmd.FCType {
 	case fcPropertyGet:
 		return s.handlePropertyGet(req)
 	case fcPropertySet:
-		return s.handlePropertySet(req)
+		return s.handlePropertySet(ctx, req)
 	case fcDisconnect:
 		return s.handleDisconnect(req) // BUG-002
 	}
@@ -656,47 +784,85 @@ func (s *Session) handleFabric(req *Request) error {
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	}
-	var cd ConnectData
+	c := connect{
+		qid: uint16(cmd.D10 >> 16),
+		// BUG-004: SQSIZE zero-based low-16; CATTR bit 2 at D11 bit 18.
+		queueSize:  uint16(cmd.D11&0xFFFF) + 1,
+		flowCtlOff: cmd.D11>>16&0x04 != 0,
+		// BUG-003: KATO comes in CDW12 of the Connect. Typical Linux hosts do
+		// not send Set Features 0x0F for it.
+		kato: cmd.D12,
+	}
+	cd := &c.data
 	cd.Unmarshal(req.payload[:connectDataSize])
-
-	qid := uint16(cmd.D10 >> 16)
-	// BUG-004: SQSIZE zero-based low-16; CATTR bit 2 at D11 bit 18.
-	queueSize := uint16(cmd.D11&0xFFFF) + 1
-	cattr := uint8(cmd.D11 >> 16)
-	flowCtlOff := (cattr & 0x04) != 0
 
 	if s.expectedSubNQN != "" && cd.SubNQN != s.expectedSubNQN {
 		if s.logger != nil {
-			s.logger.Printf("nvme: Connect REJECTED (wrong subsys) host=%q wanted=%q got=%q qid=%d",
-				cd.HostNQN, s.expectedSubNQN, cd.SubNQN, qid)
+			s.logger.Printf("nvme: Connect REJECTED (wrong subsys) %s wanted=%q got=%q qid=%d",
+				s.target.hostText(cd), s.expectedSubNQN, cd.SubNQN, c.qid)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
+		return s.refuseConnect(req, connectDataSubNQN)
 	}
-
-	if qid == 0 {
-		return s.handleAdminConnect(req, &cd, qid, queueSize, flowCtlOff)
-	}
-	return s.handleIOConnect(req, &cd, qid, queueSize, flowCtlOff)
-}
-
-func (s *Session) handleAdminConnect(req *Request, cd *ConnectData, qid, queueSize uint16, flowCtlOff bool) error {
-	if cd.CNTLID != 0xFFFF && cd.CNTLID != 0x0000 {
+	if c.qid == 0 && cd.CNTLID != 0xFFFF && cd.CNTLID != 0x0000 {
 		if s.logger != nil {
 			s.logger.Printf("nvme: admin Connect with preset CNTLID=0x%04x rejected (must be 0xFFFF)",
 				cd.CNTLID)
 		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidParameters, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
+		return s.refuseConnect(req, connectDataCNTLID)
 	}
+	if s.login != nil {
+		return s.startLogin(req, c)
+	}
+	req.resp.Status, req.resp.DW0 = s.enter(ctx, &c)
+	if s.ctrl != nil {
+		s.advanceSQHD()
+	}
+	s.enqueueResponse(&response{resp: req.resp})
+	return nil
+}
+
+// connect is what a Connect asks for.
+type connect struct {
+	data           ConnectData
+	qid, queueSize uint16
+	flowCtlOff     bool
+	kato           uint32
+}
+
+// refuseConnect answers Connect Invalid Parameters for a field of the Connect data.
+func (s *Session) refuseConnect(req *Request, dataOffset uint32) error {
+	req.resp.Status, req.resp.DW0 = invalidConnectData(dataOffset)
+	s.enqueueResponse(&response{resp: req.resp})
+	return nil
+}
+
+// invalidConnectData is Connect Invalid Parameters. The result names the
+// parameter: bit 16 set for a field of the Connect data, and the field's byte
+// offset there, from which a Linux host prints its name.
+func invalidConnectData(dataOffset uint32) (status uint16, result uint32) {
+	return MakeStatusField(SCTCommandSpecific, SCConnectInvalidParameters, true), 1<<16 | dataOffset
+}
+
+// enter makes s a session of the target: it takes the place, for a Connect or
+// for the proof of its login. It returns the status and the result for the
+// Connect. s.ctrl is set only when s is in.
+func (s *Session) enter(ctx context.Context, c *connect) (status uint16, result uint32) {
+	cd := &c.data
 	var ctrl *adminController
-	if s.target != nil {
-		ctrl = s.target.allocAdminController(cd.SubNQN, cd.HostNQN, s.target.cfg.VolumeID)
-	} else {
+	var refused uint16
+	var reason string
+	switch {
+	case c.qid != 0:
+		reason = "not found"
+		if s.target != nil {
+			if hook := s.target.testBeforeEntry; hook != nil {
+				hook(c.qid)
+			}
+			ctrl, refused, reason = s.target.enterIO(s, cd)
+		}
+	case s.target != nil:
+		ctrl, refused = s.target.enterAdmin(ctx, s, cd)
+	default:
 		ctrl = &adminController{
 			cntlID:   1,
 			subNQN:   cd.SubNQN,
@@ -704,72 +870,55 @@ func (s *Session) handleAdminConnect(req *Request, cd *ConnectData, qid, queueSi
 			volumeID: "v1",
 		}
 	}
-	s.qid = qid
+	if ctrl == nil {
+		return s.notEntered(c, refused, reason)
+	}
+	s.qid = c.qid
 	s.qidSet = true
 	s.ctrl = ctrl
-	s.queueSize = queueSize
-	s.flowCtlOff = flowCtlOff
-	// BUG-003: plumb KATO from Connect CDW12 into the controller.
-	// V2 fabric.go:41 extracts this at Connect; V3 previously only
-	// accepted KATO via Set Features 0x0F, which typical Linux hosts
-	// do not call. Store unit matches V2 (uint32 round-trip; QA
-	// constraint #2 keeps this store-only, no timer).
-	ctrl.setKATO(req.capsule.D12)
+	s.queueSize, s.flowCtlOff = c.queueSize, c.flowCtlOff
+	if c.qid == 0 {
+		// Store unit matches V2 (uint32 round-trip; QA constraint #2 keeps this
+		// store-only, no timer).
+		ctrl.setKATO(c.kato)
+		if ana := s.handler.ANAProvider(); ana != nil {
+			ctrl.tellANA(ana)
+		}
+	}
 	s.connected.Store(true)
 	if s.target != nil {
-		s.target.stats.adminConnects.Add(1)
+		if c.qid == 0 {
+			s.target.stats.adminConnects.Add(1)
+		} else {
+			s.target.stats.ioConnects.Add(1)
+		}
 	}
 	if s.logger != nil {
-		s.logger.Printf("nvme: admin Connect accepted host=%q subsys=%q cntlid=%d qsize=%d kato=%d",
-			cd.HostNQN, cd.SubNQN, ctrl.cntlID, queueSize, req.capsule.D12)
+		if c.qid == 0 {
+			s.logger.Printf("nvme: admin Connect accepted %s subsys=%q cntlid=%d qsize=%d kato=%d",
+				s.target.hostText(cd), cd.SubNQN, ctrl.cntlID, c.queueSize, c.kato)
+		} else {
+			s.logger.Printf("nvme: IO Connect accepted %s subsys=%q cntlid=%d qid=%d qsize=%d",
+				s.target.hostText(cd), cd.SubNQN, ctrl.cntlID, c.qid, c.queueSize)
+		}
 	}
-	s.advanceSQHD()
-	req.resp.DW0 = uint32(ctrl.cntlID)
-	s.enqueueResponse(&response{resp: req.resp})
-	return nil
+	return 0, uint32(ctrl.cntlID)
 }
 
-func (s *Session) handleIOConnect(req *Request, cd *ConnectData, qid, queueSize uint16, flowCtlOff bool) error {
-	var ctrl *adminController
-	if s.target != nil {
-		ctrl = s.target.lookupAdminController(cd.CNTLID)
-	}
-	if ctrl == nil {
-		if s.logger != nil {
-			s.logger.Printf("nvme: IO Connect qid=%d CNTLID=%d not found", qid, cd.CNTLID)
-		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidHost, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
-	}
-	if cd.SubNQN != ctrl.subNQN {
-		if s.logger != nil {
-			s.logger.Printf("nvme: IO Connect CNTLID=%d SubNQN mismatch: got %q want %q",
-				cd.CNTLID, cd.SubNQN, ctrl.subNQN)
-		}
-		req.resp.Status = MakeStatusField(SCTCommandSpecific,
-			SCConnectInvalidHost, true)
-		s.enqueueResponse(&response{resp: req.resp})
-		return nil
-	}
-	s.qid = qid
-	s.qidSet = true
-	s.ctrl = ctrl
-	s.queueSize = queueSize
-	s.flowCtlOff = flowCtlOff
-	s.connected.Store(true)
-	if s.target != nil {
-		s.target.stats.ioConnects.Add(1)
-	}
+// notEntered logs why a Connect gets no place and returns its answer. refused is
+// 0 when a data queue names a controller that does not fit.
+func (s *Session) notEntered(c *connect, refused uint16, reason string) (status uint16, result uint32) {
 	if s.logger != nil {
-		s.logger.Printf("nvme: IO Connect accepted host=%q subsys=%q cntlid=%d qid=%d qsize=%d",
-			cd.HostNQN, cd.SubNQN, ctrl.cntlID, qid, queueSize)
+		if c.qid == 0 {
+			s.logger.Printf("nvme: admin Connect refused, status 0x%04x: %s", refused, s.target.hostText(&c.data))
+		} else {
+			s.logger.Printf("nvme: IO Connect qid=%d CNTLID=%d %s", c.qid, c.data.CNTLID, reason)
+		}
 	}
-	s.advanceSQHD()
-	req.resp.DW0 = uint32(ctrl.cntlID)
-	s.enqueueResponse(&response{resp: req.resp})
-	return nil
+	if refused == 0 {
+		return invalidConnectData(connectDataCNTLID)
+	}
+	return refused, 0
 }
 
 func (s *Session) recordReadCommand() {
@@ -873,9 +1022,6 @@ func (s *Session) handleDisconnect(req *Request) error {
 
 func (s *Session) close() {
 	if s.closed.CompareAndSwap(false, true) {
-		if s.qid == 0 && s.ctrl != nil && s.target != nil {
-			s.target.releaseAdminController(s.ctrl.cntlID)
-		}
 		_ = s.conn.Close()
 	}
 }

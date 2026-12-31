@@ -7,7 +7,6 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -23,7 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
@@ -277,10 +276,7 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
 	})
 	for _, size := range []uint64{1, 2} {
 		keep := size == 1
-		req := sftp.NewRequest("Setstat", "/b/f")
-		req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
-		req.Attrs = binary.BigEndian.AppendUint64(nil, size)
-		if err := fs.setFileStat("/buckets/b/f", req.AttrFlags(), req.Attributes()); err != nil {
+		if err := fs.setFileStat("/buckets/b/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: size}); err != nil {
 			t.Fatalf("setstat size %d: %v", size, err)
 		}
 		got := fake.lastUpdate.Entry.Attributes
@@ -298,10 +294,7 @@ func TestSetstatSizeMovesMtime(t *testing.T) {
 		"/buckets/b":   {Name: "b", IsDirectory: true},
 		"/buckets/b/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1}},
 	})
-	req := sftp.NewRequest("Setstat", "/b/f")
-	req.Flags = 1 // SSH_FILEXFER_ATTR_SIZE
-	req.Attrs = binary.BigEndian.AppendUint64(nil, 0)
-	if err := fs.setFileStat("/buckets/b/f", req.AttrFlags(), req.Attributes()); err != nil {
+	if err := fs.setFileStat("/buckets/b/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{}); err != nil {
 		t.Fatalf("setstat size 0: %v", err)
 	}
 	if got := fake.lastUpdate.Entry.Attributes.Mtime; got <= 1 {

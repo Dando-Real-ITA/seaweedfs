@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -70,6 +71,8 @@ func TestRecoveryIndexAndReplicaMatrix(t *testing.T) {
 	runPitrShellCommand(t, env, "volume.vacuum.disable")
 	runPitrShellCommand(t, env, "fs.mkdir", "/matrix")
 	runPitrShellCommand(t, env, "fs.mkdir", "/recovered")
+	runPitrShellCommand(t, env, "fs.mkdir", "/replicated")
+	runPitrShellCommand(t, env, "fs.configure", "-locationPrefix=/replicated/", "-replication=001", "-apply")
 
 	layouts := []*recoveryMatrixLayout{
 		{collection: "regular"},
@@ -150,6 +153,7 @@ func TestRecoveryIndexAndReplicaMatrix(t *testing.T) {
 	for _, layout := range layouts {
 		layout.event = recoveryEventFor(t, list, layout.source(), "delete")
 		restoreRecoveryMatrixLayout(t, env, cluster, layout, since, until, "all")
+		restoreRecoveryMatrixReplicated(t, env, cluster, layout, since, until)
 	}
 	// Restore through each replica alone: the other server is down.
 	for i, keep := range cluster.volumes {
@@ -233,6 +237,32 @@ func restoreRecoveryMatrixLayout(t *testing.T, env *shell.CommandEnv, cluster *p
 		t.Fatalf("restore of %s via %s: %s", layout.source(), via, output)
 	}
 	assertPitrFile(t, cluster, destination, string(layout.contents))
+}
+
+// restoreRecoveryMatrixReplicated restores onto a replicated destination and
+// reads the restored chunk from each volume server, so a restore that wrote
+// only the assigned holder fails.
+func restoreRecoveryMatrixReplicated(t *testing.T, env *shell.CommandEnv, cluster *pitrIntegrationCluster, layout *recoveryMatrixLayout, since, until string) {
+	t.Helper()
+	destination := "/replicated/" + layout.collection + ".bin"
+	runPitrShellCommand(t, env, "fs.recovery.restore",
+		"-path", "/matrix", "-since", since, "-until", until, "-event", layout.event, "-to", destination)
+	assertPitrFile(t, cluster, destination, string(layout.contents))
+	for _, chunk := range lookupPitrEntry(t, env, destination).GetChunks() {
+		want := layout.contents[chunk.GetOffset() : chunk.GetOffset()+int64(chunk.GetSize())]
+		for _, volume := range cluster.volumes {
+			resp, err := http.Get("http://" + cluster.address(volume.port) + "/" + chunk.GetFileIdString())
+			if err != nil {
+				t.Fatalf("read restored chunk %s on %s: %v", chunk.GetFileIdString(), volume.name, err)
+			}
+			got, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, want) {
+				t.Errorf("restored chunk %s on %s: status %d, %d bytes, err %v; want the %d restored bytes",
+					chunk.GetFileIdString(), volume.name, resp.StatusCode, len(got), readErr, len(want))
+			}
+		}
+	}
 }
 
 // waitForRecoveryVolumeCopies waits until both the shell's master client and

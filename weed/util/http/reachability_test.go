@@ -8,17 +8,19 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
 )
 
 func forgetUnreachable(t *testing.T) {
 	t.Helper()
 	forget := func() {
-		unreachable.Range(func(host, _ any) bool {
-			unreachable.Delete(host)
-			return true
-		})
+		unreachable.Clear()
+		damaged.Clear()
 	}
 	forget()
 	t.Cleanup(func() {
@@ -48,6 +50,22 @@ func TestReachableFirstTriesUnansweringHostLast(t *testing.T) {
 	assertOrder(t, ReachableFirst(urls), urls[1], urls[2], urls[0])
 	recordReachable("a:8080")
 	assertOrder(t, ReachableFirst(urls), urls...)
+}
+
+func TestReachableFirstTriesADamagedCopyLast(t *testing.T) {
+	forgetUnreachable(t)
+	a, b, other := "http://a:8080/3,x", "http://b:8080/3,x", "http://a:8080/3,y"
+
+	recordDamaged(a)
+	assertOrder(t, ReachableFirst([]string{a, b}), b, a)
+	assertOrder(t, ReachableFirst([]string{other, b}), other, b)
+
+	damaged.Store(a, time.Now().Add(-damagedRetryInterval))
+	assertOrder(t, ReachableFirst([]string{a, b}), a, b)
+	recordDamaged(other)
+	if _, found := damaged.Load(a); found {
+		t.Fatal("what is not used any more is kept")
+	}
 }
 
 func expireUnreachable(t *testing.T, host string) {
@@ -226,5 +244,25 @@ func TestRetriedFetchChunkDataTriesUnansweringServerLast(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(hangups); got != 1 {
 		t.Fatalf("the server that hung up was tried %d times, want once", got)
+	}
+}
+
+func TestReadUrlAsStreamUsesContextHttpClient(t *testing.T) {
+	forgetUnreachable(t)
+	var used atomic.Bool
+	client := &util_http_client.HTTPClient{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		used.Store(true)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data")), Request: r}, nil
+	})}}
+	ctx := WithHttpClient(context.Background(), client)
+	var got []byte
+	if _, err := ReadUrlAsStream(ctx, "http://127.0.0.1:1/3,01", "", nil, false, true, 0, 0, func(data []byte) { got = append(got, data...) }); err != nil {
+		t.Fatal(err)
+	}
+	if !used.Load() || string(got) != "data" {
+		t.Fatalf("context client used %v, got %q", used.Load(), got)
+	}
+	if WithHttpClient(ctx, nil) != ctx {
+		t.Fatal("a nil client must leave the context unchanged")
 	}
 }

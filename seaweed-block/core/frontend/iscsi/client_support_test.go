@@ -34,6 +34,8 @@ type loginOptions struct {
 	SessionType   string // "" → "Normal"
 	TargetName    string // "" → "iqn.2026-04.example.v3:v1"
 	InitiatorName string // "" → "iqn.2026-04.example.host:test"
+
+	OmitMaxRecvDataSegmentLength bool // false → 262144 is declared
 }
 
 func dialAndLogin(t *testing.T, addr string) *testClient {
@@ -42,6 +44,29 @@ func dialAndLogin(t *testing.T, addr string) *testClient {
 }
 
 func dialAndLoginOpts(t *testing.T, addr string, opts loginOptions) *testClient {
+	t.Helper()
+	c := dialAndRequestLogin(t, addr, opts)
+	resp, err := iscsi.ReadPDU(c.conn)
+	if err != nil {
+		t.Fatalf("read login resp: %v", err)
+	}
+	if resp.Opcode() != iscsi.OpLoginResp {
+		t.Fatalf("login resp opcode=%s want LoginResp", iscsi.OpcodeName(resp.Opcode()))
+	}
+	if resp.LoginStatusClass() != iscsi.LoginStatusSuccess {
+		t.Fatalf("login status class=0x%02x want Success", resp.LoginStatusClass())
+	}
+	if !resp.LoginTransit() {
+		t.Fatalf("login resp did not grant transit")
+	}
+	c.tsih = resp.TSIH()
+	c.statSN = resp.StatSN()
+	return c
+}
+
+// dialAndRequestLogin sends the login of dialAndLoginOpts and does not read
+// its answer.
+func dialAndRequestLogin(t *testing.T, addr string, opts loginOptions) *testClient {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
@@ -82,7 +107,9 @@ func dialAndLoginOpts(t *testing.T, addr string, opts loginOptions) *testClient 
 	}
 	params.Set("HeaderDigest", "None")
 	params.Set("DataDigest", "None")
-	params.Set("MaxRecvDataSegmentLength", "262144")
+	if !opts.OmitMaxRecvDataSegmentLength {
+		params.Set("MaxRecvDataSegmentLength", "262144")
+	}
 	params.Set("InitialR2T", "Yes")
 	params.Set("ImmediateData", "Yes")
 	req.DataSegment = params.Encode()
@@ -90,22 +117,6 @@ func dialAndLoginOpts(t *testing.T, addr string, opts loginOptions) *testClient 
 	if err := iscsi.WritePDU(conn, req); err != nil {
 		t.Fatalf("write login: %v", err)
 	}
-	resp, err := iscsi.ReadPDU(conn)
-	if err != nil {
-		t.Fatalf("read login resp: %v", err)
-	}
-	if resp.Opcode() != iscsi.OpLoginResp {
-		t.Fatalf("login resp opcode=%s want LoginResp", iscsi.OpcodeName(resp.Opcode()))
-	}
-	if resp.LoginStatusClass() != iscsi.LoginStatusSuccess {
-		t.Fatalf("login status class=0x%02x want Success", resp.LoginStatusClass())
-	}
-	if !resp.LoginTransit() {
-		t.Fatalf("login resp did not grant transit")
-	}
-	c.tsih = resp.TSIH()
-	c.cmdSN++
-	c.statSN = resp.StatSN()
 	return c
 }
 

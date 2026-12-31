@@ -67,13 +67,18 @@ func TestDeleteVolumeOnlyGarbage(t *testing.T) {
 
 func TestDeleteVolumeOnlyGarbageRespectsDeletionRetention(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		deletionAge time.Duration
-		retention   time.Duration
-		wantRetain  bool
+		name          string
+		deletionAge   time.Duration
+		retention     time.Duration
+		damagePayload bool
+		wantRetain    bool
 	}{
 		{name: "retained after restart", deletionAge: time.Minute, retention: time.Hour, wantRetain: true},
 		{name: "expired", deletionAge: 2 * time.Hour, retention: time.Hour},
+		// Compaction drops a payload it cannot read back and never reads an
+		// expired one, so neither may block the delete.
+		{name: "retained damaged payload", deletionAge: time.Minute, retention: time.Hour, damagePayload: true, wantRetain: true},
+		{name: "expired damaged payload", deletionAge: 2 * time.Hour, retention: time.Hour, damagePayload: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newTestStore(t, 1)
@@ -94,6 +99,16 @@ func TestDeleteVolumeOnlyGarbageRespectsDeletionRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 			backdateAppendAtNs(t, v, tombstoneOffset.ToActualOffset(), 0, uint64(time.Now().Add(-tc.deletionAge).UnixNano()))
+			if tc.damagePayload {
+				_, payloadOffset, _, err := v.nm.ReadIndexEntry(int64(v.nm.IndexFileSize()/types.NeedleMapEntrySize) - 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Overwrite the needle id in the payload header.
+				if _, err := v.DataBackend.WriteAt([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, payloadOffset.ToActualOffset()+types.CookieSize); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// Simulate a volume loaded after restart, where this in-memory tally
 			// has not yet been rebuilt by a vacuum.
 			v.deletionAges.reset()

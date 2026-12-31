@@ -57,6 +57,11 @@ func (fs *FilerServer) underNamedLock(ctx context.Context, op, lockName, lockTok
 	if movedTo == "" {
 		return applyErr
 	}
+	for _, p := range paths {
+		if fs.bucketOwner(p) != "" {
+			return fmt.Errorf("%w: %s has a filer of its own, and lock %s is with %s", filer_pb.ErrStoreNotShared, p, lockName, movedTo)
+		}
+	}
 	if isMoved {
 		// the two filers' rings disagree; the sender retries once they agree
 		return filer_pb.LockUnsettledError("lock %s: not the lock's primary, %s is", lockName, movedTo)
@@ -86,7 +91,7 @@ func (fs *FilerServer) checkLockPeersShareStore() error {
 	if ma == nil {
 		return fmt.Errorf("%w: no filer list from the master yet", filer_pb.ErrStoreNotShared)
 	}
-	// A ring change holds the LockRing lock while it waits for this key's
+	// A ring change is not over while its callback waits for this key's
 	// gate, so the members come from the hash ring, which has its own lock.
 	for _, member := range ring.Ring.GetServers() {
 		if !member.Equals(fs.option.Host) && !ma.SharesStore(member) {
@@ -127,7 +132,7 @@ func (fs *FilerServer) createEntryUnderLock(ctx context.Context, req *filer_pb.C
 		resp, err = fs.applyCreateEntry(ctx, req, req.OExcl || conditionIsSet(req.Condition))
 		return err
 	}, func(primary pb.ServerAddress) error {
-		req.IsMoved = true
+		fs.moveCreate(req, primary)
 		return pb.WithFilerClient(false, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			forwarded, e := client.CreateEntry(withCallerAuthContext(ctx), req)
 			if e != nil {
@@ -226,7 +231,9 @@ func (fs *FilerServer) streamRenameEntryUnderLock(req *filer_pb.StreamRenameEntr
 	err := fs.underNamedLock(ctx, "StreamRenameEntry", req.LockName, req.LockToken, req.IsMoved, []util.FullPath{oldPath, newPath}, func(ctx context.Context) error {
 		return fs.streamRenameEntry(ctx, req, stream, false)
 	}, func(primary pb.ServerAddress) error {
-		return fs.relayStreamRenameEntry(ctx, req, stream, primary)
+		return pb.WithFilerClient(true, 0, primary, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			return fs.relayStreamRenameEntry(ctx, req, stream, primary, client)
+		})
 	})
 	return lockRefusalStatus(err)
 }

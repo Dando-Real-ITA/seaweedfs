@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -60,10 +62,7 @@ func SeparateManifestChunks(chunks []*filer_pb.FileChunk) (manifestChunks, nonMa
 // its chunks whole. Deletions and chunk-list comparisons need every referenced
 // chunk, so they pass false.
 func ResolveChunkManifest(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator, cutToSpan bool) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
-	resolver := newChunkManifestResolver(ctx, lookupFileIdFn, invalidator, nil)
-	resolver.cutToSpan = cutToSpan
-	defer resolver.close()
-	return resolver.resolve(chunks, startOffset, stopOffset)
+	return ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, nil, chunks, startOffset, stopOffset, invalidator, cutToSpan)
 }
 
 // cutToManifestSpan returns the chunks a manifest holds, cut to the manifest's
@@ -100,10 +99,29 @@ func cutToManifestSpan(manifest *filer_pb.FileChunk, held []*filer_pb.FileChunk)
 // ResolveChunkManifestWithFilerJwt is ResolveChunkManifest that signs proxied
 // manifest downloads with filerJwtFn instead of the process-wide filer read
 // key, for readers carrying per-source credentials.
-func ResolveChunkManifestWithFilerJwt(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
+func ResolveChunkManifestWithFilerJwt(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64, invalidator CacheInvalidator, cutToSpan bool) (dataChunks, manifestChunks []*filer_pb.FileChunk, manifestResolveErr error) {
+	if !HasChunkManifest(chunks) {
+		// Most files, read and written often: no queue and workers for these.
+		dataChunks, manifestResolveErr = chunksWithin(ctx, chunks, startOffset, stopOffset)
+		return dataChunks, nil, manifestResolveErr
+	}
 	resolver := newChunkManifestResolver(ctx, lookupFileIdFn, invalidator, filerJwtFn)
+	resolver.cutToSpan = cutToSpan
 	defer resolver.close()
 	return resolver.resolve(chunks, startOffset, stopOffset)
+}
+
+// chunksWithin returns the chunks that overlap the range, in a slice of their own.
+func chunksWithin(ctx context.Context, chunks []*filer_pb.FileChunk, startOffset, stopOffset int64) (within []*filer_pb.FileChunk, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, chunk := range chunks {
+		if max(chunk.Offset, startOffset) < min(chunk.Offset+int64(chunk.Size), stopOffset) {
+			within = append(within, chunk)
+		}
+	}
+	return within, nil
 }
 
 type chunkManifestResolveJob struct {
@@ -431,13 +449,33 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 		glog.ErrorfCtx(ctx, "operation LookupFileId %s failed, err: %v", fileId, err)
 		return err
 	}
-	var jwt string
-	if filerJwtFn != nil && len(urlStrings) > 0 && util_http.IsProxyChunkUrl(urlStrings[0]) {
-		jwt = string(filerJwtFn(false))
-	} else {
-		jwt = ChunkReadJwt(urlStrings, fileId)
+	selectJwt := func(urls []string) string {
+		if filerJwtFn != nil && len(urls) > 0 && util_http.IsProxyChunkUrl(urls[0]) {
+			return string(filerJwtFn(false))
+		}
+		return ChunkReadJwt(urls, fileId)
 	}
-	if _, err = retriedStreamFetchChunkData(ctx, bytesBuffer, urlStrings, jwt, cipherKey, isGzipped, true, 0, 0, refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)); err == nil {
+	refresh := refreshUrls(ctx, invalidator, lookupFileIdFn, fileId)
+	refreshed := false
+	if lookup := refresh; lookup != nil {
+		// the fallback below must not refetch from servers this read moved to
+		refresh = func() []string {
+			refreshed = true
+			fresh := lookup()
+			if len(fresh) > 0 {
+				urlStrings = fresh
+			}
+			return fresh
+		}
+	}
+	fetch := func(urls []string, refresh util_http.RefreshUrlsFunc) error {
+		return retryChunkPasses(ctx, urls, refresh, func(urls []string) (failed, retryable bool, err error) {
+			data, failed, retryable, err := util_http.ReadWholeChunk(ctx, urls, func() string { return selectJwt(urls) }, cipherKey, isGzipped)
+			bytesBuffer.Write(data)
+			return failed, retryable, err
+		})
+	}
+	if err = fetch(urlStrings, refresh); err == nil {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -445,15 +483,79 @@ func fetchWholeChunk(ctx context.Context, bytesBuffer *bytes.Buffer, lookupFileI
 		// stream error it provoked is a symptom, not the cause
 		return ctxErr
 	}
-	// The inner loop refreshes locations and retries even a single volume.
-	return err
+	if refreshed {
+		// the retries already looked the locations up again
+		return err
+	}
+	return retryFetchWithFreshLocations(ctx, invalidator, lookupFileIdFn, fileId, urlStrings, err, func(newUrls []string) error {
+		return fetch(newUrls, nil)
+	})
 }
 
 // retriedStreamFetchChunkData streams a chunk from the first location that
 // answers. refreshUrls may be nil; when a location failed and a later one
 // answered, it is called so the reads that follow start from a fresh list.
-func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, jwt string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
-	return fetchChunkDataWithRetry(ctx, writer, urlStrings, func() string { return jwt }, cipherKey, isGzipped, isFullChunk, offset, size, refreshUrls)
+// selectJwt is called for every request, so a read that waits out an overload
+// does not carry a token that expired meanwhile.
+func retriedStreamFetchChunkData(ctx context.Context, writer io.Writer, urlStrings []string, selectJwt func() string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, size int, refreshUrls util_http.RefreshUrlsFunc) (written int64, err error) {
+	return fetchChunkDataWithRetry(ctx, writer, urlStrings, selectJwt, cipherKey, isGzipped, isFullChunk, offset, size, refreshUrls)
+}
+
+// retryChunkPasses runs pass, which asks each location once, until it succeeds
+// or is not worth another try.
+func retryChunkPasses(ctx context.Context, urlStrings []string, refreshUrls util_http.RefreshUrlsFunc, pass func(urls []string) (failed, retryable bool, err error)) (err error) {
+
+	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
+		// Check for context cancellation before starting retry loop
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		var failed, shouldRetry bool
+		failed, shouldRetry, err = pass(util_http.ReachableFirst(urlStrings))
+		if err == nil && failed && refreshUrls != nil {
+			refreshUrls()
+		}
+		// Unlike upstream, transient failures retry with backoff even without
+		// a mount's retry time budget, so a single-replica volume that is
+		// briefly busy does not fail the read (see fetchChunkDataWithRetry).
+		if errors.Is(err, util_http.ErrNotFound) {
+			break
+		}
+		if err != nil && shouldRetry {
+			if refreshUrls != nil {
+				// a stale list is not an overload to wait out
+				fresh := refreshUrls()
+				refreshUrls = nil
+				if len(fresh) > 0 && !util_http.SameUrls(urlStrings, fresh) {
+					urlStrings = fresh
+					continue
+				}
+			}
+			// after the lookup, so the time it took counts against the budget
+			waitTime, ok := backoff.Next(err)
+			if !ok {
+				break
+			}
+			glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
+			// Sleep with proper context cancellation and timer cleanup
+			timer := time.NewTimer(waitTime)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+				// Continue with retry
+			}
+		} else {
+			break
+		}
+	}
+
+	return err
+
 }
 
 // SmallChunkManifestBatch is how many chunks under smallChunkSize fold into one

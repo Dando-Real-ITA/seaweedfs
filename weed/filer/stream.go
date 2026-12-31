@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -140,6 +141,52 @@ func WriteInlineContent(w io.Writer, content []byte, offset, size int64) error {
 	return writeZero(w, size)
 }
 
+// StreamFile writes a whole file, and caches it from its remote first if it has no
+// local data yet.
+func StreamFile(client filer_pb.SeaweedFilerClient, masterClient wdclient.HasLookupFileIdFunction, writer io.Writer, dir, name string) error {
+	respLookupEntry, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
+		Name:      name,
+		Directory: dir,
+	})
+	if err != nil {
+		return err
+	}
+
+	entry := respLookupEntry.Entry
+	size, uncached := streamSize(entry)
+
+	// a file of a mounted remote has no chunks until it is cached
+	if uncached {
+		resp, err := client.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+			Directory: dir,
+			Name:      name,
+		})
+		if err != nil {
+			return fmt.Errorf("cache from remote: %w", err)
+		}
+		// the filer answers with the file it has now, which may be another one
+		entry = resp.Entry
+		if size, uncached = streamSize(entry); uncached {
+			return errors.New("cache from remote: the file changed and is not cached")
+		}
+	}
+
+	// inline content, with zeros past its end if the file was grown
+	if size == int64(len(entry.Content)) || entry.IsInlineFile() {
+		return WriteInlineContent(writer, entry.Content, 0, size)
+	}
+
+	return StreamContent(masterClient, writer, entry.GetChunks(), 0, size)
+}
+
+// streamSize returns how much to read of a file, and whether it has to be
+// cached from its remote first.
+func streamSize(entry *filer_pb.Entry) (size int64, uncached bool) {
+	// some writers of inline content leave FileSize at zero
+	size = max(int64(FileSize(entry)), int64(len(entry.Content)))
+	return size, entry.IsInRemoteOnly() && size > int64(len(entry.Content))
+}
+
 // paddedContent reads as inline content followed by zeros.
 type paddedContent []byte
 
@@ -233,7 +280,14 @@ func retryFetchWithFreshLocations(ctx context.Context, invalidator CacheInvalida
 }
 
 func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, jwtFunc VolumeServerJwtFunction, chunks []*filer_pb.FileChunk, offset int64, size int64, downloadMaxBytesPs int64) (DoStreamContent, error) {
-	glog.V(4).InfofCtx(ctx, "prepare to stream content for chunks: %d", len(chunks))
+	return PrepareStreamContentWithPrefetch(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs, 1)
+}
+
+// PrepareStreamContentWithPrefetch is PrepareStreamContentWithThrottler with
+// up to prefetchAhead chunk views read at once, each streaming through a pipe
+// (see chunkPrefetcher); 0 or 1 reads them one after another.
+func PrepareStreamContentWithPrefetch(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, jwtFunc VolumeServerJwtFunction, chunks []*filer_pb.FileChunk, offset int64, size int64, downloadMaxBytesPs int64, prefetchAhead int) (DoStreamContent, error) {
+	glog.V(4).InfofCtx(ctx, "prepare to stream content with prefetch=%d for chunks: %d", prefetchAhead, len(chunks))
 	visibles, err := NonOverlappingVisibleIntervals(ctx, masterClient.GetLookupFileIdFunction(), chunks, offset, offset+size)
 	if err != nil {
 		return nil, err
@@ -279,9 +333,18 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 		fileId2Url[chunkView.FileId] = urlStrings
 	}
 
+	invalidator, _ := masterClient.(CacheInvalidator)
+	fetch := func(cv *ChunkView) func(ctx context.Context, w io.Writer) (int64, error) {
+		fileId, urls := cv.FileId, fileId2Url[cv.FileId]
+		return func(ctx context.Context, w io.Writer) (int64, error) {
+			return fetchChunkDataWithRetry(ctx, w, urls, func() string { return jwtFunc(fileId) }, cv.CipherKey, cv.IsGzipped, cv.IsFullChunk(), cv.OffsetInChunk, int(cv.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), fileId))
+		}
+	}
 	return func(writer io.Writer) error {
 		downloadThrottler := util.NewWriteThrottler(downloadMaxBytesPs)
 		remaining := size
+		prefetcher := newChunkPrefetcher(ctx, prefetchAhead, fetch, nil)
+		defer prefetcher.close()
 		for x := chunkViews.Front(); x != nil; x = x.Next {
 			chunkView := x.Value
 			if offset < chunkView.ViewOffset {
@@ -294,11 +357,9 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 				}
 				offset = chunkView.ViewOffset
 			}
-			urlStrings := fileId2Url[chunkView.FileId]
 			start := time.Now()
-			fileId := chunkView.FileId
-			invalidator, _ := masterClient.(CacheInvalidator)
-			_, err := fetchChunkDataWithRetry(ctx, writer, urlStrings, func() string { return jwtFunc(fileId) }, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), refreshUrls(ctx, invalidator, masterClient.GetLookupFileIdFunction(), chunkView.FileId))
+			prefetcher.advance(x)
+			_, err := prefetcher.write(ctx, writer, chunkView, fetch)
 
 			if err != nil && ctx.Err() != nil {
 				return ctx.Err()
@@ -327,12 +388,14 @@ func PrepareStreamContentWithThrottler(ctx context.Context, masterClient wdclien
 }
 
 // PrepareStreamContentWithCache streams retained chunks from the download cache
-// and reads cache misses directly from the volume servers.
+// and reads cache misses directly from the volume servers. Without a cache,
+// and for chunks the cache cannot hold, StreamPrefetchAhead views are read at
+// once.
 func PrepareStreamContentWithCache(ctx context.Context, masterClient wdclient.HasLookupFileIdFunction, jwtFunc VolumeServerJwtFunction, chunks []*filer_pb.FileChunk, offset int64, size int64, downloadMaxBytesPs int64, caches ...*DownloadCache) (DoStreamContent, error) {
 	if len(caches) > 0 && caches[0] != nil {
 		return prepareCachedStreamContent(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs, caches[0], nil)
 	}
-	return PrepareStreamContentWithThrottler(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs)
+	return PrepareStreamContentWithPrefetch(ctx, masterClient, jwtFunc, chunks, offset, size, downloadMaxBytesPs, StreamPrefetchAhead)
 }
 
 // PrepareStreamContentWithCacheSnapshot records preparation-time cache availability
@@ -618,29 +681,12 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return c.rememberSourceError(err)
 	}
-	var buffer bytes.Buffer
-	// pre-size to the known chunk size; avoids bytes.Buffer's doubling regrowth
-	buffer.Grow(int(chunkView.ViewSize))
-	var shouldRetry bool
-	jwt := ChunkReadJwt(urlStrings, chunkView.FileId)
-	for _, urlString := range urlStrings {
-		shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
-			buffer.Write(data)
-		})
-		if !shouldRetry {
-			break
-		}
-		if err != nil {
-			glog.V(1).Infof("read %s failed, err: %v", chunkView.FileId, err)
-			buffer.Reset()
-		} else {
-			break
-		}
+	buffer := make([]byte, chunkView.ViewSize)
+	if err = util_http.ReadChunk(ctx, buffer, urlStrings, ChunkReadJwt(urlStrings, chunkView.FileId), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk); err != nil {
+		// Wrapped, as a bare io.ErrUnexpectedEOF ends a log file for its readers.
+		return c.rememberSourceError(fmt.Errorf("read chunk %s: %w", chunkView.FileId, err))
 	}
-	if err != nil {
-		return c.rememberSourceError(err)
-	}
-	c.buffer = buffer.Bytes()
+	c.buffer = buffer
 	c.bufferOffset = chunkView.ViewOffset
 	c.chunk = chunkView.FileId
 	c.rememberBufferedChunk(chunkView.ViewOffset, c.buffer)

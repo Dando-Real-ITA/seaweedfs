@@ -53,12 +53,24 @@ func (pw *PageWriter) FlushData() error {
 	return pw.randomWriter.FlushData()
 }
 
+func (pw *PageWriter) SealData() {
+	pw.randomWriter.SealData()
+}
+
 func (pw *PageWriter) HasWrites() bool {
 	return pw.randomWriter.HasWrites()
 }
 
 func (pw *PageWriter) HasPendingUploads() bool {
 	return pw.randomWriter.HasPendingUploads()
+}
+
+func (pw *PageWriter) HasLostUploads() bool {
+	return pw.randomWriter.HasLostUploads()
+}
+
+func (pw *PageWriter) EachUnstored(fn func(start, stop int64)) {
+	pw.randomWriter.EachUnstored(fn)
 }
 
 func (pw *PageWriter) ReadDirtyDataAt(data []byte, offset int64, tsNs int64) (maxStop int64, err error) {
@@ -95,8 +107,8 @@ func (pw *PageWriter) Destroy() {
 	pw.randomWriter.Destroy()
 }
 
-func (pw *PageWriter) EvictOneWritableChunk() bool {
-	return pw.randomWriter.EvictOneWritableChunk()
+func (pw *PageWriter) EvictOneWritableChunk(inUse bool) bool {
+	return pw.randomWriter.EvictOneWritableChunk(inUse)
 }
 
 func (pw *PageWriter) ProactiveFlush(nowNs, idleThresholdNs, maxHoldNs, fillRatio int64, frontierLag int, isSequential bool) bool {

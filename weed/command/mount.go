@@ -87,6 +87,7 @@ type MountOptions struct {
 
 	// FUSE performance options
 	writebackCache          *bool
+	appendDirectIO          *bool
 	asyncDio                *bool
 	nfsExport               *bool
 	cacheSymlink            *bool
@@ -103,10 +104,11 @@ type MountOptions struct {
 }
 
 var (
-	mountOptions       MountOptions
-	mountCpuProfile    *string
-	mountMemProfile    *string
-	mountReadRetryTime *time.Duration
+	mountOptions        MountOptions
+	mountCpuProfile     *string
+	mountMemProfile     *string
+	mountReadRetryTime  *time.Duration
+	mountRetryTimeLimit *time.Duration
 )
 
 func init() {
@@ -124,14 +126,14 @@ func init() {
 	mountOptions.diskType = cmdMount.Flag.String("disk", "", "[hdd|ssd|<tag>] hard drive or solid state drive or any tag")
 	mountOptions.ttlSec = cmdMount.Flag.Int("ttl", 0, "file ttl in seconds")
 	mountOptions.chunkSizeLimitMB = cmdMount.Flag.Int("chunkSizeLimitMB", 2, "local write buffer size, also chunk large files")
-	mountOptions.concurrentWriters = cmdMount.Flag.Int("concurrentWriters", 128, "limit concurrent goroutine writers")
+	mountOptions.concurrentWriters = cmdMount.Flag.Int("concurrentWriters", 128, "limit concurrent goroutine writers; 0 for no limit")
 	mountOptions.concurrentReaders = cmdMount.Flag.Int("concurrentReaders", 128, "limit concurrent chunk fetches for read operations")
 	mountOptions.volumeReadAuth = cmdMount.Flag.Bool("volumeReadAuth", false, "read chunks with the exact-fid tokens the filer returns (LookupDirectoryEntries read_auth) instead of signing with jwt.signing.read.key")
 	mountOptions.memoryLimitMB = cmdMount.Flag.Int64("memoryLimitMB", 0, "soft Go runtime memory limit in MiB; 0 keeps GOMEMLIMIT or 90% of the cgroup memory limit; leave headroom below the container limit")
 	mountOptions.readerCacheSizeMB = cmdMount.Flag.Int64("readerCacheSizeMB", 256, "memory budget in MiB for downloaded and in-flight reader buffers across all files; must fit the largest pooled chunk buffer")
 	mountOptions.cacheDirForRead = cmdMount.Flag.String("cacheDir", os.TempDir(), "local cache directory for file chunks and meta data")
 	mountOptions.cacheSizeMBForRead = cmdMount.Flag.Int64("cacheCapacityMB", 128, "file chunk read cache capacity in MB")
-	mountOptions.cacheMemoryEntries = cmdMount.Flag.Int64("cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small file chunks kept in memory (0 disables memory caching)")
+	mountOptions.cacheMemoryEntries = cmdMount.Flag.Int64("cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "memory for small file chunks, as a count of 1 MiB chunks (0 disables memory caching)")
 	mountOptions.cacheFillWorkers = cmdMount.Flag.Int("cacheFillWorkers", defaultCacheFillConcurrency, "background workers filling whole chunks into the read cache")
 	mountOptions.cacheFillQueueSize = cmdMount.Flag.Int("cacheFillQueueSize", defaultCacheFillQueueSize, "maximum queued read cache fills; excess prefetches are skipped")
 	mountOptions.cacheFillWait = cmdMount.Flag.Duration("cacheFillWait", defaultCacheFillWait, "how long a read waits for a pending fill of its chunk before reading the volume server")
@@ -180,7 +182,8 @@ func init() {
 
 	mountCpuProfile = cmdMount.Flag.String("cpuprofile", "", "cpu profile output file")
 	mountMemProfile = cmdMount.Flag.String("memprofile", "", "memory profile output file")
-	mountReadRetryTime = cmdMount.Flag.Duration("readRetryTime", 6*time.Second, "maximum read retry wait time")
+	mountReadRetryTime = cmdMount.Flag.Duration("readRetryTime", 6*time.Second, "longest wait between two retries of a read or a write; under -retryTimeLimit a server's Retry-After can ask for longer")
+	mountRetryTimeLimit = cmdMount.Flag.Duration("retryTimeLimit", 0, "keep retrying an operation the cluster asked to retry later, or that failed transiently, for up to this long before returning an I/O error; 0 keeps the default attempt count")
 
 	// Distributed lock for cross-mount write coordination
 	mountOptions.distributedLock = cmdMount.Flag.Bool("dlm", false, "coordinate writes across mounts (only one mount writes a file at a time) and honor POSIX advisory locks (flock/fcntl) across mounts by routing them to the owner filer")
@@ -194,6 +197,7 @@ func init() {
 
 	// FUSE performance options
 	mountOptions.writebackCache = cmdMount.Flag.Bool("writebackCache", false, "enable FUSE writeback cache for improved write performance (at risk of data loss on crash)")
+	mountOptions.appendDirectIO = cmdMount.Flag.Bool("appendDirectIO", false, "open files for appending (O_APPEND) with direct I/O, so that each write reaches the mount whole and records that several mounts append to one file stay intact. The cost: appends bypass the kernel page cache, and a file opened with O_APPEND cannot be mapped with MAP_SHARED. No effect with -writebackCache or on macOS")
 	mountOptions.asyncDio = cmdMount.Flag.Bool("asyncDio", false, "enable async direct I/O for better concurrency")
 	mountOptions.nfsExport = cmdMount.Flag.Bool("nfsExport", false, "support file handles that outlive the kernel's inode cache or, without -filer.tokenFile, a mount restart, for re-exporting the mount over NFS")
 	mountOptions.cacheSymlink = cmdMount.Flag.Bool("cacheSymlink", false, "enable symlink caching to reduce metadata lookups")

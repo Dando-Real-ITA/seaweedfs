@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,16 @@ var streamHedgeAnswerDelay, streamHedgeStallDelay = util_http.ChunkReadHedgeDela
 // errAttemptDropped stops a request whose bytes are no longer wanted.
 var errAttemptDropped = errors.New("chunk request dropped")
 
+// errAttemptDiffers stops a request whose data differs from what the stream got.
+var errAttemptDiffers = errors.New("chunk request has other data")
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// disputedPatience is how many stall delays the last request of a pass in which
+// a location had other data is waited for while it is quiet, as no location is
+// left to ask instead.
+const disputedPatience = 10
+
 // fetchChunkDataWithRetry streams a chunk into writer, retrying upstream
 // failures across replicas and, with backoff, the same volume. It refreshes
 // locations at most once per call, and picks jwt for every request, so a
@@ -28,9 +39,14 @@ var errAttemptDropped = errors.New("chunk request dropped")
 //
 // Every byte reaches writer once and in order, whichever request delivered
 // it. A request that fails after writer got part of the chunk is therefore
-// resumed instead of failing the read: a plain chunk asks the next location
-// for the range still missing, while a ciphered or gzipped chunk, which can
-// only be read whole, is read again with the part already written skipped.
+// resumed instead of failing the read: a plain range asks the next location
+// for the rest of it, while a whole chunk is read again with the part already
+// written skipped. A volume server sends a whole chunk before it knows whether
+// its checksum is right, and breaks off ahead of the last bytes when it is
+// not, so what came from it may be wrong; the next location's copy must have
+// the same data up to there (compared by CRC32C) or it fails, rather than
+// mixing a damaged copy with a good one. Such a copy is asked last for a
+// while. A range is checked before any of it is sent, so its rest is enough.
 // A *bytes.Buffer has published nothing yet, so it is cut back instead and
 // every request into it starts over: it ends up holding one whole response.
 // Like RetriedFetchChunkData, a location that goes quiet is hedged on the
@@ -41,7 +57,7 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 	f := &chunkFetch{
 		writer: writer, jwt: jwt, cipherKey: cipherKey, isGzipped: isGzipped,
 		isFullChunk: isFullChunk, offset: offset, size: size,
-		rangeable: cipherKey == nil && !isGzipped && size > 0,
+		rangeable: cipherKey == nil && !isGzipped && size > 0 && !isFullChunk,
 	}
 	if buffer, ok := writer.(*bytes.Buffer); ok {
 		f.buffer, f.bufferStart = buffer, buffer.Len()
@@ -49,7 +65,8 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 	util_http.EarnChunkReadHedge()
 
 	var refreshed bool
-	for waitTime := time.Second; ; waitTime += waitTime / 2 {
+	backoff := util.NewRetryBackoff()
+	for backoff.Retrying() {
 		select {
 		case <-ctx.Done():
 			return f.written, ctx.Err()
@@ -87,7 +104,13 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 		// transient failures must also retry when there is only one volume.
 		// A missing chunk can exist on another location, but repeatedly
 		// asking an unchanged 404 source is not transient I/O.
-		if !pass.retrySameVolume || waitTime >= util.RetryWaitTime {
+		if !pass.retrySameVolume {
+			return f.written, err
+		}
+		// Under a mount's -retryTimeLimit the wait honors the server's
+		// Retry-After; without one, give up before a wait no attempt follows.
+		waitTime, ok := backoff.Next(err)
+		if !ok || !backoff.Retrying() {
 			return f.written, err
 		}
 		glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
@@ -99,6 +122,7 @@ func fetchChunkDataWithRetry(ctx context.Context, writer io.Writer, urlStrings [
 		case <-timer.C:
 		}
 	}
+	return f.written, err
 }
 
 // chunkFetch is one chunk read, possibly spread over several requests.
@@ -110,8 +134,8 @@ type chunkFetch struct {
 	isFullChunk bool
 	offset      int64
 	size        int // expected bytes, or 0 when unknown
-	// rangeable chunks resume with a range request for what is missing;
-	// the others are read again from the start.
+	// rangeable reads resume with a range request for what is missing; the
+	// others are read again from the start and checked against what was written.
 	rangeable bool
 	hedges    int
 	// buffer, when writer is one, restarts with every request
@@ -120,6 +144,8 @@ type chunkFetch struct {
 
 	mu       sync.Mutex // serializes writes and the fields below
 	written  int64
+	crc      uint32 // of the written bytes
+	lastURL  string // the location the last written bytes came from
 	writeErr error
 	writing  atomic.Bool
 	requests []*chunkRequest
@@ -134,8 +160,11 @@ type chunkRequest struct {
 	lastWrite atomic.Int64 // unix nanoseconds the last write ended
 	cancel    context.CancelFunc
 	// guarded by chunkFetch.mu
-	pos       int64 // bytes of the chunk read this request has delivered up to
-	delivered bool  // it moved the stream forward
+	from      int64  // bytes of the chunk read this request started at
+	pos       int64  // bytes of the chunk read this request has delivered up to
+	crc       uint32 // of its data before pos, when it started at 0
+	delivered bool   // it moved the stream forward
+	differs   bool   // its data before what the stream had is not the same
 	dropped   bool
 	finished  bool
 }
@@ -159,8 +188,21 @@ func (f *chunkFetch) deliver(r *chunkRequest, data []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// a request behind a restarted buffer has lost its place
-	if r.dropped || f.writeErr != nil || r.pos > f.written {
+	if r.dropped || r.differs || f.writeErr != nil || r.pos > f.written {
 		return errAttemptDropped
+	}
+	if r.from == 0 {
+		// the data the stream already had must be the same
+		if again := min(f.written-r.pos, int64(len(data))); again > 0 {
+			r.crc = crc32.Update(r.crc, castagnoli, data[:again])
+			r.pos += again
+			data = data[again:]
+			if r.pos == f.written && r.crc != f.crc {
+				r.differs = true
+				r.cancel()
+				return errAttemptDiffers
+			}
+		}
 	}
 	end := r.pos + int64(len(data))
 	if end > f.written {
@@ -181,6 +223,11 @@ func (f *chunkFetch) deliver(r *chunkRequest, data []byte) error {
 		f.writing.Store(false)
 		r.lastWrite.Store(time.Now().UnixNano())
 		f.written += int64(n)
+		f.crc = crc32.Update(f.crc, castagnoli, missing[:n])
+		f.lastURL = r.url
+		if r.from == 0 {
+			r.crc = f.crc
+		}
 		if err == nil && n != len(missing) {
 			err = io.ErrShortWrite
 		}
@@ -200,11 +247,11 @@ func (f *chunkFetch) start(ctx context.Context, url string, hedge bool, results 
 	from := f.written
 	if f.buffer != nil {
 		f.buffer.Truncate(f.bufferStart)
-		f.written, from = 0, 0
+		f.written, f.crc, from = 0, 0, 0
 	} else if !f.rangeable {
 		from = 0
 	}
-	r.pos = from
+	r.from, r.pos = from, from
 	f.requests = append(f.requests, r)
 	f.mu.Unlock()
 
@@ -243,12 +290,31 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 		running    int
 		next       int
 		stopAsking bool
-		hedgeOff   bool
+		noHedgeTil time.Time // no budget was left for a hedge, look again then
 		finalErr   error
 		otherErr   error // a location failed other than with a 404
+		disputed   error // a location had other data than what was written
 	)
 	defer func() {
 		f.mu.Lock()
+		if p.err == nil {
+			// The chunk is here. A location that has not even answered by now
+			// is tried last for a while, like one that cannot be reached, and
+			// the location list it came from may be stale. A request asked
+			// again where the server answered is only waiting for a connection.
+			answered := make(map[string]bool, len(f.requests))
+			for _, r := range f.requests {
+				if r.progress.Answered() {
+					answered[r.url] = true
+				}
+			}
+			for _, r := range f.requests {
+				if !r.finished && !answered[r.url] && time.Since(r.started) >= streamHedgeAnswerDelay {
+					util_http.RecordNoAnswer(r.url)
+					p.failed = true
+				}
+			}
+		}
 		for _, r := range f.requests {
 			if !r.finished {
 				r.dropped = true
@@ -288,18 +354,52 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 		return at, stuck
 	}
 
+	// leavesUnanswering reports whether the read has only asked servers that
+	// did not answer other reads either, unlike the one at url. A read that
+	// starts now asks url first (see ReachableFirst), so this one may as well,
+	// on no budget: all the reads that wait for a server when it hangs are more
+	// than a budget holds, and no other reads fill it once every reader waits.
+	leavesUnanswering := func(url string) bool {
+		if util_http.IsUnanswering(url) {
+			return false
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, r := range f.requests {
+			if !r.finished && !r.dropped && !util_http.IsUnanswering(r.url) {
+				return false
+			}
+		}
+		return true
+	}
+
 	askNext()
 	timer := time.NewTimer(streamHedgeAnswerDelay)
 	defer timer.Stop()
 	for running > 0 {
 		var hedge <-chan time.Time
-		if !stopAsking && !hedgeOff && f.hedges < util_http.MaxChunkReadHedges {
+		// No location is left that could settle which data is right, so the
+		// last one is not waited for without end, nor asked again.
+		lastWait := disputed != nil && next >= len(urls)
+		if lastWait {
+			if at, _ := hedgeAt(); !at.IsZero() {
+				wait := time.Until(at.Add(disputedPatience * streamHedgeStallDelay))
+				if wait < time.Millisecond {
+					wait = time.Millisecond
+				}
+				timer.Reset(wait)
+				hedge = timer.C
+			}
+		} else if !stopAsking && f.hedges < util_http.MaxChunkReadHedges {
 			at, _ := hedgeAt()
 			// a request that answers meanwhile may only be quiet for the
 			// stall delay from then on: look again by then
 			wait := time.Until(at)
 			if wait > streamHedgeStallDelay {
 				wait = streamHedgeStallDelay
+			}
+			if untilBudget := time.Until(noHedgeTil); wait < untilBudget {
+				wait = untilBudget
 			}
 			if wait < time.Millisecond {
 				wait = time.Millisecond
@@ -313,12 +413,25 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 			return p
 		case <-hedge:
 			at, stuck := hedgeAt()
+			if lastWait {
+				if f.writing.Load() || at.IsZero() || time.Now().Before(at.Add(disputedPatience*streamHedgeStallDelay)) {
+					continue
+				}
+				f.mu.Lock()
+				util_http.RecordDamaged(f.lastURL)
+				f.mu.Unlock()
+				p.failed = true
+				p.err, p.retryable = disputed, true
+				return p
+			}
 			if f.writing.Load() || time.Now().Before(at) {
 				continue
 			}
 			var url string
 			unasked := next < len(urls)
 			if unasked {
+				// other reads may have found out since which servers do not answer
+				urls = append(urls[:next:next], util_http.ReachableFirst(urls[next:])...)
 				url = urls[next]
 			} else if stuck != nil {
 				// that server answered: only its connection is stuck
@@ -326,8 +439,8 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 			} else {
 				continue
 			}
-			if !util_http.SpendChunkReadHedge() {
-				hedgeOff = true
+			if free := unasked && leavesUnanswering(url); !free && !util_http.SpendChunkReadHedge() {
+				noHedgeTil = time.Now().Add(streamHedgeAnswerDelay)
 				continue
 			}
 			if unasked {
@@ -341,14 +454,34 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 			running--
 			f.mu.Lock()
 			res.request.finished = true
-			dropped := res.request.dropped
+			dropped, differs, written := res.request.dropped, res.request.differs, f.written
 			writeErr := f.writeErr
+			if res.err == nil && !dropped && !differs {
+				if f.isFullChunk {
+					// a range is right when its own blocks are
+					util_http.ClearDamaged(res.request.url, res.request.started)
+				}
+				for _, r := range f.requests {
+					if r.differs {
+						util_http.RecordDamaged(r.url)
+					}
+				}
+			}
 			f.mu.Unlock()
 			if writeErr != nil {
 				p.err = writeErr
 				return p
 			}
 			if dropped {
+				continue
+			}
+			if differs {
+				disputed = fmt.Errorf("%s has other data than the %d bytes that were passed on", res.request.url, written)
+				otherErr = disputed
+				p.failed = true
+				p.err, p.retryable = disputed, true
+				glog.V(0).InfofCtx(ctx, "read %s failed, err: %v", res.request.url, disputed)
+				askNext()
 				continue
 			}
 			if res.err == nil {
@@ -376,6 +509,13 @@ func (f *chunkFetch) pass(ctx context.Context, urls []string) (p chunkPass) {
 			glog.V(0).InfofCtx(ctx, "read %s failed, err: %v", res.request.url, res.err)
 			askNext()
 		}
+	}
+	if disputed != nil {
+		f.mu.Lock()
+		util_http.RecordDamaged(f.lastURL)
+		f.mu.Unlock()
+		// Asking the same copies again cannot settle which data is right.
+		p.err, p.retrySameVolume = disputed, false
 	}
 	if finalErr != nil {
 		p.err, p.retryable = finalErr, false

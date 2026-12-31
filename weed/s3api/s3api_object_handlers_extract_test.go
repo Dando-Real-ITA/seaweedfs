@@ -6,14 +6,17 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -89,7 +92,7 @@ func TestExtractZipPutObject(t *testing.T) {
 		"sub/b.txt": "world!",
 	})
 	r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
-	r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+	r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
 	rec := httptest.NewRecorder()
 	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
 
@@ -117,6 +120,114 @@ func TestExtractZipPutObject(t *testing.T) {
 	}
 	if _, ok := filerImpl.entries["/buckets/b/dir/archive.zip"]; ok {
 		t.Fatal("archive object itself should not be stored")
+	}
+}
+
+// A snowball upload is a PutObject to its client, also with a zip: it answers
+// with the archive's ETag and no body, and a member that fails fails the request
+// unless errors are ignored.
+func TestExtractSnowballZipAnswersAsPutObject(t *testing.T) {
+	refused := map[string]string{"a.txt": "hello", "../b": "x"}
+	for _, tc := range []struct {
+		name         string
+		members      map[string]string
+		ignoreErrors bool
+		status       int
+		byName       string // a selector that asks for the report
+	}{
+		{"all members written", map[string]string{"a.txt": "hello"}, false, http.StatusOK, ""},
+		{"a member refused", refused, false, http.StatusBadRequest, ""},
+		{"errors ignored", refused, true, http.StatusOK, ""},
+		{"report asked for by header", refused, false, http.StatusOK, "header"},
+		{"report asked for by query", refused, false, http.StatusOK, "query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filerImpl := newExtractTestServer(t)
+			body := makeZipArchive(t, tc.members)
+			r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
+			r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+			if tc.ignoreErrors {
+				r.Header.Set(s3_constants.AmzMetaSnowballIgnoreErrors, "true")
+			}
+			switch tc.byName {
+			case "header":
+				r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			case "query":
+				r.URL.RawQuery = "extract=zip"
+			}
+			rec := httptest.NewRecorder()
+			s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
+
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.byName != "" {
+				var result extractZipResult
+				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Errors) != 1 {
+					t.Fatalf("report = %v %v, want the refused member; body: %s", result.Errors, err, rec.Body.String())
+				}
+			} else if tc.status == http.StatusOK {
+				wantETag := []string{fmt.Sprintf("\"%x\"", md5.Sum(body))}
+				if rec.Body.Len() != 0 || !reflect.DeepEqual(rec.Header()["ETag"], wantETag) {
+					t.Fatalf("ETag = %v, want %v; body: %s", rec.Header()["ETag"], wantETag, rec.Body.String())
+				}
+			} else if !strings.Contains(rec.Body.String(), "<Code>InvalidRequest</Code>") {
+				t.Fatalf("body = %s, want an InvalidRequest error", rec.Body.String())
+			}
+			if _, ok := filerImpl.entries["/buckets/b/dir/a.txt"]; !ok {
+				t.Fatalf("the good member was not written; entries: %v", filerImpl.entries)
+			}
+		})
+	}
+}
+
+func TestExtractZipMembersStoreTags(t *testing.T) {
+	s3a, filerImpl := newExtractTestServer(t)
+
+	body := makeZipArchive(t, map[string]string{"sub/": "", "sub/b.txt": "world!"})
+	r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
+	r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+	r.Header.Set(s3_constants.AmzObjectTagging, "env=prod")
+	rec := httptest.NewRecorder()
+	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{"/buckets/b/dir/sub", "/buckets/b/dir/sub/b.txt"} {
+		entry, ok := filerImpl.entries[want]
+		if !ok {
+			t.Fatalf("member %s was not created; entries: %v", want, filerImpl.entries)
+		}
+		if got := string(entry.Extended[S3TAG_PREFIX+"env"]); got != "prod" {
+			t.Fatalf("member %s tag env = %q, want prod", want, got)
+		}
+	}
+}
+
+func TestExtractZipDirectoryMemberIsAuthorizedAsItsMarkerKey(t *testing.T) {
+	s3a, filerImpl := newExtractTestServer(t)
+	engine := NewBucketPolicyEngine()
+	if err := engine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[`+
+		`{"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b/dir/sub/"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	s3a.policyEngine = engine
+
+	body := makeZipArchive(t, map[string]string{"sub/": "", "other/": ""})
+	r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", bytes.NewReader(body))
+	r.Header.Set(s3_constants.AmzMetaSnowballAutoExtract, "true")
+	rec := httptest.NewRecorder()
+	s3a.extractZipObject(rec, r, "b", "dir/archive.zip", r.Body)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body: %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := filerImpl.entries["/buckets/b/dir/sub"]; ok {
+		t.Fatalf("a Deny on dir/sub/ let the extracted marker through; body: %s", rec.Body.String())
+	}
+	if _, ok := filerImpl.entries["/buckets/b/dir/other"]; !ok {
+		t.Fatalf("marker dir/other/ was not created; body: %s", rec.Body.String())
 	}
 }
 
@@ -174,6 +285,38 @@ func TestExtractZipPutObjectNotAZip(t *testing.T) {
 	}
 	if len(filerImpl.entries) != 0 {
 		t.Fatalf("entries created for invalid zip: %v", filerImpl.entries)
+	}
+}
+
+func TestExtractZipPutObjectDamagedBody(t *testing.T) {
+	s3a, filerImpl := newExtractTestServer(t)
+	archive := string(makeZipArchive(t, map[string]string{"a.txt": "hello"}))
+	chunk := fmt.Sprintf("%x\r\n%s\r\n", len(archive), archive)
+	for _, tc := range []struct{ name, body, trailer, want string }{
+		{"no last chunk", chunk, "", "<Code>IncompleteBody</Code>"},
+		{"a size that is no number", "zip\r\n" + chunk, "", "<Code>IncompleteBody</Code>"},
+		{"wrong checksum", chunk + "0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n", "x-amz-checksum-crc32", "<Code>BadDigest</Code>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/b/dir/archive.zip", strings.NewReader(tc.body))
+			r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			r.Header.Set("X-Amz-Content-Sha256", streamingUnsignedPayload)
+			if tc.trailer != "" {
+				r.Header.Set("X-Amz-Trailer", tc.trailer)
+			}
+			dataReader, errCode := getRequestDataReader(s3a, r)
+			if errCode != s3err.ErrNone {
+				t.Fatalf("getRequestDataReader: %v", errCode)
+			}
+			rec := httptest.NewRecorder()
+			s3a.extractZipObject(rec, r, "b", "dir/archive.zip", dataReader)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("answer = %d %s, want 400 with %s", rec.Code, rec.Body.String(), tc.want)
+			}
+			if len(filerImpl.entries) != 0 {
+				t.Fatalf("entries created from a damaged body: %v", filerImpl.entries)
+			}
+		})
 	}
 }
 
@@ -248,6 +391,74 @@ func TestExtractZipOverLockedMarkerFailsClosedOnLookupError(t *testing.T) {
 			}
 			if !tc.absent && (entry.Attributes.Mime != "locked" || string(entry.Extended[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn) {
 				t.Fatalf("locked marker replaced: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestExtractZipMembersStayOutOfReservedFolders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		path    string
+		member  string
+		entry   *filer_pb.Entry
+		wantErr string
+	}{
+		{
+			name:    "upload folder",
+			path:    "/buckets/b/.uploads/abc",
+			member:  ".uploads/abc/",
+			entry:   &filer_pb.Entry{Name: "abc", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("target.bin")}},
+			wantErr: ".uploads/abc: InvalidRequest",
+		},
+		{
+			name:    "upload part",
+			path:    "/buckets/b/.uploads/abc/0001_x.part",
+			member:  ".uploads/abc/0001_x.part",
+			wantErr: ".uploads/abc/0001_x.part: InvalidRequest",
+		},
+		{
+			name:    "version folder",
+			path:    "/buckets/b/photo.jpg" + s3_constants.VersionsFolder,
+			member:  "photo.jpg" + s3_constants.VersionsFolder + "/",
+			entry:   &filer_pb.Entry{Name: "photo.jpg" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("v1")}},
+			wantErr: "photo.jpg" + s3_constants.VersionsFolder + ": ExistingObjectIsDirectory",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filerImpl := newExtractTestServer(t)
+			if tc.entry != nil {
+				filerImpl.entries[tc.path] = tc.entry
+			}
+
+			content := "x"
+			if strings.HasSuffix(tc.member, "/") {
+				content = ""
+			}
+			body := makeZipArchive(t, map[string]string{tc.member: content, "payload/hello.txt": "hello"})
+			r := httptest.NewRequest(http.MethodPut, "/b/archive.zip", bytes.NewReader(body))
+			r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			rec := httptest.NewRecorder()
+			s3a.extractZipObject(rec, r, "b", "archive.zip", r.Body)
+
+			var result extractZipResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatalf("status %d: %v; body: %s", rec.Code, err, rec.Body.String())
+			}
+			if !reflect.DeepEqual(result.Errors, []string{tc.wantErr}) {
+				t.Fatalf("errors = %v, want [%s]", result.Errors, tc.wantErr)
+			}
+			filerImpl.mu.Lock()
+			defer filerImpl.mu.Unlock()
+			entry := filerImpl.entries[tc.path]
+			if tc.entry == nil {
+				if entry != nil {
+					t.Fatalf("member %s was written: %+v", tc.member, entry)
+				}
+				return
+			}
+			if !reflect.DeepEqual(entry.Extended, tc.entry.Extended) {
+				t.Fatalf("%s replaced: %+v", tc.path, entry)
 			}
 		})
 	}

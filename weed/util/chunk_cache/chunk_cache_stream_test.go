@@ -39,7 +39,7 @@ func within(t *testing.T, what string, f func()) {
 }
 
 func TestStreamingChunkCacheInsertDoesNotBlockOthers(t *testing.T) {
-	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	const cached, slow, other = "1,0000000100000001", "1,0000000200000001", "1,0000000300000001"
 	// Above the memory tier, so reads must hit disk.
@@ -75,7 +75,7 @@ func TestStreamingChunkCacheInsertDoesNotBlockOthers(t *testing.T) {
 }
 
 func TestStreamingSmallChunksUseSharedMemoryTier(t *testing.T) {
-	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 
 	const streamedFID = "1,0000000100000001"
@@ -117,7 +117,7 @@ func TestStreamingSmallChunksUseSharedMemoryTier(t *testing.T) {
 
 func TestStreamingChunkCacheRecycleKeepsPinnedReadsAndDropsStaleInserts(t *testing.T) {
 	// The largest tier has two 8 MiB segments; each 6 MiB chunk fills one.
-	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	const pinned, slow = "1,0000000100000001", "1,0000000200000001"
 	chunk := func(b byte) []byte { return bytes.Repeat([]byte{b}, 6<<20) }
@@ -156,7 +156,7 @@ func TestStreamingChunkCacheRecycleKeepsPinnedReadsAndDropsStaleInserts(t *testi
 
 func TestStreamingChunkCacheCompatibilityAndPersistence(t *testing.T) {
 	dir := t.TempDir()
-	cache := NewTieredChunkCache(16, dir, 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, dir, 32, 1024*1024, nil)
 	const fid = "1,0000000100000001"
 	payload := bytes.Repeat([]byte("streamed chunk"), 10000)
 	if err := cache.SetChunkFromReader(fid, bytes.NewReader(payload), int64(len(payload))); err != nil {
@@ -168,7 +168,7 @@ func TestStreamingChunkCacheCompatibilityAndPersistence(t *testing.T) {
 		t.Fatalf("legacy read n=%d err=%v", n, err)
 	}
 	cache.Shutdown()
-	cache = NewTieredChunkCache(16, dir, 32, 1024*1024, nil)
+	cache = NewTieredChunkCache(16<<20, dir, 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	var part bytes.Buffer
 	hit, err := cache.CopyChunkRange(&part, fid, int64(len(payload)), 17, 100)
@@ -193,7 +193,7 @@ func TestStreamingChunkCacheCompatibilityAndPersistence(t *testing.T) {
 }
 
 func TestStreamingChunkCacheDoesNotPublishFailedEntries(t *testing.T) {
-	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	const fid = "1,0000000100000001"
 	for _, data := range []string{"short", "much too long"} {
@@ -216,7 +216,7 @@ func TestStreamingChunkCacheDoesNotPublishFailedEntries(t *testing.T) {
 func TestStreamingChunkCacheEviction(t *testing.T) {
 	// Largest tier has two 8 MiB segments. Three 6 MiB chunks recycle
 	// the oldest segment, using mount's existing FIFO eviction policy.
-	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	payload := bytes.Repeat([]byte("x"), 6*1024*1024)
 	if !cache.CanRetain(int64(len(payload))) || cache.CanRetain(9*1024*1024) {
@@ -273,7 +273,7 @@ func TestStreamingChunkCacheRealignsPartialTailAfterRestart(t *testing.T) {
 
 func TestDiskCacheAvailableUsesLayerSegmentCount(t *testing.T) {
 	dir := t.TempDir()
-	cache := NewTieredChunkCache(16, dir, 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, dir, 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	if !cache.DiskCacheAvailable() {
 		t.Fatal("default cache unavailable")
@@ -318,7 +318,7 @@ func TestStreamingChunkCacheReservesSpaceWhileFillIsPending(t *testing.T) {
 }
 
 func TestStreamingChunkCacheRepairsWrongLengthEntry(t *testing.T) {
-	cache := NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	const fid = "1,0000000100000001"
 	cache.SetChunk(fid, []byte("short"))

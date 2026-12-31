@@ -288,6 +288,41 @@ func TestPutBucketPolicyHonorsBlockPublicPolicy(t *testing.T) {
 	}
 }
 
+// A policy that is refused is answered with what is wrong with it, and one with a
+// misspelt Condition is refused.
+func TestPutBucketPolicySaysWhatIsWrong(t *testing.T) {
+	const bucket = "said-policy"
+	with := func(element string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Resource":"arn:aws:s3:::said-policy/*",` + element + `}]}`
+	}
+	for _, tc := range []struct{ policy, says string }{
+		{with(`"Action":"s3:GetObject"`), ""},
+		{with(`"Action":"*"`), ""},
+		{with(`"Action":"s3:GetObject","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}`), "Conditions"},
+		{with(`"Action":"iam:GetUser"`), "iam:GetUser"},
+		{with(`"Sid":"no action"`), "action is required"},
+		{strings.ReplaceAll(with(`"Action":"s3:GetObject"`), "said-policy", "other-bucket"), "arn:aws:s3:::other-bucket/*"},
+		{strings.ReplaceAll(with(`"Action":"s3:GetObject"`), "2012-10-17", "2020-01-01"), "2020-01-01"},
+		{`{"Version":`, "JSON"},
+	} {
+		filerImpl := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{"/buckets/" + bucket: {Name: bucket, IsDirectory: true}}}
+		s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"?policy", strings.NewReader(tc.policy)), map[string]string{"bucket": bucket})
+		rr := httptest.NewRecorder()
+		s3a.PutBucketPolicyHandler(rr, r)
+		_, stored := filerImpl.entries["/buckets/"+bucket].Extended[BUCKET_POLICY_METADATA_KEY]
+		if tc.says == "" {
+			require.Equal(t, http.StatusNoContent, rr.Code, "%s: %s", tc.policy, rr.Body)
+			require.True(t, stored, tc.policy)
+			continue
+		}
+		require.Equal(t, http.StatusBadRequest, rr.Code, tc.policy)
+		require.Contains(t, rr.Body.String(), "<Code>MalformedPolicy</Code>", tc.policy)
+		require.Contains(t, rr.Body.String(), tc.says, tc.policy)
+		require.False(t, stored, tc.policy)
+	}
+}
+
 func TestIsPublicPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		statement string
@@ -399,16 +434,24 @@ func (f *racingBucketEntryFiler) UpdateEntry(ctx context.Context, req *filer_pb.
 	return f.ambiguousPutFiler.UpdateEntry(ctx, req)
 }
 
+// bucketRequestOverRace changes the bucket's entry with race right before the
+// filer applies the first update the request sends.
+func bucketRequestOverRace(t *testing.T, entry *filer_pb.Entry, method, body string, handler func(*S3ApiServer) http.HandlerFunc, race func(*filer_pb.Entry)) (*httptest.ResponseRecorder, *filer_pb.Entry) {
+	t.Helper()
+	key := "/buckets/" + entry.Name
+	filerImpl := &racingBucketEntryFiler{race: race, ambiguousPutFiler: &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{key: entry}}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	r := mux.SetURLVars(httptest.NewRequest(method, "/"+entry.Name, strings.NewReader(body)), map[string]string{"bucket": entry.Name})
+	rr := httptest.NewRecorder()
+	handler(s3a)(rr, r)
+	return rr, filerImpl.entries[key]
+}
+
 func putPolicyOverRace(t *testing.T, bucket, policy string, race func(*filer_pb.Entry)) (*httptest.ResponseRecorder, map[string][]byte) {
 	t.Helper()
-	filerImpl := &racingBucketEntryFiler{race: race, ambiguousPutFiler: &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
-		"/buckets/" + bucket: {Name: bucket, IsDirectory: true, Extended: map[string][]byte{}},
-	}}}
-	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
-	r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"?policy", strings.NewReader(policy)), map[string]string{"bucket": bucket})
-	rr := httptest.NewRecorder()
-	s3a.PutBucketPolicyHandler(rr, r)
-	return rr, filerImpl.entries["/buckets/"+bucket].Extended
+	rr, stored := bucketRequestOverRace(t, &filer_pb.Entry{Name: bucket, IsDirectory: true, Extended: map[string][]byte{}}, http.MethodPut, policy,
+		func(s3a *S3ApiServer) http.HandlerFunc { return s3a.PutBucketPolicyHandler }, race)
+	return rr, stored.Extended
 }
 
 func TestPutBucketPolicyKeepsConcurrentPublicAccessBlock(t *testing.T) {
@@ -431,4 +474,17 @@ func TestPutBucketPolicyKeepsConcurrentBucketSetting(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
 	require.Contains(t, stored, BUCKET_POLICY_METADATA_KEY)
 	require.Equal(t, s3_constants.VersioningEnabled, string(stored[s3_constants.ExtVersioningKey]))
+}
+
+func TestDeleteBucketPolicyKeepsConcurrentBucketSetting(t *testing.T) {
+	entry := &filer_pb.Entry{Name: "policy-delete-race", IsDirectory: true,
+		Extended: map[string][]byte{BUCKET_POLICY_METADATA_KEY: []byte(testPolicyBody("policy-delete-race"))}}
+	rr, stored := bucketRequestOverRace(t, entry, http.MethodDelete, "",
+		func(s3a *S3ApiServer) http.HandlerFunc { return s3a.DeleteBucketPolicyHandler },
+		func(e *filer_pb.Entry) {
+			e.Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningEnabled)
+		})
+	require.Equal(t, http.StatusNoContent, rr.Code, rr.Body.String())
+	require.NotContains(t, stored.Extended, BUCKET_POLICY_METADATA_KEY)
+	require.Equal(t, s3_constants.VersioningEnabled, string(stored.Extended[s3_constants.ExtVersioningKey]))
 }

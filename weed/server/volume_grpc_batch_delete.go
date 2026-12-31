@@ -3,7 +3,9 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -12,6 +14,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
+	"google.golang.org/grpc/metadata"
+)
+
+const (
+	volumeManifestDeleteStackKey = "weed-volume-manifest-delete-stack"
+	maxVolumeManifestDeleteDepth = 32
 )
 
 func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
@@ -39,8 +47,16 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 		}
 
 		n := new(needle.Needle)
-		volumeId, _ := needle.NewVolumeId(vid)
+		volumeId, err := needle.NewVolumeId(vid)
+		if err != nil {
+			resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+				FileId: fid,
+				Status: http.StatusBadRequest,
+				Error:  err.Error()})
+			continue
+		}
 		var fidCookie types.Cookie
+		var parsedNeedleID types.NeedleId
 		if req.SkipCookieCheck {
 			n.Id, fidCookie, err = needle.ParseNeedleIdCookie(id_cookie)
 			if err != nil {
@@ -50,6 +66,7 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 					Error:  err.Error()})
 				continue
 			}
+			parsedNeedleID = n.Id
 		} else {
 			if err := n.ParsePath(id_cookie); err != nil {
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
@@ -69,20 +86,13 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 				})
 				continue
 			}
+			parsedNeedleID = n.Id
 		}
 		ecVolume, isEcVolume := vs.store.FindEcVolume(volumeId)
-		if !req.SkipCookieCheck {
-			cookie := n.Cookie
-			if !isEcVolume {
-				if _, err := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil); err != nil {
-					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-						FileId: fid,
-						Status: http.StatusNotFound,
-						Error:  err.Error(),
-					})
-					continue
-				}
-			} else {
+		var manifest *operation.ChunkManifest
+		if isEcVolume {
+			if !req.SkipCookieCheck {
+				cookie := n.Cookie
 				if _, err := vs.store.ReadEcShardNeedle(volumeId, n, nil); err != nil {
 					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 						FileId: fid,
@@ -91,32 +101,91 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 					})
 					continue
 				}
+				if n.Cookie != cookie {
+					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+						FileId: fid,
+						Status: http.StatusBadRequest,
+						Error:  "File Random Cookie does not match.",
+					})
+					continue
+				}
+				// Only this read has the payload: without a cookie check the
+				// EC delete reads the needle itself, as before, and does not
+				// look for a manifest.
+				if n.IsChunkedManifest() {
+					if manifest, err = vs.deleteNeedleManifestChildren(ctx, fid, n, req.Fsync); err != nil {
+						resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+							FileId: fid,
+							Status: http.StatusInternalServerError,
+							Error:  err.Error(),
+						})
+						continue
+					}
+				}
 			}
-			if n.Cookie != cookie {
-				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-					FileId: fid,
-					Status: http.StatusBadRequest,
-					Error:  "File Random Cookie does not match.",
-				})
-				continue
+		} else {
+			requestedId, requestedCookie := n.Id, n.Cookie
+			_, readErr := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
+			if v := vs.store.GetVolume(volumeId); !req.SkipCookieCheck && v != nil && (readErr != nil || n.Cookie != requestedCookie) {
+				// a refused delete must not cancel a write that can still land
+				if refused := v.CheckDeletable(); refused != nil {
+					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+						FileId: fid,
+						Status: http.StatusInternalServerError,
+						Error:  refused.Error(),
+					})
+					continue
+				}
+				// the write this delete undoes can still be queued here
+				v.CancelPendingWrites(requestedId, requestedCookie)
+				n.Id = requestedId // a failed read can have found another needle
+				_, readErr = vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
+			}
+			if readErr != nil {
+				if !req.SkipCookieCheck || (!errors.Is(readErr, storage.ErrorNotFound) && !errors.Is(readErr, storage.ErrorDeleted)) {
+					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+						FileId: fid,
+						Status: http.StatusNotFound,
+						Error:  readErr.Error(),
+					})
+					continue
+				}
+				n = &needle.Needle{Id: parsedNeedleID, Cookie: fidCookie}
+			} else {
+				if !req.SkipCookieCheck && n.Cookie != requestedCookie {
+					resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+						FileId: fid,
+						Status: http.StatusBadRequest,
+						Error:  "File Random Cookie does not match.",
+					})
+					continue
+				}
+				if req.SkipCookieCheck {
+					n.Cookie = fidCookie
+				}
+				if n.IsChunkedManifest() {
+					if manifest, err = vs.deleteNeedleManifestChildren(ctx, fid, n, req.Fsync); err != nil {
+						resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+							FileId: fid,
+							Status: http.StatusInternalServerError,
+							Error:  err.Error(),
+						})
+						continue
+					}
+				}
 			}
 		}
 
-		if n.IsChunkedManifest() {
-			resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
-				FileId: fid,
-				Status: http.StatusNotAcceptable,
-				Error:  "ChunkManifest: not allowed in batch delete mode.",
-			})
-			continue
+		if isEcVolume {
+			n.Cookie = fidCookie
 		}
 
 		n.LastModified = now
+		deleteSize := int64(n.Size)
+		if manifest != nil {
+			deleteSize = manifest.Size
+		}
 		if !isEcVolume {
-			if req.SkipCookieCheck {
-				// the delete cancels in-flight writes carrying this cookie
-				n.Cookie = fidCookie
-			}
 			if size, err := vs.store.DeleteVolumeNeedle(volumeId, n, req.Fsync); err != nil {
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
@@ -132,14 +201,13 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
 					Status: http.StatusAccepted,
-					Size:   uint32(size)},
+					Size:   uint32(deleteSize)},
 				)
 			}
 		} else {
-			size, err := vs.store.DeleteEcShardNeedle(ecVolume, n, n.Cookie)
+			// the cookie, unless skipped, was checked above
+			size, err := vs.store.DeleteEcShardNeedle(ecVolume, n, nil)
 			if errors.Is(err, storage.ErrorDeleted) {
-				// Already gone, which is what the caller asked for. The
-				// non-EC branch above reports that as StatusNotModified.
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
 					Status: http.StatusNotModified},
@@ -151,6 +219,9 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 					Error:  err.Error()},
 				)
 			} else {
+				if manifest != nil {
+					size = manifest.Size
+				}
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
 					Status: http.StatusAccepted,
@@ -162,6 +233,72 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 
 	return resp, nil
 
+}
+
+// deleteNeedleManifestChildren loads the chunk manifest n holds and deletes
+// its children, so the manifest is tombstoned only once they are gone.
+func (vs *VolumeServer) deleteNeedleManifestChildren(ctx context.Context, fileID string, n *needle.Needle, fsync bool) (*operation.ChunkManifest, error) {
+	manifest, err := operation.LoadChunkManifest(n.Data, n.IsCompressed())
+	if err != nil {
+		return nil, err
+	}
+	return manifest, vs.deleteChunkManifestChildren(ctx, fileID, manifest, fsync)
+}
+
+func (vs *VolumeServer) deleteChunkManifestChildren(ctx context.Context, fileID string, manifest *operation.ChunkManifest, fsync bool) error {
+	incoming, _ := metadata.FromIncomingContext(ctx)
+	stack := incoming.Get(volumeManifestDeleteStackKey)
+	if len(stack) >= maxVolumeManifestDeleteDepth {
+		return errors.New("chunk manifest nesting exceeds the batch-delete limit")
+	}
+	for _, ancestor := range stack {
+		if ancestor == fileID {
+			return errors.New("chunk manifest cycle detected during batch delete")
+		}
+	}
+
+	childIDs := make([]string, 0, len(manifest.Chunks))
+	for _, child := range manifest.Chunks {
+		if child == nil || child.Fid == "" {
+			return errors.New("chunk manifest contains a child without a file ID")
+		}
+		childIDs = append(childIDs, child.Fid)
+	}
+	if len(childIDs) == 0 {
+		return nil
+	}
+
+	// The handler's context carries the caller's stack as incoming metadata
+	// only; forward all of it, or a cycle longer than one manifest is never
+	// seen and the depth limit never reached.
+	forwarded := make([]string, 0, 2*(len(stack)+1))
+	for _, ancestor := range stack {
+		forwarded = append(forwarded, volumeManifestDeleteStackKey, ancestor)
+	}
+	forwarded = append(forwarded, volumeManifestDeleteStackKey, fileID)
+	deleteCtx := metadata.AppendToOutgoingContext(ctx, forwarded...)
+	lookup := func(volumeIDs []string) (map[string]*operation.LookupResult, error) {
+		return operation.LookupVolumeIdsWithContext(deleteCtx, vs.GetMaster, vs.grpcDialOption, volumeIDs)
+	}
+	results := operation.DeleteFileIdsWithLookupVolumeId(deleteCtx, vs.grpcDialOption, childIDs, fsync, lookup)
+	resultsByID := make(map[string][]*volume_server_pb.DeleteResult, len(childIDs))
+	for _, result := range results {
+		resultsByID[result.FileId] = append(resultsByID[result.FileId], result)
+	}
+	for _, childID := range childIDs {
+		childResults := resultsByID[childID]
+		if len(childResults) == 0 {
+			return fmt.Errorf("delete chunk-manifest child %s: no result from volume servers", childID)
+		}
+		for _, result := range childResults {
+			if result.Error == "" || strings.Contains(result.Error, storage.ErrorDeleted.Error()) ||
+				result.Error == storage.ErrorNotFound.Error() {
+				continue
+			}
+			return fmt.Errorf("delete chunk-manifest child %s: %s", childID, result.Error)
+		}
+	}
+	return nil
 }
 
 // checkDeleteReplicas refuses a delete the master cannot route to every

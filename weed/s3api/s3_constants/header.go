@@ -64,6 +64,9 @@ const (
 	SeaweedFSExtract                 = "X-Seaweedfs-Extract"
 	SeaweedFSExtractedCount          = "X-Seaweedfs-Extracted-Count"
 	AmzMetaSnowballAutoExtract       = "X-Amz-Meta-Snowball-Auto-Extract"
+	AmzMetaSnowballPrefix            = "X-Amz-Meta-Minio-Snowball-Prefix"
+	AmzMetaSnowballIgnoreDirs        = "X-Amz-Meta-Minio-Snowball-Ignore-Dirs"
+	AmzMetaSnowballIgnoreErrors      = "X-Amz-Meta-Minio-Snowball-Ignore-Errors"
 	SeaweedFSMultipartPartsCount     = "X-Seaweedfs-Multipart-Parts-Count"
 	SeaweedFSMultipartPartBoundaries = "X-Seaweedfs-Multipart-Part-Boundaries" // JSON: [{part:1,start:0,end:2,etag:"abc"},{part:2,start:2,end:3,etag:"def"}]
 	SeaweedFSExpiresS3               = "X-Seaweedfs-Expires-S3"
@@ -86,6 +89,7 @@ const (
 
 	// S3 Object Lock headers
 	AmzBucketObjectLockEnabled   = "X-Amz-Bucket-Object-Lock-Enabled"
+	AmzObjectOwnership           = "X-Amz-Object-Ownership"
 	AmzObjectLockMode            = "X-Amz-Object-Lock-Mode"
 	AmzObjectLockRetainUntilDate = "X-Amz-Object-Lock-Retain-Until-Date"
 	AmzObjectLockLegalHold       = "X-Amz-Object-Lock-Legal-Hold"
@@ -100,10 +104,17 @@ const (
 	AmzChecksumCRC64NVME    = "X-Amz-Checksum-Crc64nvme"
 	AmzChecksumSHA1         = "X-Amz-Checksum-Sha1"
 	AmzChecksumSHA256       = "X-Amz-Checksum-Sha256"
+	AmzChecksumSHA512       = "X-Amz-Checksum-Sha512"
+	AmzChecksumMD5          = "X-Amz-Checksum-Md5"
+	AmzChecksumXXHASH64     = "X-Amz-Checksum-Xxhash64"
+	AmzChecksumXXHASH3      = "X-Amz-Checksum-Xxhash3"
+	AmzChecksumXXHASH128    = "X-Amz-Checksum-Xxhash128"
 	AmzTrailer              = "X-Amz-Trailer"
 	AmzSdkChecksumAlgorithm = "X-Amz-Sdk-Checksum-Algorithm"
 	AmzChecksumType         = "X-Amz-Checksum-Type"
 	AmzChecksumMode         = "X-Amz-Checksum-Mode"
+	AmzMpObjectSize         = "X-Amz-Mp-Object-Size"
+	AmzWriteOffsetBytes     = "X-Amz-Write-Offset-Bytes"
 
 	// S3 checksum type values (x-amz-checksum-type). A COMPOSITE checksum is a
 	// checksum-of-per-part-checksums ("base64-N"); a FULL_OBJECT checksum is the
@@ -116,6 +127,10 @@ const (
 	IfNoneMatch       = "If-None-Match"
 	IfModifiedSince   = "If-Modified-Since"
 	IfUnmodifiedSince = "If-Unmodified-Since"
+
+	// S3 conditional delete headers, besides If-Match
+	AmzIfMatchLastModifiedTime = "X-Amz-If-Match-Last-Modified-Time"
+	AmzIfMatchSize             = "X-Amz-If-Match-Size"
 
 	// S3 conditional copy headers
 	AmzCopySourceIfMatch           = "X-Amz-Copy-Source-If-Match"
@@ -158,6 +173,10 @@ const (
 
 	// SeaweedFS internal metadata prefix (used to filter internal headers from client responses)
 	SeaweedFSInternalPrefix = "x-seaweedfs-"
+
+	// TusChunkInfoKey is the attribute of a TUS chunk record that says how the
+	// chunk is read back, cipher key included
+	TusChunkInfoKey = SeaweedFSInternalPrefix + "tus-chunk"
 
 	// SeaweedFSPrefixObject marks a directory entry that also holds the object named by
 	// its path without a trailing slash. S3 keys are flat, so "a/b" and "a/b/c" are
@@ -466,6 +485,11 @@ func GetIdentityNameFromContext(r *http.Request) string {
 	}
 	return ""
 }
+
+// SessionOwnersClaim is the claim of an identity that has the ARNs of the role or the
+// user whose session it is. The server sets it from the verified session, whatever the
+// attributes of a token say.
+const SessionOwnersClaim = "seaweed:session-owners"
 
 // SetPrincipalArnInContext stores the authenticated principal ARN in the request
 // context. For an STS session the identity name is an opaque session subject, so

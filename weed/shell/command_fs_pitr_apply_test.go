@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -93,6 +95,36 @@ func TestPitrDestinationPathPreservesScopeRelativePath(t *testing.T) {
 			t.Errorf("pitrDestinationPath(%q, %q, %q) = %q, want %q",
 				test.scope, test.source, test.destination, got, test.want)
 		}
+	}
+}
+
+func TestPitrBucketDeleteCheckScansEachBucketOnceUntilItPasses(t *testing.T) {
+	scans := make(map[string]int)
+	failing := map[string]bool{"/buckets/flaky/x": true}
+	check := newPitrBucketDeleteCheck("/buckets", func(sourcePath string) error {
+		scans[sourcePath]++
+		if failing[sourcePath] {
+			delete(failing, sourcePath)
+			return fmt.Errorf("transient history read failure")
+		}
+		return nil
+	})
+	for _, sourcePath := range []string{"/buckets/a/1", "/buckets/a/dir/2", "/buckets/a/3", "/data/plain", "/buckets/b/1"} {
+		if err := check(sourcePath); err != nil {
+			t.Fatalf("check(%s): %v", sourcePath, err)
+		}
+	}
+	if want := map[string]int{"/buckets/a/1": 1, "/buckets/b/1": 1}; !reflect.DeepEqual(scans, want) {
+		t.Fatalf("history scans = %v, want one per bucket %v", scans, want)
+	}
+	if err := check("/buckets/flaky/x"); err == nil {
+		t.Fatalf("a failed bucket check must be reported")
+	}
+	if err := check("/buckets/flaky/x"); err != nil {
+		t.Fatalf("a failed bucket check must be retried, not kept: %v", err)
+	}
+	if scans["/buckets/flaky/x"] != 2 {
+		t.Fatalf("flaky bucket scans = %d, want 2", scans["/buckets/flaky/x"])
 	}
 }
 

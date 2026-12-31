@@ -74,6 +74,24 @@ pub fn ecx_needle_extent(
     Ok(extent)
 }
 
+/// Calls `each` for every needle that the `.ecx` at `ecx_path` indexes and that
+/// is not deleted, there or in `deleted`. Mirrors Go's WalkLiveNeedles.
+pub fn walk_live_needles(
+    ecx_path: &str,
+    deleted: &HashSet<NeedleId>,
+    mut each: impl FnMut(NeedleId, Offset, Size) -> io::Result<()>,
+) -> io::Result<()> {
+    let ecx_data = std::fs::read(ecx_path)?;
+    let (entries, _) = ecx_data.as_chunks::<NEEDLE_MAP_ENTRY_SIZE>();
+    for entry in entries {
+        let (key, offset, size) = idx_entry_from_bytes(entry);
+        if !size.is_deleted() && !deleted.contains(&key) {
+            each(key, offset, size)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the `.ecx` in `ecx_dir` indexes a needle deleted neither there nor
 /// in `deleted`.
 pub fn has_live_needles(
@@ -291,9 +309,10 @@ pub fn write_dat_file_from_shards(spec: &DatRebuild<'_>) -> io::Result<()> {
             // A shard size that is an exact multiple of the large block size
             // is ambiguous: N large rows, or N-1 large rows plus a full
             // small-block region. The two layouts only agree below the last
-            // large row.
+            // large row. Uniform blocks read the same either way.
             let large = large_block_size as i64;
-            if shard_size % large == 0
+            if large_block_size != small_block_size
+                && shard_size % large == 0
                 && dat_file_size > (shard_size / large - 1) * large * data_shards as i64
             {
                 return Err(io::Error::new(
@@ -564,6 +583,26 @@ mod tests {
         })
         .unwrap();
         write_idx_file_from_ec_index(dir, "", VolumeId(1)).unwrap();
+
+        // Without the encode-time size: each shard is one uniform block, which
+        // only one layout reads.
+        let out = TempDir::new().unwrap();
+        let shard_dirs = vec![dir.to_string(); data_shards];
+        write_dat_file_from_shards(&DatRebuild {
+            dat_dir: out.path().to_str().unwrap(),
+            collection: "",
+            volume_id: VolumeId(1),
+            dat_file_size: original_dat_size as i64,
+            encoded_dat_file_size: 0,
+            data_shards,
+            shard_dirs: Some(&shard_dirs),
+            large_block_size: block_size as usize,
+            small_block_size: block_size as usize,
+        })
+        .unwrap();
+        let decoded = std::fs::read(out.path().join("1.dat")).unwrap();
+        assert_eq!(decoded.len(), original_dat_size as usize);
+        assert_eq!(decoded, original_dat[..original_dat_size as usize]);
 
         // Atomic publish must rename the temp files away, never leaving them behind.
         assert!(!std::path::Path::new(&format!("{}/1.dat.tmp", dir)).exists());

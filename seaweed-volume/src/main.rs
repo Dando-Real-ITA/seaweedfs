@@ -7,7 +7,7 @@ use seaweed_volume::metrics;
 use seaweed_volume::pb::volume_server_pb::volume_server_server::VolumeServerServer;
 use seaweed_volume::security::health_check_access::HealthCheckOnlyLayer;
 use seaweed_volume::security::tls::{
-    GrpcClientAuthPolicy, TlsPolicy, build_rustls_server_config,
+    GrpcClientAuthPolicy, TlsPolicy, build_rustls_client_config, build_rustls_server_config,
     build_rustls_server_config_with_grpc_client_auth,
 };
 use seaweed_volume::security::{Guard, SigningKey};
@@ -21,6 +21,7 @@ use seaweed_volume::server::grpc_server::VolumeGrpcService;
 #[cfg(unix)]
 use seaweed_volume::server::profiling::CpuProfileSession;
 use seaweed_volume::server::request_id::GrpcRequestIdLayer;
+use seaweed_volume::server::upload_pace::UploadPace;
 use seaweed_volume::server::volume_server::{
     RuntimeMetricsConfig, VolumeServerState, build_metrics_router,
 };
@@ -106,7 +107,11 @@ fn main() {
     metrics::register_metrics();
 
     // Build the tokio runtime and run the async entry point
+    let disks = config.folders.len() + usize::from(!config.idx_folder.is_empty());
+    let queues = disks * (1 + usize::from(!config.has_slow_read));
+    let threads = seaweed_volume::storage::disk_queue::blocking_threads(queues);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(threads)
         .enable_all()
         .build()
         .expect("Failed to build tokio runtime");
@@ -224,7 +229,7 @@ fn build_outgoing_http_client(
     } else {
         "http"
     };
-    let mut builder = if guarded {
+    let builder = if guarded {
         guarded_peer_client_builder()
     } else {
         outgoing_client_builder(reqwest::redirect::Policy::custom(reject_https_downgrade))
@@ -233,123 +238,14 @@ fn build_outgoing_http_client(
         return Ok((builder.build()?, scheme.to_string()));
     }
 
-    let ca_pem = if config.https_client_ca_file.is_empty() {
-        None
-    } else {
-        Some(std::fs::read(&config.https_client_ca_file).map_err(|e| {
-            format!(
-                "Failed to read HTTPS client CA file '{}': {}",
-                config.https_client_ca_file, e
-            )
-        })?)
-    };
-
-    let identity = match (
-        config.https_client_cert_file.is_empty(),
-        config.https_client_key_file.is_empty(),
-    ) {
-        (true, true) => None,
-        (false, false) => {
-            let cert_pem = std::fs::read(&config.https_client_cert_file).map_err(|e| {
-                format!(
-                    "Failed to read HTTPS client cert file '{}': {}",
-                    config.https_client_cert_file, e
-                )
-            })?;
-            let key_pem = std::fs::read(&config.https_client_key_file).map_err(|e| {
-                format!(
-                    "Failed to read HTTPS client key file '{}': {}",
-                    config.https_client_key_file, e
-                )
-            })?;
-            Some((cert_pem, key_pem))
-        }
-        _ => {
-            return Err(format!(
-                "HTTPS client requires both cert and key, got cert='{}' key='{}'",
-                config.https_client_cert_file, config.https_client_key_file
-            )
-            .into());
-        }
-    };
-
-    if seaweed_common::fips::process_mode().is_fips() {
-        let tls = fips_outgoing_tls_config(
-            ca_pem.as_deref(),
-            identity.as_ref().map(|(cert, key)| (cert.as_slice(), key.as_slice())),
-            Arc::new(seaweed_common::tls::crypto_provider()),
-        )
-        .map_err(|e| {
-            format!(
-                "Failed to build the HTTPS client TLS configuration (ca '{}', cert '{}', key '{}'): {}",
-                config.https_client_ca_file,
-                config.https_client_cert_file,
-                config.https_client_key_file,
-                e
-            )
-        })?;
-        builder = builder.use_preconfigured_tls(tls);
-    } else {
-        if let Some(ca_pem) = &ca_pem {
-            let cert = reqwest::Certificate::from_pem(ca_pem).map_err(|e| {
-                format!(
-                    "Failed to parse HTTPS client CA PEM '{}': {}",
-                    config.https_client_ca_file, e
-                )
-            })?;
-            builder = builder.add_root_certificate(cert);
-        }
-        if let Some((cert_pem, key_pem)) = identity {
-            let mut identity_pem = cert_pem;
-            if !identity_pem.ends_with(b"\n") {
-                identity_pem.push(b'\n');
-            }
-            identity_pem.extend_from_slice(&key_pem);
-            let identity = reqwest::Identity::from_pem(&identity_pem).map_err(|e| {
-                format!(
-                    "Failed to parse HTTPS client identity '{}'+ '{}': {}",
-                    config.https_client_cert_file, config.https_client_key_file, e
-                )
-            })?;
-            builder = builder.identity(identity);
-        }
-    }
-
-    Ok((builder.build()?, scheme.to_string()))
-}
-
-/// The outgoing HTTPS client configuration in FIPS mode: the roots, CA and
-/// identity reqwest would use, with the Extended Master Secret required on
-/// TLS 1.2 as Go requires it. reqwest leaves `require_ems` at rustls's
-/// default, which is off for a provider that is not FIPS-validated.
-fn fips_outgoing_tls_config(
-    ca_pem: Option<&[u8]>,
-    identity: Option<(&[u8], &[u8])>,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-) -> Result<rustls::ClientConfig, Box<dyn std::error::Error>> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(ca) = ca_pem {
-        for cert in CertificateDer::pem_slice_iter(ca) {
-            roots.add(cert?)?;
-        }
-    }
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots);
-    let mut tls = match identity {
-        Some((cert, key)) => {
-            let chain = CertificateDer::pem_slice_iter(cert).collect::<Result<Vec<_>, _>>()?;
-            builder.with_client_auth_cert(chain, PrivateKeyDer::from_pem_slice(key)?)?
-        }
-        None => builder.with_no_client_auth(),
-    };
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    tls.require_ems = true;
-    Ok(tls)
+    let tls = build_rustls_client_config(
+        &config.https_client_cert_file,
+        &config.https_client_key_file,
+        &config.https_client_ca_file,
+        seaweed_common::fips::process_mode(),
+    )?;
+    let client = builder.use_preconfigured_tls(tls).build()?;
+    Ok((client, scheme.to_string()))
 }
 
 fn tls_policy_is_configured(policy: &TlsPolicy) -> bool {
@@ -553,6 +449,8 @@ async fn run(
         inflight_upload_bytes: std::sync::atomic::AtomicI64::new(0),
         inflight_download_bytes: std::sync::atomic::AtomicI64::new(0),
         upload_notify: tokio::sync::Notify::new(),
+        upload_intakes: Default::default(),
+        upload_pace: UploadPace::new(config.concurrent_upload_limit > 0),
         download_notify: tokio::sync::Notify::new(),
         data_center: config.data_center.clone(),
         rack: config.rack.clone(),
@@ -600,10 +498,27 @@ async fn run(
         },
         ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
         ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+        tier_moves_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
         volume_copies_in_flight,
         ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
         ec_decode_tail_notify: tokio::sync::Notify::new(),
+        memory_pressure: Default::default(),
     });
+
+    match seaweed_volume::memory_pressure::start(
+        config.memory_refuse_percent,
+        state.memory_pressure.clone(),
+    ) {
+        Ok(false) => {}
+        Ok(true) => info!(
+            "memory pressure: refusing new data requests at {}% of the container memory limit",
+            config.memory_refuse_percent
+        ),
+        Err(e) => warn!(
+            "memory pressure: -memoryRefusePercent={} ignored: {}",
+            config.memory_refuse_percent, e
+        ),
+    }
 
     // Load persisted state from disk if it exists (matches Go's State.Load on startup)
     if let Some(saved) =
@@ -794,7 +709,7 @@ async fn run(
                 sighup.recv().await;
                 info!("Received SIGHUP, reloading...");
 
-                // 0. Re-read TLS server certificates (Go's certreload.ReloadAll)
+                // 0. Re-read TLS certificates and CAs (Go's certreload.ReloadAll)
                 seaweed_volume::security::tls::reload_all();
 
                 // 1. Load new volumes from disk (Go's LoadNewVolumes)
@@ -929,7 +844,7 @@ async fn run(
                     })
                     .await
             } else {
-                let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
+                let incoming = grpc_incoming(grpc_listener);
                 info!("gRPC server listening on {}", grpc_local_addr);
                 build_grpc_server_builder()
                     .layer(GrpcRequestIdLayer)
@@ -1156,8 +1071,88 @@ async fn run_metrics_push_loop(
     }
 }
 
+/// Accepts the next connection. A failed accept is tried again after a pause,
+/// 5 ms at first and doubled up to a second, as net/http and grpc-go do. Out of
+/// file descriptors it fails at once every time: without the pause the loop
+/// would take a whole CPU core and fill the disk with its log lines. A peer that
+/// gave up while it waited in the queue says nothing about the next one.
+async fn accept_next<T, F>(server: &str, mut accept: impl FnMut() -> F) -> T
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut pause = std::time::Duration::ZERO;
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => {
+                pause = (pause * 2).clamp(
+                    std::time::Duration::from_millis(5),
+                    std::time::Duration::from_secs(1),
+                );
+                tracing::warn!("{} accept error: {}; retrying in {:?}", server, e, pause);
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+}
+
+/// The connections to a gRPC server without TLS.
+fn grpc_incoming(
+    listener: tokio::net::TcpListener,
+) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
+    futures::stream::unfold(listener, |listener| async move {
+        let (tcp_stream, _) = accept_next("gRPC", || listener.accept()).await;
+        set_grpc_ack_timeout(&tcp_stream);
+        Some((Ok(tcp_stream), listener))
+    })
+}
+
 /// grpc-go's default ConnectionTimeout, which bounds a Go server's handshake.
 const GRPC_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Has the kernel end the connection once what was sent stays unacknowledged for
+/// GRPC_KEEPALIVE_TIMEOUT, as the Go listeners do. The probes of an idle one are
+/// repeated every second, so that a single lost packet does not end it.
+#[cfg(target_os = "linux")]
+fn set_grpc_ack_timeout(stream: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    let ack_timeout = GRPC_KEEPALIVE_TIMEOUT.as_millis() as libc::c_int;
+    let options: [(libc::c_int, libc::c_int, libc::c_int); 5] = [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 9),
+        (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, ack_timeout),
+    ];
+    for (level, name, value) in options {
+        // SAFETY: the stream owns the descriptor, and value outlives the call.
+        let ret = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            let e = std::io::Error::last_os_error();
+            tracing::debug!(
+                "set the acknowledgement timeout of a gRPC connection: {}",
+                e
+            );
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_grpc_ack_timeout(_stream: &tokio::net::TcpStream) {}
 
 /// Each handshake runs on its own task, so a peer that connects and stays
 /// silent holds up no other connection, as with a Go gRPC server.
@@ -1170,31 +1165,12 @@ fn grpc_tls_incoming(
 > {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
-        let mut retry_delay = std::time::Duration::ZERO;
         loop {
-            let accepted = tokio::select! {
+            let (tcp_stream, remote_addr) = tokio::select! {
                 _ = tx.closed() => return,
-                accepted = listener.accept() => accepted,
+                accepted = accept_next("gRPC", || listener.accept()) => accepted,
             };
-            let (tcp_stream, remote_addr) = match accepted {
-                Ok(accepted) => {
-                    retry_delay = std::time::Duration::ZERO;
-                    accepted
-                }
-                Err(e) => {
-                    // Back off and retry like grpc-go, so running out of file
-                    // descriptors does not close the gRPC port for good.
-                    retry_delay = (retry_delay * 2).clamp(
-                        std::time::Duration::from_millis(5),
-                        std::time::Duration::from_secs(1),
-                    );
-                    tracing::warn!("gRPC accept error: {}; retrying in {:?}", e, retry_delay);
-                    tokio::select! {
-                        _ = tx.closed() => return,
-                        _ = tokio::time::sleep(retry_delay) => continue,
-                    }
-                }
-            };
+            set_grpc_ack_timeout(&tcp_stream);
             let tls_acceptor = tls_acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -1241,23 +1217,16 @@ async fn serve_http<F>(
                 info!("HTTP server shutting down");
                 break;
             }
-            result = tcp_listener.accept() => {
-                match result {
-                    Ok((tcp_stream, remote_addr)) => {
-                        let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
-                        let hyper_svc = TowerToHyperService::new(tower_svc);
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(apply_idle_timeout(tcp_stream, idle_timeout));
-                            let builder = HttpBuilder::new(TokioExecutor::new());
-                            if let Err(e) = builder.serve_connection(io, hyper_svc).await {
-                                tracing::debug!("HTTP connection error: {}", e);
-                            }
-                        });
+            (tcp_stream, remote_addr) = accept_next("HTTP", || tcp_listener.accept()) => {
+                let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
+                let hyper_svc = TowerToHyperService::new(tower_svc);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(apply_idle_timeout(tcp_stream, idle_timeout));
+                    let builder = HttpBuilder::new(TokioExecutor::new());
+                    if let Err(e) = builder.serve_connection(io, hyper_svc).await {
+                        tracing::debug!("HTTP connection error: {}", e);
                     }
-                    Err(e) => {
-                        error!("Failed to accept TCP connection: {}", e);
-                    }
-                }
+                });
             }
         }
     }
@@ -1287,31 +1256,24 @@ async fn serve_https<F>(
                 info!("HTTPS server shutting down");
                 break;
             }
-            result = tcp_listener.accept() => {
-                match result {
-                    Ok((tcp_stream, remote_addr)) => {
-                        let tls_acceptor = tls_acceptor.clone();
-                        let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
-                        let hyper_svc = TowerToHyperService::new(tower_svc);
-                        tokio::spawn(async move {
-                            match tls_acceptor.accept(tcp_stream).await {
-                                Ok(tls_stream) => {
-                                    let io = TokioIo::new(apply_idle_timeout(tls_stream, idle_timeout));
-                                    let builder = HttpBuilder::new(TokioExecutor::new());
-                                    if let Err(e) = builder.serve_connection(io, hyper_svc).await {
-                                        tracing::debug!("HTTPS connection error: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::debug!("TLS handshake failed: {}", e);
-                                }
+            (tcp_stream, remote_addr) = accept_next("HTTPS", || tcp_listener.accept()) => {
+                let tls_acceptor = tls_acceptor.clone();
+                let tower_svc = make_svc.call(remote_addr).await.expect("infallible");
+                let hyper_svc = TowerToHyperService::new(tower_svc);
+                tokio::spawn(async move {
+                    match tls_acceptor.accept(tcp_stream).await {
+                        Ok(tls_stream) => {
+                            let io = TokioIo::new(apply_idle_timeout(tls_stream, idle_timeout));
+                            let builder = HttpBuilder::new(TokioExecutor::new());
+                            if let Err(e) = builder.serve_connection(io, hyper_svc).await {
+                                tracing::debug!("HTTPS connection error: {}", e);
                             }
-                        });
+                        }
+                        Err(e) => {
+                            tracing::debug!("TLS handshake failed: {}", e);
+                        }
                     }
-                    Err(e) => {
-                        error!("Failed to accept TCP connection: {}", e);
-                    }
-                }
+                });
             }
         }
     }
@@ -1383,6 +1345,62 @@ mod tests {
         assert!(matches!(ended, Ok(None)), "{:?}", ended);
     }
 
+    /// Out of file descriptors, every accept fails at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_is_tried_again_after_a_pause() {
+        const EMFILE: i32 = 24;
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        let accepted = super::accept_next("test", || {
+            calls += 1;
+            std::future::ready(if calls <= 10 {
+                Err(std::io::Error::from_raw_os_error(EMFILE))
+            } else {
+                Ok("connection")
+            })
+        })
+        .await;
+        assert_eq!((accepted, calls), ("connection", 11));
+        // 5 ms doubled seven times, then a second twice
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_millis(5 * 255 + 2 * 1000)
+        );
+    }
+
+    /// A peer that gave up in the queue holds up no other.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_connection_costs_no_pause() {
+        let mut calls = 0;
+        let started = tokio::time::Instant::now();
+        super::accept_next("test", || {
+            calls += 1;
+            std::future::ready(match calls {
+                1 => Err(std::io::ErrorKind::ConnectionAborted.into()),
+                2 => Err(std::io::ErrorKind::ConnectionReset.into()),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        assert_eq!(calls, 3);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    /// The stream goes on after each connection.
+    #[tokio::test]
+    async fn grpc_incoming_yields_every_connection() {
+        use tokio_stream::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = std::pin::pin!(super::grpc_incoming(listener));
+        for _ in 0..3 {
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let served = incoming.next().await.unwrap().unwrap();
+            assert_eq!(served.peer_addr().unwrap(), client.local_addr().unwrap());
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn outgoing_client_bounds_a_stalled_connect() {
         struct Stalled;
@@ -1430,24 +1448,6 @@ mod tests {
         http.abort();
     }
 
-    #[test]
-    fn fips_outgoing_tls_requires_ems() {
-        let provider = std::sync::Arc::new(seaweed_common::tls::provider_for(
-            seaweed_common::fips::FipsMode::On,
-        ));
-        let tls = super::fips_outgoing_tls_config(
-            Some(TEST_CA_PEM.as_bytes()),
-            Some((TEST_LEAF_PEM.as_bytes(), TEST_LEAF_KEY_PEM.as_bytes())),
-            provider.clone(),
-        )
-        .unwrap();
-        assert!(tls.require_ems);
-        assert_eq!(tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
-
-        let malformed_ca = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-        assert!(super::fips_outgoing_tls_config(Some(malformed_ca), None, provider).is_err());
-    }
-
     fn write_pem(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
         let path = dir.path().join(name);
         std::fs::write(&path, body).unwrap();
@@ -1467,6 +1467,41 @@ mod tests {
         build_grpc_server_tls_acceptor(&cert, &key, &ca, &TlsPolicy::default(), "", &[], &[])
             .unwrap()
             .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_grpc_ack_timeout(stream: &tokio::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+        for (name, want) in [
+            (libc::TCP_USER_TIMEOUT, 20_000),
+            (libc::TCP_KEEPIDLE, 15),
+            (libc::TCP_KEEPINTVL, 1),
+        ] {
+            let mut got: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&got) as libc::socklen_t;
+            // SAFETY: got and len are valid for the call, and len is got's size.
+            let ret = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    name,
+                    std::ptr::from_mut(&mut got).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!((ret, got), (0, want), "TCP option {}", name);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_grpc_incoming_sets_the_ack_timeout() {
+        use tokio_stream::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut incoming = std::pin::pin!(super::grpc_incoming(listener));
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert_grpc_ack_timeout(&incoming.next().await.unwrap().unwrap());
     }
 
     #[tokio::test]
@@ -1505,10 +1540,13 @@ mod tests {
                 .await
         });
         let served = tokio::time::timeout(std::time::Duration::from_secs(5), incoming.next()).await;
-        assert!(
-            matches!(served, Ok(Some(Ok(_)))),
-            "the handshake waited behind a silent peer"
-        );
+        let Ok(Some(Ok(served))) = served else {
+            panic!("the handshake waited behind a silent peer");
+        };
+        #[cfg(target_os = "linux")]
+        assert_grpc_ack_timeout(served.get_ref().0);
+        #[cfg(not(target_os = "linux"))]
+        drop(served);
         client.await.unwrap().unwrap();
     }
 

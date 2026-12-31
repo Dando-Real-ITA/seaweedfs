@@ -199,7 +199,9 @@ type MasterClient struct {
 	// leave sent afterwards never races that send.
 	streamLock      sync.Mutex
 	stream          master_pb.Seaweed_KeepConnectedClient
+	endStream       context.CancelCauseFunc // ends stream
 	leavingLockRing bool
+	outOfLockRing   bool // see StayOutOfLockRing
 
 	// announceCh, when non-nil, gates the registration send that adds this
 	// client to the master's list, so a server can connect and query masters
@@ -399,6 +401,11 @@ func NewMasterClient(grpcDialOption grpc.DialOption, filerGroup string, clientTy
 	return mc
 }
 
+// SetRack is for before the client connects.
+func (mc *MasterClient) SetRack(rack string) {
+	mc.rack = rack
+}
+
 func (mc *MasterClient) SetOnPeerUpdateFn(onPeerUpdate func(update *master_pb.ClusterNodeUpdate, startFrom time.Time)) {
 	mc.OnPeerUpdateLock.Lock()
 	mc.OnPeerUpdate = onPeerUpdate
@@ -459,6 +466,13 @@ var masterSilenceTimeout = 3 * constants.MasterPulsePeriod
 // errMasterSilent ends a master stream that stayed silent past
 // masterSilenceTimeout.
 var errMasterSilent = errors.New("master went silent")
+
+// errRegisterAgain ends a master stream for another one to the same master.
+var errRegisterAgain = errors.New("registering again")
+
+// heldLeaderCheckInterval is how often a client that has not announced itself
+// yet asks whether its master still leads.
+const heldLeaderCheckInterval = time.Second
 
 // silentMasterSkip is how long tryAllMasters leaves out a master the client
 // left because it stopped answering: one master silence period. Until they
@@ -591,14 +605,26 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 				// The stream is usable for queries before registration, so
 				// callers blocked in GetMaster (e.g. loading a chunked
 				// filer.conf during startup) proceed while the announce gate
-				// still holds. Otherwise wait for the first answer: a follower
+				// still holds, at the leader once there is one. Otherwise wait for the first answer: a follower
 				// only names the leader, and queries sent to it fail with
 				// "Not current leader".
-				mc.setCurrentMaster(master)
-				select {
-				case <-mc.announceCh:
-				case <-ctx.Done():
-					return ctx.Err()
+				for held := true; held; {
+					leader, err := askForLeader(ctx, client)
+					if err != nil {
+						return err
+					}
+					if leader != "" && !master.Equals(leader) {
+						nextHintedLeader = leader
+						return nil
+					}
+					mc.setCurrentMaster(master)
+					select {
+					case <-mc.announceCh:
+						held = false
+					case <-time.After(heldLeaderCheckInterval):
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 				}
 			}
 		}
@@ -611,13 +637,13 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			ClientType:    mc.clientType,
 			ClientAddress: string(mc.clientHost),
 			Version:       version.Version(),
-			LeaveLockRing: mc.leavingLockRing,
+			LeaveLockRing: mc.leavingLockRing || mc.outOfLockRing,
 			LancePort:     mc.lancePort,
 			LanceTls:      mc.lanceTLS,
 			S3Endpoint:    mc.s3Endpoint,
 		})
 		if err == nil {
-			mc.stream = stream
+			mc.stream, mc.endStream = stream, cancel
 		}
 		mc.streamLock.Unlock()
 		if err != nil {
@@ -628,7 +654,7 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		defer func() {
 			mc.streamLock.Lock()
 			if mc.stream == stream {
-				mc.stream = nil
+				mc.stream, mc.endStream = nil, nil
 			}
 			mc.streamLock.Unlock()
 		}()
@@ -665,6 +691,8 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 				if mc.skipsSilentMaster(master, mc.masterInstances()) {
 					glog.V(0).Infof("%s.%s masterClient tries the other masters before %s again for %v", mc.FilerGroup, mc.clientType, master, silentMasterSkip)
 				}
+			case errors.Is(context.Cause(ctx), errRegisterAgain):
+				nextHintedLeader = master
 			case isCanceledErr(err) || ctx.Err() != nil:
 				glog.V(1).Infof("%s.%s masterClient stream closed from %s: %v", mc.FilerGroup, mc.clientType, master, err)
 			case status.Code(err) == codes.ResourceExhausted:
@@ -789,13 +817,43 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 // stays connected, and keeps it out of the ring on any later reconnect.
 func (mc *MasterClient) LeaveLockRing() error {
 	mc.streamLock.Lock()
+	defer mc.streamLock.Unlock()
 	mc.leavingLockRing = true
-	stream := mc.stream
-	mc.streamLock.Unlock()
-	if stream == nil {
+	return mc.sendLeaveLocked()
+}
+
+// StayOutOfLockRing does the same until it is called with false. A master adds a
+// client to the ring when it registers, so that has the client register again.
+func (mc *MasterClient) StayOutOfLockRing(out bool) error {
+	mc.streamLock.Lock()
+	defer mc.streamLock.Unlock()
+	if mc.outOfLockRing == out {
 		return nil
 	}
-	return stream.Send(&master_pb.KeepConnectedRequest{LeaveLockRing: true})
+	mc.outOfLockRing = out
+	if out {
+		return mc.sendLeaveLocked()
+	}
+	if mc.endStream != nil {
+		mc.endStream(errRegisterAgain)
+	}
+	return nil
+}
+
+// sendLeaveLocked holds streamLock over the send: a stream takes one at a time.
+func (mc *MasterClient) sendLeaveLocked() error {
+	if mc.stream == nil {
+		return nil
+	}
+	return mc.stream.Send(&master_pb.KeepConnectedRequest{LeaveLockRing: true})
+}
+
+// IsRegistered reports whether this client has told a master that it is there,
+// on a stream that has not ended.
+func (mc *MasterClient) IsRegistered() bool {
+	mc.streamLock.Lock()
+	defer mc.streamLock.Unlock()
+	return mc.stream != nil
 }
 
 // addedVids indexes added ids that are also being removed. A volume moved
@@ -1094,6 +1152,17 @@ func (mc *MasterClient) KeepConnectedToMaster(ctx context.Context) {
 			time.Sleep(time.Second)
 		}
 	}
+}
+
+// askForLeader returns the leader a master knows, "" if it knows none.
+func askForLeader(ctx context.Context, client master_pb.SeaweedClient) (pb.ServerAddress, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := client.GetMasterConfiguration(ctx, &master_pb.GetMasterConfigurationRequest{})
+	if status.Code(err) == codes.Unimplemented {
+		return "", nil
+	}
+	return pb.ServerAddress(resp.GetLeader()), err
 }
 
 func (mc *MasterClient) FindLeaderFromOtherPeers(myMasterAddress pb.ServerAddress) (leader string) {

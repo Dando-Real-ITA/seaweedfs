@@ -55,8 +55,14 @@ const (
 	CodeRemoteUnavailable = "remote_unavailable"
 	CodeRemoteFull        = "remote_full" // the chunk store has no space; retry after adding capacity
 	CodeQueueFull         = "queue_full"  // pending reclamation work must drain before another producer publishes
-	CodeOutcomeUnknown    = "outcome_unknown"
-	CodeInvalidLabel      = "invalid_label"
+	// CodeStoreNotSynced: a named volume's upload refused because the
+	// store's rule for its path does not fsync; that object was not posted.
+	CodeStoreNotSynced = "store_not_synced"
+	// CodeStoreSyncUnknown: the store did not say whether its rule for a
+	// named volume's record fsyncs; this try sent nothing.
+	CodeStoreSyncUnknown = "store_sync_unknown"
+	CodeOutcomeUnknown = "outcome_unknown"
+	CodeInvalidLabel   = "invalid_label"
 	// CodeDeleteIntentStuck: a published delete intent lost its page;
 	// snapshot deletes and cleaning stay blocked until it is repaired.
 	CodeDeleteIntentStuck = "delete_intent_stuck"

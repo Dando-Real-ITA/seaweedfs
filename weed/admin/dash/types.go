@@ -137,6 +137,7 @@ type BucketLifecycleRule struct {
 	Prefix                          string            `json:"prefix,omitempty"`
 	Tags                            map[string]string `json:"tags,omitempty"`
 	SizeGreaterThan                 int64             `json:"size_greater_than,omitempty"`
+	SizeGreaterThanZero             bool              `json:"size_greater_than_zero,omitempty"` // a bound of 0, which skips empty objects
 	SizeLessThan                    int64             `json:"size_less_than,omitempty"`
 	ExpirationDays                  int               `json:"expiration_days,omitempty"`
 	ExpirationDate                  string            `json:"expiration_date,omitempty"`
@@ -157,9 +158,11 @@ type BucketLifecycle struct {
 // Volume management structures
 type VolumeWithTopology struct {
 	*master_pb.VolumeInformationMessage
-	Server     string `json:"server"`
+	Server     string `json:"server"` // node id
 	DataCenter string `json:"datacenter"`
 	Rack       string `json:"rack"`
+
+	ServerAddress string `json:"server_address"`
 }
 
 type ClusterVolumesData struct {
@@ -257,11 +260,13 @@ type EcShardWithInfo struct {
 	ShardID      uint32 `json:"shard_id"`
 	Collection   string `json:"collection"`
 	Size         uint64 `json:"size"`
-	Server       string `json:"server"`
+	Server       string `json:"server"` // node id
 	DataCenter   string `json:"datacenter"`
 	Rack         string `json:"rack"`
 	DiskType     string `json:"disk_type"`
 	ModifiedTime int64  `json:"modified_time"`
+
+	ServerAddress string `json:"server_address"`
 
 	// EC specific fields
 	EcIndexBits   uint32 `json:"ec_index_bits"`  // Bitmap of which shards this server has

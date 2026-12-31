@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -78,6 +79,33 @@ func TestListUsers(t *testing.T) {
 	response, err := executeRequest(req.HTTPRequest, out)
 	assert.Equal(t, nil, err)
 	assert.Equal(t, http.StatusOK, response.Code)
+}
+
+func TestListsUnderAnotherPathAreEmpty(t *testing.T) {
+	config := &iam_pb.S3ApiConfiguration{Identities: []*iam_pb.Identity{{Name: "user"}}, Groups: []*iam_pb.Group{{Name: "group"}}}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		assert.Len(t, (&IamApiServer{}).ListUsers(config, url.Values{"PathPrefix": {prefix}}).ListUsersResult.Users, want, "users under %q", prefix)
+		assert.Len(t, (&IamApiServer{}).ListGroups(config, url.Values{"PathPrefix": {prefix}}).ListGroupsResult.Groups, want, "groups under %q", prefix)
+	}
+}
+
+func TestPolicyListsUnderAnotherPathAreEmpty(t *testing.T) {
+	iama := &IamApiServer{s3ApiConfig: &mockIamS3ApiConfig{policies: Policies{Policies: map[string]policy_engine.PolicyDocument{"read": {}}}}}
+	config := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "user", PolicyNames: []string{"read"}}},
+		Groups:     []*iam_pb.Group{{Name: "group", PolicyNames: []string{"read"}}},
+	}
+	for prefix, want := range map[string]int{"": 1, "/": 1, "/team/": 0} {
+		policies, iamErr := iama.ListPolicies(config, url.Values{"PathPrefix": {prefix}})
+		assert.Nil(t, iamErr)
+		assert.Len(t, policies.ListPoliciesResult.Policies, want, "policies under %q", prefix)
+		ofUser, iamErr := iama.ListAttachedUserPolicies(config, url.Values{"UserName": {"user"}, "PathPrefix": {prefix}})
+		assert.Nil(t, iamErr)
+		assert.Len(t, ofUser.ListAttachedUserPoliciesResult.AttachedPolicies, want, "policies of the user under %q", prefix)
+		ofGroup, iamErr := iama.ListAttachedGroupPolicies(config, url.Values{"GroupName": {"group"}, "PathPrefix": {prefix}})
+		assert.Nil(t, iamErr)
+		assert.Len(t, ofGroup.ListAttachedGroupPoliciesResult.AttachedPolicies, want, "policies of the group under %q", prefix)
+	}
 }
 
 func TestListUsersRequestIdMatchesResponseHeader(t *testing.T) {
@@ -716,5 +744,100 @@ func TestCreateUserDoesNotSaveAllUsers(t *testing.T) {
 		u, err := cm.GetUser(ctx, name)
 		require.NoError(t, err, "pre-existing user %s should still exist", name)
 		assert.Equal(t, name, u.Name)
+	}
+}
+
+// CreatePolicyVersion takes the documents CreatePolicy takes.
+func TestCreatePolicyVersionAcceptsCreatePolicyDocuments(t *testing.T) {
+	svc := iam.New(session.New())
+	for name, document := range map[string]string{
+		"deny statement": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"no s3 action":   `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:ListUsers","Resource":"*"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newIsolatedIamServer()
+			createReq, _ := svc.CreatePolicyRequest(&iam.CreatePolicyInput{PolicyName: aws.String("p"), PolicyDocument: aws.String(document)})
+			_ = createReq.Build()
+			resp, err := executeRequestWith(srv, createReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.Code)
+
+			versionReq, _ := svc.CreatePolicyVersionRequest(&iam.CreatePolicyVersionInput{
+				PolicyArn:      aws.String("arn:aws:iam:::policy/p"),
+				PolicyDocument: aws.String(document),
+				SetAsDefault:   aws.Bool(true),
+			})
+			_ = versionReq.Build()
+			resp, err = executeRequestWith(srv, versionReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		})
+	}
+}
+
+func TestPolicyWritesRejectDocumentsThePolicyEngineRefuses(t *testing.T) {
+	svc := iam.New(session.New())
+	valid := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}`
+	for name, invalid := range map[string]string{
+		"lowercase effect":   `{"Version":"2012-10-17","Statement":[{"Effect":"allow","Action":"s3:*","Resource":"*"}]}`,
+		"no version":         `{"Statement":[{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}`,
+		"misspelt condition": `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Conditions":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newIsolatedIamServer()
+			createReq, _ := svc.CreatePolicyRequest(&iam.CreatePolicyInput{PolicyName: aws.String("p"), PolicyDocument: aws.String(invalid)})
+			_ = createReq.Build()
+			resp, err := executeRequestWith(srv, createReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Contains(t, resp.Body.String(), iam.ErrCodeMalformedPolicyDocumentException)
+
+			createReq, _ = svc.CreatePolicyRequest(&iam.CreatePolicyInput{PolicyName: aws.String("p"), PolicyDocument: aws.String(valid)})
+			_ = createReq.Build()
+			resp, err = executeRequestWith(srv, createReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.Code)
+
+			versionReq, _ := svc.CreatePolicyVersionRequest(&iam.CreatePolicyVersionInput{
+				PolicyArn:      aws.String("arn:aws:iam:::policy/p"),
+				PolicyDocument: aws.String(invalid),
+				SetAsDefault:   aws.Bool(true),
+			})
+			_ = versionReq.Build()
+			resp, err = executeRequestWith(srv, versionReq.HTTPRequest, nil)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Contains(t, resp.Body.String(), iam.ErrCodeMalformedPolicyDocumentException)
+		})
+	}
+}
+
+func TestIamApiRefusesUnusableNames(t *testing.T) {
+	srv, cm, _ := iamApiServerWithCredentialManager()
+	require.NoError(t, cm.CreateUser(context.Background(), &iam_pb.Identity{Name: "alice"}))
+	require.NoError(t, cm.CreateGroup(context.Background(), &iam_pb.Group{Name: "devs"}))
+	for _, params := range []url.Values{
+		{"Action": {"CreateUser"}, "UserName": {"bad/name"}},
+		{"Action": {"UpdateUser"}, "UserName": {"alice"}, "NewUserName": {"bad/name"}},
+		{"Action": {"CreateGroup"}, "GroupName": {".."}},
+		{"Action": {"UpdateGroup"}, "GroupName": {"devs"}, "NewGroupName": {"a/b"}},
+	} {
+		req, err := http.NewRequest(http.MethodPost, "/", strings.NewReader(params.Encode()))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		srv.DoActions(rr, req)
+		assert.Equal(t, http.StatusBadRequest, rr.Code, params.Encode())
+		assert.Contains(t, rr.Body.String(), "ValidationError", params.Encode())
+	}
+}
+
+func TestIamApiUpdateGroupWithARefusedNameChangesNothing(t *testing.T) {
+	s3cfg := &iam_pb.S3ApiConfiguration{Groups: []*iam_pb.Group{{Name: "devs"}, {Name: "ops"}}}
+	for _, newName := range []string{"a/b", "ops"} {
+		_, iamErr := (&IamApiServer{}).UpdateGroup(s3cfg, url.Values{"GroupName": {"devs"}, "Disabled": {"true"}, "NewGroupName": {newName}})
+		require.NotNil(t, iamErr, newName)
+		assert.Equal(t, "devs", s3cfg.Groups[0].Name, newName)
+		assert.False(t, s3cfg.Groups[0].Disabled, newName)
 	}
 }

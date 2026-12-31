@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +57,8 @@ type MasterCluster struct {
 
 	// raftHashicorp starts the masters with -raftHashicorp
 	raftHashicorp bool
+
+	electionTimeout time.Duration
 }
 
 // clusterStatus is the JSON returned by /cluster/status.
@@ -141,6 +142,8 @@ func NewMasterCluster(t testing.TB, raftHashicorp bool) *MasterCluster {
 		nodes:         nodes,
 		peersStr:      strings.Join(peerParts, ","),
 		raftHashicorp: raftHashicorp,
+
+		electionTimeout: 3 * time.Second,
 	}
 
 	t.Cleanup(func() {
@@ -191,7 +194,7 @@ func (mc *MasterCluster) StartNode(i int) {
 		"-port.grpc=" + strconv.Itoa(n.grpcPort),
 		"-mdir=" + n.dataDir,
 		"-peers=" + peersStr,
-		"-electionTimeout=3s",
+		"-electionTimeout=" + mc.electionTimeout.String(),
 		"-volumeSizeLimitMB=32",
 		"-defaultReplication=000",
 	}
@@ -483,14 +486,6 @@ func findOrBuildWeedBinary() (string, error) {
 		return "", fmt.Errorf("WEED_BINARY not executable: %s", fromEnv)
 	}
 
-	repoRoot := ""
-	if _, file, _, ok := runtime.Caller(0); ok {
-		repoRoot = filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
-	}
-	if repoRoot == "" {
-		return "", fmt.Errorf("unable to detect repository root")
-	}
-
 	// Check if already built
 	binDir := filepath.Join(os.TempDir(), "seaweedfs_multi_master_it_bin")
 	os.MkdirAll(binDir, 0o755)
@@ -500,7 +495,7 @@ func findOrBuildWeedBinary() (string, error) {
 	}
 
 	cmd := exec.Command("go", "build", "-o", binPath, ".")
-	cmd.Dir = filepath.Join(repoRoot, "weed")
+	cmd.Dir = filepath.Join("..", "..", "weed")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

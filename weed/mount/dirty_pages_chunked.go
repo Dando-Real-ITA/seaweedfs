@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -20,10 +22,14 @@ type ChunkedDirtyPages struct {
 	writeWaitGroup sync.WaitGroup
 	lastErrLock    sync.Mutex
 	lastErr        error
+	// lostRanges holds the ranges whose upload failed, sorted and merged. Their
+	// bytes are in no buffer and no chunk, so a read of them has to fail.
+	// Guarded by lastErrLock.
+	lostRanges     []lostRange
 	collection     string
 	replication    string
 	uploadPipeline *page_writer.UploadPipeline
-	hasWrites      bool
+	hasWrites      atomic.Bool
 
 	saveDataAsChunk func(util.FullPath) filer.SaveDataAsChunkFunctionType
 	destroyed       atomic.Bool
@@ -61,22 +67,22 @@ func (pages *ChunkedDirtyPages) AddPage(offset int64, data []byte, isSequential 
 	if err := pages.LastError(); err != nil {
 		return 0, err
 	}
-	pages.hasWrites = true
+	pages.hasWrites.Store(true)
 
 	glog.V(4).Infof("%v memory AddPage [%d, %d)", pages.fh.fh, offset, offset+int64(len(data)))
 	return pages.uploadPipeline.SaveDataAt(data, offset, isSequential, tsNs)
 }
 
 func (pages *ChunkedDirtyPages) HasWrites() bool {
-	return pages.hasWrites
+	return pages.hasWrites.Load()
 }
 
 func (pages *ChunkedDirtyPages) HasPendingUploads() bool {
-	return pages.hasWrites && pages.uploadPipeline.HasPendingUploads()
+	return pages.hasWrites.Load() && pages.uploadPipeline.HasPendingUploads()
 }
 
 func (pages *ChunkedDirtyPages) FlushData() error {
-	if !pages.hasWrites {
+	if !pages.hasWrites.Load() {
 		return nil
 	}
 	pages.uploadPipeline.FlushAll()
@@ -84,6 +90,12 @@ func (pages *ChunkedDirtyPages) FlushData() error {
 		return fmt.Errorf("flush data: %w", err)
 	}
 	return nil
+}
+
+func (pages *ChunkedDirtyPages) SealData() {
+	if pages.hasWrites.Load() {
+		pages.uploadPipeline.SealAll()
+	}
 }
 
 // LastError returns the first chunk upload failure on this handle. It is
@@ -102,11 +114,82 @@ func (pages *ChunkedDirtyPages) setLastError(err error) {
 	}
 }
 
-func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64, err error) {
-	if !pages.hasWrites {
+// lostRange is a range of file offsets, [start, stop).
+type lostRange struct {
+	start, stop int64
+}
+
+// maxLostRanges bounds the lost ranges a handle keeps apart. Past it they
+// become one range that spans them all, and the bytes between them.
+const maxLostRanges = 1024
+
+// addLostRange records that the bytes written to [start, stop) were dropped by
+// a failed upload. Discarded pages record nothing: a truncate or newer content
+// replaced them, so nothing is lost.
+func (pages *ChunkedDirtyPages) addLostRange(start, stop int64) {
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	if pages.destroyed.Load() {
 		return
 	}
-	return pages.uploadPipeline.MaybeReadDataAt(data, startOffset, tsNs)
+	// Merge with the ranges it overlaps or touches.
+	first := sort.Search(len(pages.lostRanges), func(i int) bool { return pages.lostRanges[i].stop >= start })
+	last := first
+	for ; last < len(pages.lostRanges) && pages.lostRanges[last].start <= stop; last++ {
+		start = min(start, pages.lostRanges[last].start)
+		stop = max(stop, pages.lostRanges[last].stop)
+	}
+	pages.lostRanges = slices.Replace(pages.lostRanges, first, last, lostRange{start, stop})
+	if n := len(pages.lostRanges); n > maxLostRanges {
+		pages.lostRanges = []lostRange{{pages.lostRanges[0].start, pages.lostRanges[n-1].stop}}
+	}
+}
+
+// HasLostUploads reports whether a failed upload dropped written data.
+func (pages *ChunkedDirtyPages) HasLostUploads() bool {
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	return len(pages.lostRanges) > 0
+}
+
+// EachUnstored asks the pipeline first: a failed upload records its range before
+// its chunk leaves there.
+func (pages *ChunkedDirtyPages) EachUnstored(fn func(start, stop int64)) {
+	if !pages.hasWrites.Load() {
+		return
+	}
+	pages.uploadPipeline.EachUnstored(fn)
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	for _, lost := range pages.lostRanges {
+		fn(lost.start, lost.stop)
+	}
+}
+
+// lostDataError returns the error for a read of [start, stop) when the range
+// holds bytes a failed upload dropped, or nil.
+func (pages *ChunkedDirtyPages) lostDataError(start, stop int64) error {
+	pages.lastErrLock.Lock()
+	defer pages.lastErrLock.Unlock()
+	i := sort.Search(len(pages.lostRanges), func(i int) bool { return pages.lostRanges[i].stop > start })
+	if i == len(pages.lostRanges) || pages.lostRanges[i].start >= stop {
+		return nil
+	}
+	lost := pages.lostRanges[i]
+	return fmt.Errorf("%w: the upload of [%d,%d) failed: %w", page_writer.ErrDirtyDataUnreadable, lost.start, lost.stop, pages.lastErr)
+}
+
+func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64, err error) {
+	if !pages.hasWrites.Load() {
+		return
+	}
+	if maxStop, err = pages.uploadPipeline.MaybeReadDataAt(data, startOffset, tsNs); err != nil {
+		return maxStop, err
+	}
+	// Checked after the buffers: a failed upload records its range before its
+	// chunk leaves them. A range written again meanwhile fails too; the handle
+	// cannot flush cleanly anyway.
+	return maxStop, pages.lostDataError(startOffset, startOffset+int64(len(data)))
 }
 
 func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reader, offset int64, size int64, modifiedTsNs int64, cleanupFn func()) {
@@ -142,6 +225,8 @@ func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reade
 	if err != nil {
 		glog.V(0).Infof("%v saveToStorage [%d,%d): %v", fileFullPath, offset, offset+size, err)
 		pages.setLastError(err)
+		// The pipeline drops the chunk once this returns, uploaded or not.
+		pages.addLostRange(offset, offset+size)
 		return
 	}
 	// Truncation or newer content replaced these pages while they uploaded.
@@ -151,8 +236,10 @@ func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reade
 		glog.V(3).Infof("%v saveToStorage %s [%d,%d): pages discarded, chunk not attached", fileFullPath, chunk.FileId, offset, offset+size)
 		return
 	}
+	pages.fh.remoteInstallMu.Lock()
 	pages.fh.AddChunks([]*filer_pb.FileChunk{chunk})
 	pages.fh.entryChunkGroup.AddChunk(chunk)
+	pages.fh.remoteInstallMu.Unlock()
 	glog.V(3).Infof("%v saveToStorage %s [%d,%d)", fileFullPath, chunk.FileId, offset, offset+size)
 
 }
@@ -170,11 +257,14 @@ func (pages *ChunkedDirtyPages) Destroy() {
 	pages.attachLock.Lock()
 	pages.destroyed.Store(true)
 	pages.attachLock.Unlock()
+	pages.lastErrLock.Lock()
+	pages.lostRanges = nil
+	pages.lastErrLock.Unlock()
 	pages.uploadPipeline.Shutdown()
 }
 
-func (pages *ChunkedDirtyPages) EvictOneWritableChunk() bool {
-	return pages.uploadPipeline.EvictOneWritableChunk()
+func (pages *ChunkedDirtyPages) EvictOneWritableChunk(inUse bool) bool {
+	return pages.uploadPipeline.EvictOneWritableChunk(inUse)
 }
 
 func (pages *ChunkedDirtyPages) ProactiveFlush(nowNs, idleThresholdNs, maxHoldNs, fillRatio int64, frontierLag int, isSequential bool) bool {

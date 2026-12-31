@@ -48,12 +48,16 @@ func TestBuildPitrPlanReconstructsDeleteAndRecreate(t *testing.T) {
 }
 
 func TestBuildPitrPlanModelsOverwriteRenameAsTwoPaths(t *testing.T) {
-	destinationOld := pitrTestEvent(10, "/data", "/data", pitrTestFile("target", "target-before", 1), nil)
+	// The filer logs the overwritten target's delete before the rename but
+	// stamps it after the rename's commit.
+	destinationOld := pitrTestEvent(25, "/data", "/data", pitrTestFile("target", "target-before", 1), nil)
+	destinationOld.DeliveryTsNs = 15
+	destinationOld.Event.TsNs = 15
 	sourceOld := pitrTestFile("source", "source-before", 2)
 	rename := pitrTestEvent(20, "/data", "/data", sourceOld, pitrTestFile("target", "source-before", 3))
 
 	plan, err := buildPitrPlan("/data", time.Unix(0, 5), time.Unix(0, 30),
-		pitrTestHistory(), []treewalk.RecoveryHistoryEvent{destinationOld, rename}, nil)
+		pitrTestHistory(), []treewalk.RecoveryHistoryEvent{rename, destinationOld}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +69,7 @@ func TestBuildPitrPlanModelsOverwriteRenameAsTwoPaths(t *testing.T) {
 		t.Fatalf("source PITR item = %+v", source)
 	}
 	if destination.Path != "/data/target" || destination.Change != "content_revert" ||
+		destination.TargetVersion.Side != "old_entry" || destination.CurrentVersion.Side != "new_entry" ||
 		destination.TargetVersion.EventID == destination.CurrentVersion.EventID {
 		t.Fatalf("destination PITR item = %+v", destination)
 	}
@@ -84,6 +89,21 @@ func TestBuildPitrPlanReportsButDoesNotStagePostTargetCreation(t *testing.T) {
 	if item.TargetState != "absent" || item.Action != "omit" || item.Change != "created_after_target" ||
 		item.TargetVersion.Side != "absent" {
 		t.Fatalf("post-target creation = %+v", item)
+	}
+}
+
+func TestBuildPitrPlanBlocksApplyingTheRootScope(t *testing.T) {
+	deleted := pitrTestEvent(20, "/data", "/data", pitrTestFile("file", "before", 1), nil)
+	plan, err := buildPitrPlan("/", time.Unix(0, 5), time.Unix(0, 30),
+		pitrTestHistory(), []treewalk.RecoveryHistoryEvent{deleted}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.CanApply || len(plan.Blockers) != 1 || plan.Blockers[0].Path != "/" {
+		t.Fatalf("a / plan must preview changes but not be appliable: can_apply=%v blockers=%+v", plan.CanApply, plan.Blockers)
+	}
+	if len(plan.Paths) != 1 || plan.Paths[0].Path != "/data/file" || plan.Paths[0].Action != "stage" {
+		t.Fatalf("a / plan must still preview the changed paths, got %+v", plan.Paths)
 	}
 }
 

@@ -5,6 +5,7 @@ package mount
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -140,6 +141,8 @@ type g6ConditionalPeer struct {
 	blobs        map[string][]byte
 	clock        int64
 	beforeCreate func(context.Context)
+	// failing is how many creates it fails without storing them.
+	failing int
 }
 
 func g6EntryEqual(current, expected *filer_pb.Entry) bool {
@@ -189,6 +192,10 @@ func (s *g6ConditionalPeer) CreateEntry(ctx context.Context, r *filer_pb.CreateE
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failing > 0 {
+		s.failing--
+		return nil, status.Error(codes.Internal, "filer store failed")
+	}
 	if s.refuse {
 		s.rejected++
 		return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
@@ -227,7 +234,7 @@ func TestG6AppendFsyncAfterPeerAttribute(t *testing.T) {
 			writer.fhMap.inode2fh[42], writer.fhMap.fh2inode[1] = fh, 42
 			pending := attributeAppendEntry(2).Chunks[1]
 			fh.UpdateEntry(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, pending); e.Attributes.FileSize = 512 })
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 			attr.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
 			attr.inodeToPath.Lookup(path, 1, false, false, 42, true)
 			attr.inodeToPath.MarkChildrenCached("/dir")
@@ -294,7 +301,7 @@ func TestAppendCompatibleCommittedPrefix(t *testing.T) {
 	t.Cleanup(fh.dirtyPages.Destroy)
 	fh.RememberPath("/dir/file")
 	fh.baseEntry.Store(base)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 	if code := w.doFlush(context.Background(), fh, 1000, 20, false, 0); code != fuse.OK {
 		t.Fatal(code)
 	}
@@ -381,7 +388,7 @@ func testAsyncRefusalAfterForget(t *testing.T, publicationBlocked bool) {
 	}
 	peer.mu.Lock()
 	if peer.rejected != 4*(maxContentFlushMerges+1) {
-		t.Errorf("refusals = %d, want sixteen (four outer attempts, four merge attempts each)", peer.rejected)
+		t.Errorf("refusals = %d, want %d in each of the four outer attempts", peer.rejected, maxContentFlushMerges+1)
 	}
 	peer.refuse = false
 	peer.mu.Unlock()
@@ -434,6 +441,96 @@ func TestAppendAfterPendingPositionalExtensionPublishes(t *testing.T) {
 	want = append(want, bytes.Repeat([]byte{'B'}, 256)...)
 	if !bytes.Equal(g6StoredBytes(t, peer), want) {
 		t.Fatal("pending extension or append bytes changed")
+	}
+}
+
+// Another mount goes on changing the file's attributes while an append is
+// flushed. The flush follows it for a while; if the entry never holds still, it
+// fails and leaves the content alone.
+func TestAppendFsyncWhileAPeerKeepsChangingAttributes(t *testing.T) {
+	for changes, want := range map[int]fuse.Status{maxContentFlushMerges: fuse.OK, maxContentFlushMerges + 1: fuse.EIO} {
+		t.Run(fmt.Sprintf("%d changes", changes), func(t *testing.T) {
+			base := attributeAppendEntry(1)
+			peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
+			made := 0
+			peer.beforeCreate = func(context.Context) {
+				peer.mu.Lock()
+				defer peer.mu.Unlock()
+				if made < changes {
+					made++
+					peer.entry.Extended["peer"] = []byte(fmt.Sprint(made))
+				}
+			}
+			w, handle := g6AppendHandle(t, peer, base, 900)
+			body := bytes.Repeat([]byte{'A'}, 256)
+			if n, code := w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 256, Size: 256}, body); n != 256 || code != fuse.OK {
+				t.Fatal(n, code)
+			}
+			if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code != want {
+				t.Fatalf("fsync: %v, want %v", code, want)
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			if peer.rejected != changes {
+				t.Errorf("the flush was refused %d times, want %d", peer.rejected, changes)
+			}
+			if got := string(peer.entry.Extended["peer"]); got != fmt.Sprint(changes) {
+				t.Errorf("the peer's attribute is %q, want %d", got, changes)
+			}
+			stored := bytes.Repeat([]byte{'O'}, 256)
+			if want == fuse.OK {
+				stored = append(stored, body...)
+			}
+			if !bytes.Equal(g6StoredBytes(t, peer), stored) {
+				t.Errorf("the file has %d bytes, want %d", len(g6StoredBytes(t, peer)), len(stored))
+			}
+		})
+	}
+}
+
+// The periodic flush follows such a file as well, and holds the handle's locks
+// meanwhile. When each send takes long it gives up within the time that a close
+// has for its commit, and the file is saved by a later flush.
+func TestPeriodicFlushFollowsAPeerForALimitedTime(t *testing.T) {
+	budget := metadataFlushTimeout
+	metadataFlushTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { metadataFlushTimeout = budget })
+
+	base := attributeAppendEntry(1)
+	peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
+	made, quiet := 0, false
+	peer.beforeCreate = func(context.Context) {
+		peer.mu.Lock()
+		defer peer.mu.Unlock()
+		if !quiet {
+			time.Sleep(50 * time.Millisecond)
+			made++
+			peer.entry.Extended["peer"] = []byte(fmt.Sprint(made))
+		}
+	}
+	w, handle := g6AppendHandle(t, peer, base, 900)
+	body := bytes.Repeat([]byte{'A'}, 256)
+	if n, code := w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: 256, Size: 256}, body); n != 256 || code != fuse.OK {
+		t.Fatal(n, code)
+	}
+	if err := w.flushFileMetadata(w.GetHandle(FileHandleId(handle))); err == nil {
+		t.Fatal("the flush saved a file that never held still")
+	}
+	peer.mu.Lock()
+	if made < 2 || made > 15 {
+		t.Errorf("the flush was sent %d times, want a few in its 500ms", made)
+	}
+	quiet = true
+	peer.mu.Unlock()
+
+	metadataFlushTimeout = budget
+	if code := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle}); code != fuse.OK {
+		t.Fatal(code)
+	}
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if want := append(bytes.Repeat([]byte{'O'}, 256), body...); !bytes.Equal(g6StoredBytes(t, peer), want) {
+		t.Errorf("the file has %d bytes, want %d", len(g6StoredBytes(t, peer)), len(want))
 	}
 }
 
@@ -612,32 +709,40 @@ func (s *g6LostLookupFiler) LookupDirectoryEntry(ctx context.Context, r *filer_p
 }
 
 func TestTruncateAfterLostTruncateFlushIsNotAConflict(t *testing.T) {
-	base := attributeAppendEntry(1)
-	peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
-	w, handle := g6AppendHandle(t, peer, base, 2200)
-	fake := &g6LostLookupFiler{g6LostAnswerFiler: &g6LostAnswerFiler{g6ConditionalPeer: peer}}
-	fake.lookupFails.Store(true)
-	startFakeFiler(t, w, fake)
-	truncate := func(size uint64) fuse.Status {
-		return w.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: 42}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: handle, Size: size}}, &fuse.AttrOut{})
-	}
-	if code := truncate(200); code == fuse.OK {
-		t.Fatal("truncate whose answer and lookup were lost reported success")
-	}
-	peer.mu.Lock()
-	committed := peer.entry.Attributes.FileSize
-	peer.mu.Unlock()
-	if !fake.lost.Load() || committed != 200 {
-		t.Fatal("lost answer was not exercised", committed)
-	}
-	fake.lookupFails.Store(false)
-	if code := truncate(100); code != fuse.OK {
-		t.Fatal("own committed truncate reported as a conflict", code)
-	}
-	peer.mu.Lock()
-	defer peer.mu.Unlock()
-	chunks := peer.entry.Chunks
-	if peer.entry.Attributes.FileSize != 100 || len(chunks) != 1 || chunks[0].Fid.FileKey != 1 || chunks[0].Offset != 0 || chunks[0].Size != 100 {
-		t.Fatal("second truncate did not land", peer.entry.Attributes.FileSize, chunks)
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remote=%v", remote), func(t *testing.T) {
+			base := attributeAppendEntry(1)
+			if remote {
+				// a cached remote object: without the handle's cut chunk the stored entry looks uncached
+				base.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: int64(base.Attributes.FileSize), RemoteMtime: 1}
+			}
+			peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry)}
+			w, handle := g6AppendHandle(t, peer, base, 2200)
+			fake := &g6LostLookupFiler{g6LostAnswerFiler: &g6LostAnswerFiler{g6ConditionalPeer: peer}}
+			fake.lookupFails.Store(true)
+			startFakeFiler(t, w, fake)
+			truncate := func(size uint64) fuse.Status {
+				return w.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: 42}, Valid: fuse.FATTR_SIZE | fuse.FATTR_FH, Fh: handle, Size: size}}, &fuse.AttrOut{})
+			}
+			if code := truncate(200); code == fuse.OK {
+				t.Fatal("truncate whose answer and lookup were lost reported success")
+			}
+			peer.mu.Lock()
+			committed := peer.entry.Attributes.FileSize
+			peer.mu.Unlock()
+			if !fake.lost.Load() || committed != 200 {
+				t.Fatal("lost answer was not exercised", committed)
+			}
+			fake.lookupFails.Store(false)
+			if code := truncate(100); code != fuse.OK {
+				t.Fatal("own committed truncate reported as a conflict", code)
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			chunks := peer.entry.Chunks
+			if peer.entry.Attributes.FileSize != 100 || len(chunks) != 1 || chunks[0].Fid.FileKey != 1 || chunks[0].Offset != 0 || chunks[0].Size != 100 {
+				t.Fatal("second truncate did not land", peer.entry.Attributes.FileSize, chunks)
+			}
+		})
 	}
 }

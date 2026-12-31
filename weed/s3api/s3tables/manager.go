@@ -85,7 +85,7 @@ func (m *Manager) PrincipalFor(r *http.Request) string {
 // action scoped to that bucket apply, as the handlers do.
 func (m *Manager) PolicyContext(r *http.Request, bucket string) *PolicyContext {
 	ctx := &PolicyContext{IsLocalAccountID: m.handler.localAccountIDs, IdentityActions: getIdentityActions(r), ActionBoundary: m.handler.actionBoundaryFor(r),
-		TrustedIssuers: m.handler.trustedIssuers(r), Subject: callerSubject(r), TableBucketName: bucket}
+		TrustedIssuers: m.handler.trustedIssuers(r), Subject: callerSubject(r), CallerArns: callerArns(r), TableBucketName: bucket}
 	if m.handler.trusted || (m.handler.defaultAllow && s3_constants.GetIdentityNameFromContext(r) == "") {
 		ctx.DefaultAllow = true
 	}
@@ -160,6 +160,20 @@ func (m *Manager) Execute(ctx context.Context, filerClient FilerClient, operatio
 	return decodeS3TablesHTTPResponse(recorder, resp)
 }
 
+// NamespaceExists reports whether the bucket holds the namespace. It checks no
+// permission: ask only for a caller that a listing there has just let in.
+func (m *Manager) NamespaceExists(ctx context.Context, filerClient FilerClient, bucketName string, namespace []string) (bool, error) {
+	name, err := validateNamespace(namespace)
+	if err != nil {
+		return false, err
+	}
+	_, _, err = m.handler.loadNamespaceMetadata(ctx, filerClient, bucketName, name)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // AuthorizeCreateTable checks that identity may create the table the request
 // describes, without creating anything. A deferred create (Iceberg
 // stage-create) writes into the table bucket long before it registers the
@@ -201,7 +215,7 @@ func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerCli
 		return err
 	}
 	recorder := httptest.NewRecorder()
-	_, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req)
+	_, authErr := m.handler.authorizeUpdateTable(recorder, httpReq, filerClient, req, "UpdateTable")
 	if authErr == nil {
 		return nil
 	}

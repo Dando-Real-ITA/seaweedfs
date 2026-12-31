@@ -5,8 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/http"
-	"mime"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,8 +17,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
-	"github.com/gabriel-vasile/mimetype"
-
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -28,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/contenttype"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 )
 
@@ -105,7 +102,11 @@ func runCopy(cmd *Command, args []string) bool {
 
 	copyOptions.grpcDialOption = security.LoadClientTLS(util.GetViper(), "grpc.client")
 
-	masters, collection, replication, dirBuckets, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
+	if err := checkIncludePattern(*copyOptions.include); err != nil {
+		fmt.Fprintf(os.Stderr, "filer.copy: %v\n", err)
+		return false
+	}
+	masters, dirBuckets, filerGroup, maxMB, cipher, digest, err := readFilerConfiguration(copyOptions.grpcDialOption, filerAddress)
 	if err != nil {
 		fmt.Printf("read from filer %s: %v\n", filerAddress, err)
 		return false
@@ -118,32 +119,31 @@ func runCopy(cmd *Command, args []string) bool {
 		restPath := urlPath[len(dirBuckets)+1:]
 		if strings.Index(restPath, "/") > 0 {
 			expectedBucket := restPath[:strings.Index(restPath, "/")]
-			if *copyOptions.collection == "" {
-				*copyOptions.collection = expectedBucket
-			} else if *copyOptions.collection != expectedBucket {
-				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedBucket, *copyOptions.collection)
+			expectedCollection := expectedBucket
+			if filerGroup != "" {
+				expectedCollection = fmt.Sprintf("%s_%s", filerGroup, expectedBucket)
+			}
+			if c := *copyOptions.collection; c != "" && c != expectedCollection && c != expectedBucket {
+				fmt.Printf("destination %s uses collection \"%s\": unexpected collection \"%v\"\n", urlPath, expectedCollection, *copyOptions.collection)
+				SetCommandExitStatus(1)
 				return true
 			}
 		}
 	}
-	if *copyOptions.collection == "" {
-		*copyOptions.collection = collection
-	}
-	if *copyOptions.replication == "" {
-		*copyOptions.replication = replication
-	}
+	// A collection or replication left empty is the filer's to pick, by the
+	// path's rule and then its own defaults.
 	if *copyOptions.maxMB == 0 {
 		*copyOptions.maxMB = int(maxMB)
 	}
 	copyOptions.masters = masters
 	copyOptions.cipher = cipher
 
-	ttl, err := needle.ReadTTL(*copyOptions.ttl)
+	ttlSec, err := needle.ReadTTLSeconds(*copyOptions.ttl)
 	if err != nil {
 		fmt.Printf("parsing ttl %s: %v\n", *copyOptions.ttl, err)
 		return false
 	}
-	copyOptions.ttlSec = int32(ttl.Minutes()) * 60
+	copyOptions.ttlSec = ttlSec
 
 	if *cmdFilerCopy.IsDebug {
 		grace.SetupProfiling("filer.copyOptions.cpu.pprof", "filer.copyOptions.mem.pprof")
@@ -182,6 +182,10 @@ func runCopy(cmd *Command, args []string) bool {
 	}
 	close(fileCopyTaskChan)
 	workers.Wait()
+	// Failed upload attempts are deleted in the background.
+	if !operation.WaitForChunkCleanups(10 * time.Second) {
+		fmt.Fprintln(os.Stderr, "filer.copy: chunks of failed uploads are still being deleted after 10s")
+	}
 	if failed.Load() {
 		SetCommandExitStatus(1)
 	}
@@ -189,14 +193,14 @@ func runCopy(cmd *Command, args []string) bool {
 	return true
 }
 
-func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, collection, replication string, dirBuckets string, maxMB uint32, cipher bool, digest string, err error) {
+func readFilerConfiguration(grpcDialOption grpc.DialOption, filerGrpcAddress pb.ServerAddress) (masters []string, dirBuckets, filerGroup string, maxMB uint32, cipher bool, digest string, err error) {
 	err = pb.WithGrpcFilerClient(false, 0, filerGrpcAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
 		if err != nil {
 			return fmt.Errorf("get filer %s configuration: %v", filerGrpcAddress, err)
 		}
-		masters, collection, replication, maxMB = resp.Masters, resp.Collection, resp.Replication, resp.MaxMb
-		dirBuckets = resp.DirBuckets
+		masters, maxMB = resp.Masters, resp.MaxMb
+		dirBuckets, filerGroup = resp.DirBuckets, resp.FilerGroup
 		cipher = resp.Cipher
 		digest = resp.Digest
 		return nil
@@ -219,13 +223,18 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 		fileSize = 0
 	}
 
-	fileCopyTaskChan <- FileCopyTask{
-		sourceLocation:     fileOrDir,
-		destinationUrlPath: destPath,
-		fileSize:           fileSize,
-		fileMode:           fi.Mode(),
-		uid:                uid,
-		gid:                gid,
+	// "." and ".." are not names the filer accepts: copy what is in them into destPath.
+	childDestPath := destPath
+	if name := fi.Name(); name != "." && name != ".." {
+		childDestPath = destPath + name + "/"
+		fileCopyTaskChan <- FileCopyTask{
+			sourceLocation:     fileOrDir,
+			destinationUrlPath: destPath,
+			fileSize:           fileSize,
+			fileMode:           fi.Mode(),
+			uid:                uid,
+			gid:                gid,
+		}
 	}
 
 	if mode.IsDir() {
@@ -233,9 +242,20 @@ func genFileCopyTask(fileOrDir string, destPath string, fileCopyTaskChan chan<- 
 		if err != nil {
 			reportError(err)
 		}
+		// After a "..", filepath.Join would clean link/.. and skip the symlink the kernel follows.
+		childPrefix := ""
+		if slices.Contains(strings.Split(filepath.ToSlash(fileOrDir), "/"), "..") {
+			childPrefix = fileOrDir
+			if !os.IsPathSeparator(fileOrDir[len(fileOrDir)-1]) {
+				childPrefix += string(filepath.Separator)
+			}
+		}
 		for _, subFileOrDir := range files {
-			cleanedDestDirectory := destPath + fi.Name()
-			genFileCopyTask(filepath.Join(fileOrDir, subFileOrDir.Name()), cleanedDestDirectory+"/", fileCopyTaskChan, reportError)
+			child := filepath.Join(fileOrDir, subFileOrDir.Name())
+			if childPrefix != "" {
+				child = childPrefix + subFileOrDir.Name()
+			}
+			genFileCopyTask(child, childDestPath, fileCopyTaskChan, reportError)
 		}
 	}
 }
@@ -283,7 +303,7 @@ func (worker *FileCopyWorker) doEachCopy(task FileCopyTask) error {
 	chunkSize := int64(*worker.options.maxMB * 1024 * 1024)
 	chunkCount := 1
 	if chunkSize > 0 && task.fileSize > chunkSize {
-		chunkCount = int(task.fileSize/chunkSize) + 1
+		chunkCount = int((task.fileSize + chunkSize - 1) / chunkSize)
 	}
 
 	if chunkCount == 1 {
@@ -337,9 +357,12 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 
 	var chunks []*filer_pb.FileChunk
 
+	if task.fileMode.IsRegular() {
+		mimeType = detectMimeType(f)
+	}
+
 	if task.fileMode&os.ModeDir == 0 && task.fileSize > 0 {
 
-		mimeType = detectMimeType(f)
 		data, err := io.ReadAll(f)
 		if err != nil {
 			return err
@@ -358,7 +381,7 @@ func (worker *FileCopyWorker) uploadFileAsOne(task FileCopyTask, f *os.File) err
 				Collection:  *worker.options.collection,
 				TtlSec:      worker.options.ttlSec,
 				DiskType:    *worker.options.diskType,
-				Path:        task.destinationUrlPath,
+				Path:        task.destinationUrlPath + fileName,
 			},
 			&operation.UploadOption{
 				Filename:          fileName,
@@ -481,7 +504,10 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		return uploadError
 	}
 
-	manifestedChunks, manifestErr := manifestizeCopyChunks(worker.saveDataAsChunk, worker.deleteChunks, chunks)
+	saveManifest := func(reader io.Reader, _ string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
+		return worker.saveDataAsChunk(reader, task.destinationUrlPath+fileName, offset, tsNs, size)
+	}
+	manifestedChunks, manifestErr := manifestizeCopyChunks(saveManifest, worker.deleteChunks, chunks)
 	if manifestErr != nil {
 		return fmt.Errorf("create manifest: %w", manifestErr)
 	}
@@ -552,53 +578,15 @@ func manifestizeCopyChunks(save filer.SaveDataAsChunkFunctionType, deleteChunks 
 }
 
 func detectMimeType(f *os.File) string {
-	head := make([]byte, 512)
-	f.Seek(0, io.SeekStart)
-	n, err := f.Read(head)
-	if err == io.EOF {
-		return ""
-	}
+	mimeType, err := contenttype.DetectReader(f.Name(), f)
 	if err != nil {
 		fmt.Printf("read head of %v: %v\n", f.Name(), err)
 		return ""
 	}
-	f.Seek(0, io.SeekStart)
-	return detectMimeTypeFromHead(filepath.Base(f.Name()), head[:n])
+	return mimeType
 }
 
-func detectMimeTypeFromHead(filename string, data []byte) string {
-	libraryType := strings.TrimSpace(mimetype.Detect(data).String())
-	if !isWeakMimeType(libraryType) {
-		return libraryType
-	}
-
-	stdlibType := strings.TrimSpace(http.DetectContentType(data))
-	if !isWeakMimeType(stdlibType) {
-		return stdlibType
-	}
-
-	if extensionType := mime.TypeByExtension(strings.ToLower(filepath.Ext(filename))); extensionType != "" {
-		return extensionType
-	}
-	if stdlibType != "" {
-		return stdlibType
-	}
-	return libraryType
-}
-
-func isWeakMimeType(value string) bool {
-	if value == "" {
-		return true
-	}
-	mediaType, _, err := mime.ParseMediaType(value)
-	if err == nil {
-		value = mediaType
-	}
-	value = strings.ToLower(strings.TrimSpace(value))
-	return value == "application/octet-stream" || value == "text/plain"
-}
-
-func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, name string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
+func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, filePath string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
 	uploader, uploaderErr := operation.NewUploader()
 	if uploaderErr != nil {
 		return nil, fmt.Errorf("upload data: %w", uploaderErr)
@@ -612,10 +600,9 @@ func (worker *FileCopyWorker) saveDataAsChunk(reader io.Reader, name string, off
 			Collection:  *worker.options.collection,
 			TtlSec:      worker.options.ttlSec,
 			DiskType:    *worker.options.diskType,
-			Path:        name,
+			Path:        filePath,
 		},
 		&operation.UploadOption{
-			Filename:          name,
 			WantMd5:           true,
 			Cipher:            worker.options.cipher,
 			IsInputCompressed: false,

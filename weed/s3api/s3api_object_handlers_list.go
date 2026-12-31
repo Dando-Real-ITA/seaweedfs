@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,6 +139,9 @@ func (s3a *S3ApiServer) ListObjectsV2Handler(w http.ResponseWriter, r *http.Requ
 		listRequest.userMetadata = s3a.listMetadataFor(r, bucket)
 	}
 	response, err := s3a.listFilerEntries(r.Context(), listRequest)
+	if err == nil {
+		response, err = s3a.listInsideArchive(r, listRequest, response)
+	}
 
 	if err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -294,7 +298,7 @@ func (s3a *S3ApiServer) ListObjectsV1Handler(w http.ResponseWriter, r *http.Requ
 	requestMarker := decodeListContinuationToken(listMarker)
 	marker := adjustMarkerForDelimiter(requestMarker, originalPrefix, delimiter)
 
-	response, err := s3a.listFilerEntries(r.Context(), listObjectsRequest{
+	listRequest := listObjectsRequest{
 		bucket:          bucket,
 		prefix:          originalPrefix,
 		marker:          marker,
@@ -303,7 +307,11 @@ func (s3a *S3ApiServer) ListObjectsV1Handler(w http.ResponseWriter, r *http.Requ
 		maxKeys:         maxKeys,
 		encodingTypeUrl: encodingTypeUrl,
 		fetchOwner:      true,
-	})
+	}
+	response, err := s3a.listFilerEntries(r.Context(), listRequest)
+	if err == nil {
+		response, err = s3a.listInsideArchive(r, listRequest, response)
+	}
 
 	if err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -464,7 +472,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			readVersionFiles:      req.userMetadata != nil,
 		}
 		if delimiter != "/" {
-			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys)
+			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys, cursor.descends)
 			defer cursor.prefetch.close()
 		}
 
@@ -484,8 +492,10 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		// Suspending versioning keeps the .versions directories already written, so both
 		// states can emit a key twice (base-path null object plus its .versions sibling)
 		// and can hold a directory whose objects are all gone from the current-version view.
-		versioningConfigured := versioningState != ""
+		// A failed lookup does not tell that there are no versions to resolve.
+		versioningConfigured := versioningState != "" || versioningErr != nil
 		cursor.hideDeletedPrefixes = versioningConfigured
+		cursor.unversioned = !versioningConfigured
 
 		if delimiter == "" && versioningErr == nil && !versioningConfigured {
 			page, ok, listErr := s3a.listRecursiveFromStore(ctx, client, listObjectsRequest{
@@ -706,14 +716,20 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				}
 				return
 			}
-			last, _, _ := lastItem()
+			last, lastIsPrefix, _ := lastItem()
 			if last == "" {
 				return walkMarker, nil
 			}
 			added := 0
-			for i := 1; i < len(last); i++ {
+			for i := 1; i <= len(last); i++ {
 				key := last[:i]
-				if strings.HasSuffix(key, "/") || key+s3_constants.VersionsFolder <= last || key <= requestMarker || !strings.HasPrefix(key, originalPrefix) {
+				// The key "<dir>/" has its .versions folder inside the directory. The
+				// page may have listed the key from its marker, also as the last item.
+				isDirectoryKey := strings.HasSuffix(key, "/")
+				if i == len(last) && (!isDirectoryKey || lastIsPrefix) {
+					break
+				}
+				if key+s3_constants.VersionsFolder <= last || key <= requestMarker || !strings.HasPrefix(key, originalPrefix) {
 					continue
 				}
 				dir, base := toDirAndName(key)
@@ -724,14 +740,8 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				if prefixForKey(fullDir, base) != "" {
 					continue
 				}
-				listed := false
-				for _, c := range contents {
-					if listEntryRawKey(c.Key, encodingTypeUrl) == key {
-						listed = true
-						break
-					}
-				}
-				if listed {
+				listed := slices.IndexFunc(contents, func(c ListEntry) bool { return listEntryRawKey(c.Key, encodingTypeUrl) == key })
+				if listed >= 0 && !isDirectoryKey {
 					continue
 				}
 				versionsEntry, err := s3a.getEntry(fullDir, base+s3_constants.VersionsFolder)
@@ -741,15 +751,32 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 					}
 					return "", fmt.Errorf("look up %s/%s%s: %w", fullDir, base, s3_constants.VersionsFolder, err)
 				}
-				latest, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry, !cursor.readVersionFiles)
+				var latest *filer_pb.Entry
+				if isDirectoryKey {
+					parent, name := util.FullPath(fullDir).DirAndName()
+					var directory *filer_pb.Entry
+					if directory, err = s3a.getEntry(parent, name); err == nil {
+						latest, err = s3a.directoryKeyListEntry(bucket, fullDir, directory, versionsEntry, !cursor.readVersionFiles)
+					}
+					fullDir = parent
+				} else {
+					latest, err = s3a.getLatestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry, !cursor.readVersionFiles)
+				}
 				if err != nil {
 					if errors.Is(err, ErrDeleteMarker) || errors.Is(err, filer_pb.ErrNotFound) {
 						continue
 					}
 					return "", fmt.Errorf("resolve %s: %w", key, err)
 				}
+				if latest == nil {
+					continue
+				}
 				dirName, entryName, _ := entryUrlEncode(fullDir, latest.Name, encodingTypeUrl)
-				newEntry := listItem(latest, fullDir, dirName, entryName, false)
+				newEntry := listItem(latest, fullDir, dirName, entryName, isDirectoryKey)
+				if listed >= 0 {
+					contents[listed] = newEntry
+					continue
+				}
 				contents = append(contents, newEntry)
 				added++
 			}
@@ -1047,7 +1074,9 @@ type ListingCursor struct {
 	// hideDeletedPrefixes turns on the dirHoldsOnlyHiddenEntries probe, which only has
 	// something to find once a bucket has version history to leave behind.
 	hideDeletedPrefixes bool
-	probedEntries       int
+	// unversioned marks a listing of a bucket that never had versioning.
+	unversioned   bool
+	probedEntries int
 	// probeBudget overrides hiddenProbeBudget for the per-prefix probe; 0 means use
 	// the package default. Tests set this to a small value to stay fast.
 	probeBudget int
@@ -1207,6 +1236,9 @@ type listDirectoryRequest struct {
 	delimiter          string
 	bucket             string
 	inclusiveStartFrom bool
+	// self is the entry of dir while the key "<dir>/" is in the listing's range, in a
+	// bucket that has versions
+	self *filer_pb.Entry
 }
 
 func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.SeaweedFilerClient, req listDirectoryRequest, cursor *ListingCursor, eachEntryFn func(dir string, entry *filer_pb.Entry)) (nextMarker string, err error) {
@@ -1258,7 +1290,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	hasEntries := func(path string) bool {
 		probeCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		stream, lerr := client.ListEntries(probeCtx, &filer_pb.ListEntriesRequest{Directory: path, Limit: 1})
+		stream, lerr := client.ListEntries(probeCtx, &filer_pb.ListEntriesRequest{Directory: path, Limit: 1, OmitChunks: true})
 		if lerr != nil {
 			return true
 		}
@@ -1299,7 +1331,11 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 				// appear as regular keys in recursive listing mode.
 				eachEntryFn(dir, emitEntry)
 			}
-			subNextMarker, subErr := s3a.doListFilerEntries(ctx, client, listDirectoryRequest{dir: dir + "/" + e.Name, marker: subMarker, delimiter: delimiter, bucket: bucket}, cursor, eachEntryFn)
+			subRequest := listDirectoryRequest{dir: dir + "/" + e.Name, marker: subMarker, delimiter: delimiter, bucket: bucket}
+			if blockKey > marker && cursor.hideDeletedPrefixes {
+				subRequest.self = e
+			}
+			subNextMarker, subErr := s3a.doListFilerEntries(ctx, client, subRequest, cursor, eachEntryFn)
 			if subErr != nil {
 				return fmt.Errorf("doListFilerEntries2: %w", subErr)
 			}
@@ -1329,8 +1365,11 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 				if hasEntries(dir + "/" + e.Name) {
 					eachEntryFn(dir, emitEntry)
 				}
-			case !s3a.dirHoldsOnlyHiddenEntries(ctx, client, bucket, dir+"/"+e.Name, cursor):
-				eachEntryFn(dir, emitEntry)
+			default:
+				// A failed scan keeps the prefix.
+				if hidden, _ := s3a.dirHoldsOnlyHiddenEntries(ctx, client, bucket, dir+"/"+e.Name, cursor); !hidden {
+					eachEntryFn(dir, emitEntry)
+				}
 			}
 			// Whatever the block emitted sits at its "<name>/" position, so the
 			// resume marker is the block boundary: the bare name sorts inside the
@@ -1392,7 +1431,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						return "", fmt.Errorf("lookup marker candidate %s/%s: %w", dir, candidate, lookupErr)
 					}
 					entry := resp.Entry
-					if listWalkDescends(entry) {
+					if cursor.descends(entry) {
 						matchedPrefixDir := cursor.prefixEndsOnDelimiter && entry.Name == prefix
 						queueDir(pendingDir{e: entry, matchedPrefixDir: matchedPrefixDir})
 					}
@@ -1412,6 +1451,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 			Limit:              uint32(cursor.maxKeys) + 2, // bucket root directory needs to skip additional s3_constants.MultipartUploadsFolder folder
 			StartFromFileName:  startName,
 			InclusiveStartFrom: inclusiveStartFrom,
+			ChunksAsEtag:       true,
 		}
 
 		var stream listEntriesStream
@@ -1434,7 +1474,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 			onlyPrefix := cursor.prefixEndsOnDelimiter
 			var listErr error
 			stream, listErr = cursor.prefetch.list(ctx, client, request, func(entry *filer_pb.Entry) bool {
-				return listWalkDescends(entry) && entry.Name+"/" > marker && (!onlyPrefix || entry.Name == prefix)
+				return cursor.descends(entry) && entry.Name+"/" > marker && (!onlyPrefix || entry.Name == prefix)
 			})
 			if listErr != nil {
 				if errors.Is(listErr, filer_pb.ErrNotFound) {
@@ -1538,14 +1578,29 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 
 				// Process .versions directories immediately to create logical versioned object entries
 				// These directories are never traversed (we continue here), so each is only encountered once
-				if strings.HasSuffix(entry.Name, s3_constants.VersionsFolder) {
+				if isHistoryFolder(entry, cursor.unversioned) {
 					if entry.Name == s3_constants.VersionsFolder {
 						// The history of the key "<dir>/", not of a child. The parent
-						// listing decides that key when it reaches the directory entry.
+						// listing decided that key when it reached the directory entry,
+						// unless the key holds a version.
+						version, versionErr := s3a.directoryKeyListEntry(bucket, dir, req.self, entry, !cursor.readVersionFiles)
+						if versionErr != nil {
+							err = versionErr
+							return
+						}
+						if version != nil {
+							parent, _ := util.FullPath(dir).DirAndName()
+							eachEntryFn(parent, version)
+						}
 						continue
 					}
 					// Extract object name from .versions directory name
 					baseObjectName := strings.TrimSuffix(entry.Name, s3_constants.VersionsFolder)
+					// The filer matched the prefix with the directory's name: "k." and
+					// "k.v" find the directory of the key "k", which has neither.
+					if !strings.HasPrefix(baseObjectName, prefix) {
+						continue
+					}
 					// A marker at or past the folded key already covered it.
 					if marker != "" && baseObjectName <= marker {
 						continue
@@ -1669,9 +1724,9 @@ const (
 // that subtree, bounded by hiddenProbeBudget entries per prefix. The budget resets for
 // each candidate prefix, so a large all-deleted subtree cannot exhaust the allowance
 // for later prefixes in the same request.
-func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntries(ctx context.Context, client filer_pb.SeaweedFilerClient, bucket, dir string, cursor *ListingCursor) bool {
+func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntries(ctx context.Context, client filer_pb.SeaweedFilerClient, bucket, dir string, cursor *ListingCursor) (bool, error) {
 	if !cursor.hideDeletedPrefixes {
-		return false
+		return false, nil
 	}
 	budget := hiddenProbeBudget
 	if cursor.probeBudget > 0 {
@@ -1688,7 +1743,7 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntries(ctx context.Context, client fi
 // budget is shared across the recursive descent for one prefix but reset by the
 // caller for each top-level prefix, preventing cross-prefix budget exhaustion.
 // cursor.probedEntries bounds the total work one listing request spends probing.
-func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, client filer_pb.SeaweedFilerClient, bucket, dir string, budget *int, totalBudget int, cursor *ListingCursor) bool {
+func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, client filer_pb.SeaweedFilerClient, bucket, dir string, budget *int, totalBudget int, cursor *ListingCursor) (bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -1703,13 +1758,15 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, clie
 			Directory:         dir,
 			StartFromFileName: startFrom,
 			Limit:             hiddenProbePageSize,
+			ChunksAsEtag:      true,
 		}
 		stream, listErr := client.ListEntries(ctx, request)
 		if listErr != nil {
-			if !errors.Is(listErr, filer_pb.ErrNotFound) {
-				glog.V(1).Infof("dirHoldsOnlyHiddenEntries %s: %v", dir, listErr)
+			if errors.Is(listErr, filer_pb.ErrNotFound) {
+				return false, nil
 			}
-			return false
+			glog.V(1).Infof("dirHoldsOnlyHiddenEntries %s: %v", dir, listErr)
+			return false, listErr
 		}
 
 		var entriesReceived uint32
@@ -1718,7 +1775,7 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, clie
 			if recvErr != nil {
 				if recvErr != io.EOF {
 					glog.V(1).Infof("dirHoldsOnlyHiddenEntries %s: %v", dir, recvErr)
-					return false
+					return false, recvErr
 				}
 				break
 			}
@@ -1733,12 +1790,12 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, clie
 			*budget--
 			cursor.probedEntries++
 			if *budget < 0 || cursor.probedEntries > totalBudget {
-				return false
+				return false, nil
 			}
 
 			for _, pendingFile := range pendingFiles {
 				if entry.Name > pendingFile+s3_constants.VersionsFolder {
-					return false
+					return false, nil
 				}
 			}
 			if !entry.IsDirectory {
@@ -1768,18 +1825,18 @@ func (s3a *S3ApiServer) dirHoldsOnlyHiddenEntriesInner(ctx context.Context, clie
 					pendingFiles = kept
 					continue
 				}
-				return false
+				return false, nil
 			}
 			if entry.IsDirectoryKeyObject() {
-				return false
+				return false, nil
 			}
-			if !s3a.dirHoldsOnlyHiddenEntriesInner(ctx, client, bucket, dir+"/"+entry.Name, budget, totalBudget, cursor) {
-				return false
+			if hidden, err := s3a.dirHoldsOnlyHiddenEntriesInner(ctx, client, bucket, dir+"/"+entry.Name, budget, totalBudget, cursor); !hidden {
+				return false, err
 			}
 		}
 
 		if entriesReceived < request.Limit {
-			return sawEntry && len(pendingFiles) == 0
+			return sawEntry && len(pendingFiles) == 0, nil
 		}
 	}
 }

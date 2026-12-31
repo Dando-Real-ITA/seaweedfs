@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -37,6 +39,21 @@ type FileHandle struct {
 	entryChunkGroup *filer.ChunkGroup
 	inode           uint64
 	wfs             *WFS
+	// former is what the handle served before another client made the file
+	// shorter, replaced under the handle lock.
+	former atomic.Pointer[formerContent]
+	// kernelSize is one more than the size the last attribute reply gave the
+	// kernel for the file. Zero: there was none since the handle was made or the
+	// file was written here. kernelSizeUnsure: the one with that size failed.
+	kernelSize atomic.Int64
+	// kernelSizeSince is when kernelSize last changed, a time.Time.
+	kernelSizeSince atomic.Value
+	// kernelSizeReply numbers the last attribute reply kernelSize accounts for,
+	// under openMtimeMu.
+	kernelSizeReply uint64
+	// formerEnd is the page the kernel is to drop before it is told that
+	// another client made the file longer.
+	formerEnd formerEnd
 
 	// cache file has been written to
 	pendingAppend       bool
@@ -45,15 +62,23 @@ type FileHandle struct {
 	// file or a fallocate that grew it reached the handle; its flushes never
 	// publish through AppendToEntry again.
 	nonAppendWrite bool
+	// interruptedCopy: the copy into the file that a signal ended while the
+	// filer made it. The filer may store it all the same, until a flush gives
+	// the file content. The mount makes the copies itself until then.
+	interruptedCopy *interruptedCopy
 	// appendUnsettled: an append went out and the entry after it could not be
 	// read; until one is adopted, no flush appends the handle's chunks again.
 	appendUnsettled bool
+	// appendKept: the record a failed flush kept with its outcome unknown,
+	// which the next append flush sends only after a look at the entry.
+	appendKept *keptAppend
 	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
 	// _MTIME, and pendingXattr) made while the handle was dirty, which its
 	// flush still publishes. An append flush publishes them after the append.
 	pendingAttrs          uint32
+	attrChanges           uint64 // attribute changes made through the handle
 	writebackContentError *atomic.Bool
-	dirtyMetadata         bool
+	dirtyMetadata         atomic.Bool // also read without the handle lock by cache rebuilds, lookup and rename
 	dirtyContent          bool
 	dirtyPages            *PageWriter
 	sseStage              *sseCSIStage
@@ -61,11 +86,13 @@ type FileHandle struct {
 	sseWriteErr           fuse.Status     // protected by the active handle lock
 	reader                *filer.ChunkReadAt
 	contentType           string
-	asyncFlushPending     bool   // set in writebackCache mode to defer flush to Release
-	asyncFlushUid         uint32 // saved uid for deferred metadata flush
-	asyncFlushGid         uint32 // saved gid for deferred metadata flush
-	savedDir              string // last known parent path if inode-to-path state is forgotten
-	savedName             string // last known file name if inode-to-path state is forgotten
+	asyncFlushPending     atomic.Bool // set in writebackCache mode to defer flush to Release
+	asyncFlushUid         uint32      // saved uid for deferred metadata flush
+	asyncFlushGid         uint32      // saved gid for deferred metadata flush
+	// savedPath is the last known path, for when the inode-to-path state is
+	// forgotten. An event can change it while an upload or a flush that waits
+	// for the event reads it without the handle's lock.
+	savedPath atomic.Pointer[util.FullPath]
 
 	isDeleted bool
 	// deleteEpoch counts the times isDeleted was raised, all of them under the
@@ -79,12 +106,60 @@ type FileHandle struct {
 	// nameTaken is set when another mount's rename took the name of this
 	// unpublished create; its publication is refused from then on.
 	nameTaken bool
+	// truncatedBy is who made this unpublished create by an open with O_TRUNC,
+	// nil for any other: it may replace a file made at its name since. See
+	// createAgain.
+	truncatedBy *fuse.Owner
+	// createFlags are the flags of the open that made this unpublished create: they
+	// decide whether it takes a file made at its name since. See openStored.
+	createFlags uint32
+	// createdIn is the directory this unpublished create was made in, by its inode
+	// for the kernel: the file goes along when another client renames it, see
+	// followDirectory.
+	createdIn atomic.Uint64
 	// linkRefresh is the hard link id of a link change whose stored entry
 	// could not be read; the next flush reads it before publishing.
 	linkRefresh []byte
+	// linkedAt is the name a peer last gave the hard-linked file where another
+	// file had it here, see nameOpenHandle. A handle whose last name goes is
+	// flushed there, if the filer still has the file at it.
+	linkedAt util.FullPath
+	// followedRename is the rename event the handle last followed to a new
+	// name. The event's other half, for that name, brings the handle its own
+	// file.
+	followedRename followedRename
+	// takenName is the name another client's file took from this one, which
+	// had unflushed writes: the handle keeps it, and its flushes fail.
+	takenName atomic.Value // util.FullPath
+	// openedToWrite is the time of the last open for writing, in Unix
+	// nanoseconds, or zero once the filer has stored the file at its name
+	// since: see awaitTakenName.
+	openedToWrite atomic.Int64
+	// opensToWrite counts the opens for writing that are not in openedToWrite yet,
+	// as the filer is asked: an event does not end the handle meanwhile.
+	opensToWrite atomic.Int32
+	// dirSaved is closed once the times are saved that the file's create gave
+	// its directory, when its flushes wait for that: see awaitDirSaved.
+	dirSaved atomic.Value // <-chan struct{}
+
+	// leftOutTsNs is the time of the latest chunk that the last periodic flush
+	// left out, see flushFileMetadata. Under the handle lock.
+	leftOutTsNs int64
+	// growth is the size the file was grown to, see fileGrowth.
+	growth fileGrowth
 
 	// pageWrites counts the pages added to dirtyPages, under the handle lock.
 	pageWrites atomic.Uint64
+	// givenUp counts the appends that gave their bytes up unstored, before they do.
+	givenUp atomic.Uint64
+	// takenOver holds the opens a handover brought: the kernel keeps the page
+	// cache mode the mount before gave them. It is filled before the handle is
+	// in the maps and only read after.
+	takenOver map[FileHandleId]bool
+
+	// writeAfterTsNs is the latest chunk or write time the handle has seen,
+	// which a write of its own orders after.
+	writeAfterTsNs atomic.Int64
 
 	// entryVersionTsNs is the filer log position the handle's entry reflects.
 	// State at or below it must not replace the entry — that rolls it back.
@@ -96,6 +171,10 @@ type FileHandle struct {
 	// is applied rather than fenced out. Zero when the version came from an
 	// event, whose ordering the subscription already provides.
 	entryVersionSignature atomic.Int32
+
+	// renamedTsNs is the commit stamp of the last rename of the file made here.
+	// The base keeps the stamp from before it.
+	renamedTsNs atomic.Int64
 
 	// baseEntry snapshots the filer state last installed or acknowledged.
 	// Local writes move the live entry away from it, so "is this event new"
@@ -116,8 +195,10 @@ type FileHandle struct {
 	// Acquired in AcquireHandle, released in ReleaseHandle.
 	dlmLock *cluster.LiveLock
 
-	// remoteInstallMu serializes downloadRemoteEntry's install, which holds
-	// only the handle's shared lock and so races a second concurrent read.
+	// remoteInstallMu keeps a remote install from splitting an upload's
+	// append to the entry and its chunk group. An invalidate can
+	// destroy dirty pages under entryLock, so uploads holding attachLock
+	// must not acquire entryLock.
 	remoteInstallMu sync.Mutex
 
 	// for debugging
@@ -157,8 +238,13 @@ func (fh *FileHandle) FullPath() util.FullPath {
 	if fp, status := fh.wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK {
 		return fp
 	}
-	if fh.savedName != "" {
-		return util.FullPath(fh.savedDir).Child(fh.savedName)
+	return fh.lastKnownPath()
+}
+
+// lastKnownPath is the path that RememberPath was last given, or "".
+func (fh *FileHandle) lastKnownPath() util.FullPath {
+	if saved := fh.savedPath.Load(); saved != nil {
+		return *saved
 	}
 	return ""
 }
@@ -167,7 +253,9 @@ func (fh *FileHandle) RememberPath(fullPath util.FullPath) {
 	if fullPath == "" {
 		return
 	}
-	fh.savedDir, fh.savedName = fullPath.DirAndName()
+	dir, name := fullPath.DirAndName()
+	saved := util.FullPath(dir).Child(name)
+	fh.savedPath.Store(&saved)
 	if fh.wfs != nil {
 		fh.wfs.exportedHandles.RememberPath(fh.inode, fullPath)
 	}
@@ -196,13 +284,25 @@ func (fh *FileHandle) entrySnapshot(dir string) *filer.Entry {
 	return filer.FromPbEntry(dir, snapshot)
 }
 
+// writeTsNs is the time a write of the handle's at now orders by: after the
+// chunks it has seen, which another clock may have stamped later, as the
+// filer stamps those of a cached object with its own, and after its earlier
+// writes, should the clock step back.
+func (fh *FileHandle) writeTsNs(now int64) int64 {
+	now = max(now, fh.writeAfterTsNs.Load()+1)
+	fh.writeAfterTsNs.Store(now)
+	return now
+}
+
 func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	if entry != nil {
 		// Readers under different locks call GetFileIdString, which writes a
 		// missing id string, so the chunks get theirs before they are shared.
 		filer_pb.AfterEntryDeserialization(entry.Chunks)
+		fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(entry.Chunks)))
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
+		fh.growth.cut(int64(fileSize))
 		if fh.entryChunkGroup != nil {
 			_ = fh.entryChunkGroup.Close()
 		}
@@ -228,13 +328,13 @@ func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 // installAckedEntry installs filer-acknowledged state under the handle lock
 // when it outranks the handle. A version never advances without its value:
 // stamping alone would fence out the events carrying what the handle lacks.
-// Dirty handles are skipped — local writes supersede the ack. Deleted ones
-// too: their path may already name a different file, and no acknowledged
-// state belongs to this handle anymore.
+// Dirty handles are skipped — local writes supersede the ack. Deleted and
+// nameless ones too: their path may already name a different file, and no
+// acknowledged state belongs to this handle anymore.
 func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64, signature int32) {
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("installAckedEntry", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-	if versionTsNs == 0 || fh.dirtyMetadata || fh.hasDirtySSEStage() || fh.isDeleted || entry == fh.GetEntry().GetEntry() {
+	if versionTsNs == 0 || fh.dirtyMetadata.Load() || fh.hasDirtySSEStage() || fh.isDeleted || fh.nameless() || entry == fh.GetEntry().GetEntry() {
 		return
 	}
 	// Refuse only what is provably older. Two known, differing filer
@@ -247,7 +347,7 @@ func (fh *FileHandle) installAckedEntry(entry *filer_pb.Entry, versionTsNs int64
 	if !provablyOtherClock && versionTsNs <= fh.entryVersionTsNs.Load() {
 		return
 	}
-	fh.SetEntry(entry)
+	fh.takePeerEntry(entry)
 	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
 	fh.advanceEntryVersion(versionTsNs, signature)
 }
@@ -262,7 +362,9 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(merged.Chunks)
+	defer fh.beforeLonger(merged)()
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
+	fh.writeAfterTsNs.Store(max(fh.writeAfterTsNs.Load(), filer.LatestModifiedTsNs(merged.Chunks)))
 	// merged's digest does not count bytes the handle holds beyond sent
 	pending := fh.dirtyPages.HasPendingUploads()
 	ownBytes := pending
@@ -293,6 +395,13 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 			}
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
+		fh.growth.cut(int64(e.GetAttributes().GetFileSize()))
+		// The merge published the stored link id and count, which a peer's
+		// link or unlink moved; kept as they were, the next flush would store
+		// the old ones.
+		if len(e.HardLinkId) == 0 || bytes.Equal(e.HardLinkId, merged.HardLinkId) {
+			e.HardLinkId, e.HardLinkCounter = merged.HardLinkId, merged.HardLinkCounter
+		}
 		err := fh.entryChunkGroup.SetChunks(final.Chunks)
 		if err != nil {
 			glog.Warningf("rebase %s: resolve chunks: %v", fh.FullPath(), err)
@@ -339,6 +448,24 @@ func (fh *FileHandle) installStoredChunks(stored, sent *filer_pb.Entry) {
 	}
 }
 
+// adoptIdentity gives the handle's file the inode number and the creation time
+// that an acknowledged create left it with. They are not those the create sent
+// when it went over another client's file (see createAgain): the filer keeps
+// that file's, and later events name the file by them. The link count is not
+// the one sent either when another name went meanwhile: the next flush would
+// bring that one back.
+func (fh *FileHandle) adoptIdentity(stored *filer_pb.Entry) {
+	was := stored.GetAttributes()
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		if was.GetInode() != 0 && e.Attributes != nil {
+			e.Attributes.Inode, e.Attributes.Crtime = was.Inode, was.Crtime
+		}
+		if len(e.HardLinkId) > 0 && bytes.Equal(e.HardLinkId, stored.GetHardLinkId()) {
+			e.HardLinkCounter = stored.HardLinkCounter
+		}
+	})
+}
+
 // withChunksAttachedSince returns processed, the chunks a flush made from
 // snapshot, followed by the chunks uploads attached to current after snapshot
 // was taken: they attach without the handle lock.
@@ -369,17 +496,65 @@ func (fh *FileHandle) refreshChunkView() {
 // mergePeerContent folds a peer's change into a dirty handle, so its own
 // writes stay on top of the peer's instead of being discarded.
 func (fh *FileHandle) mergePeerContent(peer, base *filer_pb.Entry) bool {
+	// Writes still buffered are not chunks yet: a copy that cannot be
+	// ordered under them waits for the flush.
+	if replaced, fresh := replacedBaseCopy(peer, base); replaced && !fresh {
+		return false
+	}
 	var local *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		local = proto.Clone(e).(*filer_pb.Entry)
 	})
 	mark := fh.markSince(base)
-	merged, ok := fh.wfs.mergeOwnContent(mark.unfoldOwn(peer, local), base, local, local, mark)
+	own := local
+	placed := fh.appendKept != nil && withoutPlacedOwnChunks(peer, base, local, &own)
+	merged, ok := fh.wfs.mergeOwnContent(peer, base, own, own, mark)
 	ok = ok && mergeKeepsBuffered(merged, local)
 	if ok {
 		fh.rebaseEntry(merged, local)
+		if placed {
+			fh.appendKept = nil
+		}
 	}
 	return ok
+}
+
+// withoutPlacedOwnChunks sets *own to local without the chunks of its own
+// (those base lacks) that stored lists, and reports whether there were any.
+// Only an append the handle kept with its outcome unknown puts them there,
+// at the offsets the filer chose: the handle takes those, as its next flush
+// would otherwise find the record twice.
+func withoutPlacedOwnChunks(stored, base, local *filer_pb.Entry, own **filer_pb.Entry) bool {
+	inBase := make(map[string]bool, len(base.GetChunks()))
+	for _, c := range base.GetChunks() {
+		inBase[contentFileIdKey(c)] = true
+	}
+	inStored := make(map[string]bool, len(stored.GetChunks()))
+	for _, c := range stored.GetChunks() {
+		inStored[contentFileIdKey(c)] = true
+	}
+	var chunks []*filer_pb.FileChunk
+	end := filer.FileSize(base)
+	for _, c := range local.GetChunks() {
+		key := contentFileIdKey(c)
+		if !inBase[key] {
+			if inStored[key] {
+				continue
+			}
+			if e := uint64(c.Offset) + c.Size; e > end {
+				end = e
+			}
+		}
+		chunks = append(chunks, c)
+	}
+	if len(chunks) == len(local.GetChunks()) {
+		return false
+	}
+	stripped := proto.Clone(local).(*filer_pb.Entry)
+	stripped.Chunks = chunks
+	stripped.Attributes.FileSize = end
+	*own = stripped
+	return true
 }
 
 // mergeKeepsBuffered reports whether merged leaves room for writes still
@@ -410,6 +585,10 @@ type baseMark struct {
 	// flush's own fold is at hand: past maxFailedFolds the mark keeps none.
 	visible   [][sha256.Size]byte
 	bareSends []bareSend
+	// rewrites keeps, as bareSends does, what such flushes sent with the
+	// handle's chunks rewritten. An entry with those chunks and attributes has
+	// the rewrite, and no peer's change that it could have been made without.
+	rewrites []bareSend
 }
 
 // bareSend is a send without its chunks, and the digest of those a read of
@@ -456,6 +635,12 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], bareSend{entry: withoutChunks(m.sends[1]), visible: m.visible[1]})
 				m.sends = append(m.sends[:1:1], m.sends[2:]...)
 				m.visible = append(m.visible[:1:1], m.visible[2:]...)
+			}
+		}
+		if m.base != nil && m.rewrote && entry != nil {
+			rewrite := bareSend{entry: withoutChunks(entry), visible: visibleChunks(sent)}
+			if !slices.ContainsFunc(m.rewrites, func(r bareSend) bool { return r.visible == rewrite.visible && proto.Equal(r.entry, rewrite.entry) }) {
+				m.rewrites = append(m.rewrites[:len(m.rewrites):len(m.rewrites)], rewrite)
 			}
 		}
 		if m.sent == nil {
@@ -507,9 +692,7 @@ func (s *sentChunks) holdsAll(chunks []*filer_pb.FileChunk) bool {
 // that local no longer holds: they are the handle's own writes, which it has
 // cut or replaced since, not a peer's.
 func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
-	for _, f := range m.folds {
-		stored = f.unfold(stored)
-	}
+	stored = m.unfold(stored)
 	if m.sent == nil || stored == nil {
 		return stored
 	}
@@ -534,6 +717,29 @@ func (m baseMark) unfoldOwn(stored, local *filer_pb.Entry) *filer_pb.Entry {
 	return stored
 }
 
+// storedRewrite reports whether the filer has what a send of the handle's
+// rewritten chunks left, and no change since: this flush's, which only it can
+// have stored, or one of an earlier flush that failed over the same base.
+func (m baseMark) storedRewrite(stored, sent *filer_pb.Entry) bool {
+	stored = m.unfold(stored)
+	digest := visibleChunks(stored.GetChunks())
+	if digest == visibleChunks(sent.GetChunks()) && storedAttributesBySend(stored, sent, sent) {
+		return true
+	}
+	return slices.ContainsFunc(m.rewrites, func(r bareSend) bool {
+		return r.visible == digest && storedAttributesBySend(stored, r.entry, r.entry)
+	})
+}
+
+// unfold returns e with the manifests of the handle's failed flushes replaced
+// by the chunks they hold.
+func (m baseMark) unfold(e *filer_pb.Entry) *filer_pb.Entry {
+	for _, f := range m.folds {
+		e = f.unfold(e)
+	}
+	return e
+}
+
 func (fh *FileHandle) markBase(update func(m *baseMark)) {
 	for {
 		base, old := fh.baseEntry.Load(), fh.sinceBase.Load()
@@ -555,11 +761,14 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 			m.truncatedTo = int64(size)
 		}
 	})
+	fh.growth.cut(int64(size))
 }
 
-// noteGrow records a truncate that grew the file over the current base.
-func (fh *FileHandle) noteGrow() {
+// noteGrow records a truncate or fallocate that grew the file to size over the
+// current base.
+func (fh *FileHandle) noteGrow(size uint64) {
 	fh.markBase(func(m *baseMark) { m.grew = true })
+	fh.growth.grow(int64(size))
 }
 
 // noteRewrite records that the handle's chunks were rewritten from its view
@@ -574,7 +783,7 @@ func (fh *FileHandle) adoptPeerBase(base *filer_pb.Entry) {
 	old := fh.baseEntry.Swap(base)
 	if m := fh.sinceBase.Load(); m != nil && m.base == old {
 		moved := *m
-		moved.base, moved.folds, moved.sent = base, nil, nil
+		moved.base, moved.folds, moved.sent, moved.rewrites = base, nil, nil, nil
 		fh.sinceBase.CompareAndSwap(m, &moved)
 	}
 }
@@ -594,11 +803,14 @@ func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 
 // installCreated puts the handle in the state Create leaves it in: a deferred
 // create dirty with no filer base, an eager one clean on the entry the filer
-// acknowledged. The caller holds the handle's lock, or has not exposed the
-// handle yet.
-func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
+// acknowledged. The caller holds the handle's lock, or has not exposed the handle
+// yet.
+func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) {
 	fh.sseCreate = nil
-	fh.dirtyMetadata = deferred
+	fh.truncatedBy = createTruncatedBy(in)
+	fh.createFlags = in.Flags
+	fh.createdIn.Store(in.NodeId)
+	fh.dirtyMetadata.Store(deferred)
 	if deferred {
 		// A local placeholder, not an acknowledged filer base.
 		fh.baseEntry.Store(nil)
@@ -607,16 +819,16 @@ func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
 	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
 }
 
-// fileIdentity is the inode number, creation time and hard link mark of the
-// file the handle holds, as its entry records them.
-func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLink bool) {
+// fileIdentity is the inode number, creation time and hard link id of the file
+// the handle holds, as its entry records them.
+func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLinkId []byte) {
 	fh.entry.RLock()
 	defer fh.entry.RUnlock()
 	if e := fh.entry.Entry; e != nil {
 		if a := e.Attributes; a != nil {
 			inode, crtime = a.Inode, a.Crtime
 		}
-		hardLink = len(e.HardLinkId) > 0
+		hardLinkId = e.HardLinkId
 	}
 	return
 }
@@ -624,24 +836,111 @@ func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLink bool)
 // holdsAnotherFileThan reports whether the handle holds a file other than the
 // one the event is about.
 func (fh *FileHandle) holdsAnotherFileThan(inv meta_cache.EntryInvalidation) bool {
-	heldInode, _, heldHardLink := fh.fileIdentity()
-	return anotherFile(inv, heldInode, heldHardLink)
+	heldInode, _, heldLink := fh.fileIdentity()
+	return anotherFile(inv, heldInode, heldLink)
+}
+
+// holdsFileOf reports whether the handle holds the file the event is about, by
+// the inode number and the creation time its entry records. Without a stored
+// number the creation second proves nothing.
+func (fh *FileHandle) holdsFileOf(inv meta_cache.EntryInvalidation) bool {
+	heldInode, heldCrtime, heldLink := fh.fileIdentity()
+	eventInode := inv.FileInode()
+	return eventInode != 0 && len(heldLink) == 0 && heldInode == eventInode && heldCrtime == inv.Crtime && heldCrtime != 0
+}
+
+// tookNameAfter reports whether the handle's file came to its name after the
+// rename: the filer stored it since, or it was made here since and is not on the
+// filer yet. Creation times are whole seconds, and the clocks of a filer and a
+// mount may be a second apart. Where that leaves it open the file counts as made
+// since: the filer refuses it while something else has the name. A hard-linked
+// file can have been stored by another of its names, which tells nothing. A
+// stored file that nothing orders counts as the later one too, see unordered.
+func (fh *FileHandle) tookNameAfter(rename meta_cache.EntryInvalidation) bool {
+	_, crtime, link := fh.fileIdentity()
+	if rename.TsNs == 0 || len(link) > 0 {
+		return false
+	}
+	if fh.unpublishedCreate() {
+		return rename.TsNs < time.Unix(crtime+2, 0).UnixNano()
+	}
+	return fh.storedAfter(rename) || fh.unordered(rename) ||
+		rename.TsNs < fh.entryVersionTsNs.Load() && sameClockDomain(fh.entryVersionSignature.Load(), rename.Signatures)
+}
+
+// unordered reports whether nothing tells which came first, the change or what
+// the handle holds: the filer that stored that is one that sets no commit stamp,
+// and the change has its place in the log of another one. So the change can be
+// from before the handle's file came to the name. Taken for a later one that
+// replaced the file, it would have the handle marked deleted, and what is
+// written from then on would be dropped without an error. A change that did
+// replace the file names it, or the filer sends its removal as well.
+func (fh *FileHandle) unordered(change meta_cache.EntryInvalidation) bool {
+	base := fh.baseEntry.Load()
+	return base != nil && base.CommitTsNs == 0 && !sameClockDomain(fh.entryVersionSignature.Load(), change.Signatures)
+}
+
+// storedAfter reports whether the filer stored the handle's file, or renamed it
+// for this mount, after the change was made, going by the commit stamps. Unlike
+// the positions in two filers' logs these compare: filers take them by the
+// fastest of their clocks, unless that is far off. A hard-linked file can have
+// been stored by another of its names, which tells nothing.
+func (fh *FileHandle) storedAfter(change meta_cache.EntryInvalidation) bool {
+	base := fh.baseEntry.Load()
+	return change.MutationTsNs != 0 && change.MutationTsNs < max(base.GetCommitTsNs(), fh.renamedTsNs.Load()) && len(base.GetHardLinkId()) == 0
+}
+
+// holdsHardLink reports whether the handle holds the hard-linked file the link
+// record names.
+func (fh *FileHandle) holdsHardLink(hardLinkId []byte) bool {
+	return len(hardLinkId) > 0 && bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId)
 }
 
 // holdsLaterFileThan reports whether the event is about an earlier file of
-// the name than the one the handle holds: another file, created before it.
+// the name than the one the handle holds: another file, created before it or
+// within its second.
 func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {
-	heldInode, heldCrtime, heldHardLink := fh.fileIdentity()
-	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldHardLink) && inv.Crtime < heldCrtime
+	heldInode, heldCrtime, heldLink := fh.fileIdentity()
+	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldLink) && inv.Crtime <= heldCrtime
 }
 
-// anotherFile reports whether the event is about another file than the one
-// numbered heldInode: both carry an inode number from their creators and the
-// numbers differ. Zero says nothing, and a hard link is known by its link
-// record instead.
-func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldHardLink bool) bool {
-	eventInode := inv.FileInode()
-	return eventInode != 0 && !heldHardLink && heldInode != 0 && heldInode != eventInode
+// anotherFile reports whether the event is about another file than the held
+// one. Two hard link ids tell; without both, the inode numbers from the files'
+// creators do, as a file keeps its number when it is linked. Zero says nothing.
+func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldLink []byte) bool {
+	if len(inv.HardLinkId) > 0 && len(heldLink) > 0 {
+		return !bytes.Equal(inv.HardLinkId, heldLink)
+	}
+	return inv.Inode != 0 && heldInode != 0 && inv.Inode != heldInode
+}
+
+// hardLinkIdIn returns the link id of the handle's file, or nil without one. It
+// takes it from stored if that is the file's entry and the handle's base is from
+// before the first link.
+func (fh *FileHandle) hardLinkIdIn(stored *filer_pb.Entry) []byte {
+	if fh == nil {
+		return nil
+	}
+	if base := fh.baseEntry.Load(); !isLinkOf(stored, base) {
+		return base.GetHardLinkId()
+	}
+	return stored.HardLinkId
+}
+
+// nameless reports whether this mount knows no name of the handle's hard-linked
+// file (see leaveLastName).
+func (fh *FileHandle) nameless() bool {
+	_, status := fh.wfs.inodeToPath.GetPath(fh.inode)
+	return fh.linkRefresh != nil && status != fuse.OK
+}
+
+// lookAgain has the next flush read the stored entry first, as this one did, if
+// this mount has no name of the hard-linked file: no event tells the handle
+// when the file leaves the name it was flushed through (linkedAt).
+func (fh *FileHandle) lookAgain() {
+	if _, status := fh.wfs.inodeToPath.GetPath(fh.inode); status != fuse.OK && fh.linkRefresh == nil {
+		fh.linkRefresh = fh.baseEntry.Load().GetHardLinkId()
+	}
 }
 
 // unpublishedCreate reports a file this mount created whose deferred create
@@ -650,7 +949,7 @@ func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldHardLin
 // of the file, so an event at its name from another mount is about another
 // file. The caller holds the handle's lock.
 func (fh *FileHandle) unpublishedCreate() bool {
-	return fh.dirtyMetadata && fh.baseEntry.Load() == nil
+	return fh.dirtyMetadata.Load() && fh.baseEntry.Load() == nil
 }
 
 // advanceEntryVersion raises the entry version, never regresses it, and
@@ -677,7 +976,7 @@ func (fh *FileHandle) advanceEntryVersion(tsNs int64, signature int32) {
 func (fh *FileHandle) ResetDirtyPages() {
 	fh.dirtyPages.Destroy()
 	fh.dirtyPages = newPageWriter(fh, fh.wfs.option.ChunkSizeLimit)
-	fh.dirtyMetadata = false
+	fh.dirtyMetadata.Store(false)
 	fh.dirtyContent = false
 	fh.pendingAppend = false
 	fh.pendingAttrs = 0
@@ -710,6 +1009,7 @@ func (fh *FileHandle) ReleaseHandle() {
 	if fh.sseStage != nil || fh.sseCreate != nil {
 		fh.wfs.dropCSIStageLocked(fh)
 	}
+	fh.dropFormer()
 	if fh.entryChunkGroup != nil {
 		_ = fh.entryChunkGroup.Close()
 	}

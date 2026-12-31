@@ -37,7 +37,10 @@ type VolumeGrowRequest struct {
 }
 
 func (vg *VolumeGrowRequest) Equals(req *VolumeGrowRequest) bool {
-	return reflect.DeepEqual(vg.Option, req.Option) && vg.Count == req.Count && vg.Force == req.Force
+	a, b := *vg.Option, *req.Option
+	a.collection, a.deletesSeen = nil, 0
+	b.collection, b.deletesSeen = nil, 0
+	return reflect.DeepEqual(a, b) && vg.Count == req.Count && vg.Force == req.Force
 }
 
 const DefaultReservationTimeout = 5 * time.Minute
@@ -79,6 +82,8 @@ type VolumeGrowOption struct {
 	// collection is the collection the grow request started in, so a delete
 	// of it stops the request instead of the request recreating it.
 	collection *Collection
+	// deletesSeen is Topology.deletes when collection was resolved.
+	deletesSeen uint64
 
 	Collection         string                        `json:"collection,omitempty"`
 	ReplicaPlacement   *super_block.ReplicaPlacement `json:"replication,omitempty"`
@@ -155,9 +160,13 @@ func (vg *VolumeGrowth) AutomaticGrowByType(option *VolumeGrowOption, grpcDialOp
 	return result, err
 }
 func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targetCount uint32, option *VolumeGrowOption, topo *Topology) (result []*master_pb.VolumeLocation, err error) {
-	// Taken before waiting for the lock: a delete that lands while this request
-	// waits behind another grow stops it as well.
-	collection := topo.getOrCreateCollection(option.Collection)
+	// Taken before waiting for the lock, or by the assign that queued this
+	// request: a delete that lands in between stops it as well.
+	collection, deletesSeen := option.collection, option.deletesSeen
+	if collection == nil {
+		deletesSeen = topo.deletes.Load()
+		collection = topo.getOrCreateCollection(option.Collection)
+	}
 	vg.accessLock.Lock()
 	defer vg.accessLock.Unlock()
 
@@ -169,6 +178,7 @@ func (vg *VolumeGrowth) GrowByCountAndType(grpcDialOption grpc.DialOption, targe
 	placed.layoutLoad = nil
 	placed.refused = nil
 	placed.collection = collection
+	placed.deletesSeen = deletesSeen
 	option = &placed
 	retries := 0
 	for i := uint32(0); i < targetCount; i++ {
@@ -334,6 +344,19 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 			tentativeReservation.releaseAllReservations()
 		}
 	}()
+	// freeDataNodes counts the rack's data nodes with a free slot, and tells
+	// whether the preferred data node is one of them.
+	freeDataNodes := func(rack Node) (count int, hasPreferred bool) {
+		hasPreferred = option.DataNode == ""
+		for _, n := range rack.Children() {
+			if availableSpaceFunc(n, option) >= 1 {
+				count++
+				hasPreferred = hasPreferred || n.Id() == NodeId(option.DataNode)
+			}
+		}
+		return
+	}
+
 	mainDataCenter, otherDataCenters, dc_err := topo.PickNodesByWeight(rp.DiffDataCenterCount+1, option, func(node Node) error {
 		if option.DataCenter != "" && node.IsDataCenter() && node.Id() != NodeId(option.DataCenter) {
 			return fmt.Errorf("Not matching preferred data center:%s", option.DataCenter)
@@ -346,20 +369,20 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 		}
 		possibleRacksCount, possibleMainRacksCount := 0, 0
 		for _, rack := range node.Children() {
-			possibleDataNodesCount := 0
-			for _, n := range rack.Children() {
-				if availableSpaceFunc(n, option) >= 1 {
-					possibleDataNodesCount++
-				}
-			}
+			possibleDataNodesCount, hasPreferredDataNode := freeDataNodes(rack)
 			if possibleDataNodesCount >= 1 {
 				possibleRacksCount++
 			}
-			if possibleDataNodesCount >= rp.SameRackCount+1 {
+			// the preferred rack and data node bind the main rack
+			if possibleDataNodesCount >= rp.SameRackCount+1 && hasPreferredDataNode &&
+				(option.Rack == "" || rack.Id() == NodeId(option.Rack)) {
 				possibleMainRacksCount++
 			}
 		}
 		if possibleMainRacksCount == 0 {
+			if option.Rack != "" || option.DataNode != "" {
+				return fmt.Errorf("No rack has %d free data nodes for preferred rack:%s data node:%s", rp.SameRackCount+1, option.Rack, option.DataNode)
+			}
 			return fmt.Errorf("No rack has %d free data nodes.", rp.SameRackCount+1)
 		}
 		if possibleRacksCount < rp.DiffRackCount+1 {
@@ -383,11 +406,9 @@ func (vg *VolumeGrowth) findEmptySlotsForOneVolume(topo *Topology, option *Volum
 			// a bit faster way to test free racks
 			return fmt.Errorf("Only has %d data nodes, not enough for %d.", len(node.Children()), rp.SameRackCount+1)
 		}
-		possibleDataNodesCount := 0
-		for _, n := range node.Children() {
-			if availableSpaceFunc(n, option) >= 1 {
-				possibleDataNodesCount++
-			}
+		possibleDataNodesCount, hasPreferredDataNode := freeDataNodes(node)
+		if !hasPreferredDataNode {
+			return fmt.Errorf("Not matching preferred data node:%s", option.DataNode)
 		}
 		if possibleDataNodesCount < rp.SameRackCount+1 {
 			return fmt.Errorf("Only has %d data nodes with a slot, not enough for %d.", possibleDataNodesCount, rp.SameRackCount+1)

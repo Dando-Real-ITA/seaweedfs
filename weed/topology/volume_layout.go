@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,7 +60,10 @@ const oversizedVerdictTTL = 24 * time.Hour
 
 // mapping from volume to its locations, inverted from server to volume
 type VolumeLayout struct {
+	// owner is the collection that made the layout.
+	owner         *Collection
 	growRequest   atomic.Bool
+	assigned      atomic.Bool // since the last periodic growth scan
 	lastGrowCount atomic.Uint32
 	rp            *super_block.ReplicaPlacement
 	ttl           *needle.TTL
@@ -95,6 +99,19 @@ type VolumeLayout struct {
 	// dropped: the layout went away with its collection; late registrations must re-resolve.
 	dropped         bool
 	writableChanges *writableChanges
+	// growthChecks holds when a write that crowded each location last looked
+	// at whether growth can run there, since a volume last became writable.
+	growthChecks    map[growthLocation]growthCheck
+	growthCheckLock sync.Mutex
+}
+
+type growthLocation struct{ dataCenter, rack, dataNode string }
+
+// growthCheck is the last look at a location. One that had a volume left is
+// looked at again after wait, any other after the interval of usedUpBy.
+type growthCheck struct {
+	at   time.Time
+	wait time.Duration
 }
 
 type VolumeLayoutStats struct {
@@ -104,6 +121,8 @@ type VolumeLayoutStats struct {
 	// regular volume, the data shards of an EC volume.
 	LogicalUsedSize uint64
 	FileCount       uint64
+	// VolumeCount counts regular volumes, each once however many copies.
+	VolumeCount uint64
 }
 
 func NewVolumeLayout(rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType, volumeSizeLimit uint64, replicationAsMin bool) *VolumeLayout {
@@ -524,20 +543,27 @@ func (vl *VolumeLayout) isOversized(v *storage.VolumeInfo) bool {
 //
 //   - at the crowded threshold (e.g. 90%): marks crowded to trigger growth.
 //   - at the hard limit (100%): removes the volume from the writable list
-//     immediately so new assigns stop landing on it. Returns true if this
-//     call was what removed the volume, so the caller can mirror the
-//     disk-usage accounting done by Topology.SetVolumeCapacityFull.
+//     immediately so new assigns stop landing on it. reachedCapacity tells
+//     that this call was what removed the volume, so the caller can mirror
+//     the disk-usage accounting done by Topology.SetVolumeCapacityFull.
 //
 // Removing eagerly here avoids waiting for the heartbeat-driven
 // CollectDeadNodeAndFullVolumes cycle (5–15s detection latency) during
 // which a fast writer could push the volume far past the configured limit.
-func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (reachedCapacity bool) {
+//
+// Assigns that arrive together can all pick a volume before the first of them
+// is recorded. One that finds the volume filled up by the others is not
+// recorded, and has to pick again.
+func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (recorded, reachedCapacity bool) {
 	vl.accessLock.Lock()
 	defer vl.accessLock.Unlock()
 
 	st := vl.sizeTracking[vid]
 	if st == nil {
-		return false
+		return true, false
+	}
+	if _, writable := vl.writableMembers[vid]; !writable && st.effectiveSize >= vl.volumeSizeLimit {
+		return false, false
 	}
 	if pendingDelta > 0 {
 		st.effectiveSize += uint64(pendingDelta)
@@ -547,20 +573,20 @@ func (vl *VolumeLayout) RecordAssign(vid needle.VolumeId, pendingDelta int64) (r
 			st.fullSince = time.Now()
 			glog.V(0).Infof("Volume %d reaches full capacity (effective=%d, limit=%d).",
 				vid, st.effectiveSize, vl.volumeSizeLimit)
-			return true
+			return true, true
 		}
-		return false
+		return true, false
 	}
 	if float64(st.effectiveSize) > float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold {
 		vl.setVolumeCrowded(vid)
 	}
-	return false
+	return true, false
 }
 
 // AdjustActiveVolumeCountForFull decrements the active volume count on each
 // data node holding this volume. Mirrors the accounting done in
 // Topology.SetVolumeCapacityFull for the heartbeat-driven path. Call only
-// after RecordAssign returns true for the same vid.
+// after RecordAssign reports reachedCapacity for the same vid.
 func (vl *VolumeLayout) AdjustActiveVolumeCountForFull(vid needle.VolumeId) {
 	vl.adjustActiveVolumeCount(vid, -1)
 }
@@ -718,6 +744,12 @@ func (vl *VolumeLayout) dropIfEmpty() bool {
 	return true
 }
 
+func (vl *VolumeLayout) isDropped() bool {
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	return vl.dropped
+}
+
 func (vl *VolumeLayout) ListVids() (vids []needle.VolumeId) {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
@@ -783,6 +815,7 @@ func (vl *VolumeLayout) PickForWrite(count uint64, option *VolumeGrowOption) (vi
 		if locationList == nil || len(locationList.list) == 0 {
 			return 0, 0, nil, false, fmt.Errorf("Strangely vid %s is on no machine!", vid.String())
 		}
+		vid, count, locationList = vl.avoidStalledDisk(vid, count, option)
 		return vid, count, locationList.Copy(), false, nil
 	}
 
@@ -805,7 +838,8 @@ func (vl *VolumeLayout) PickForWrite(count uint64, option *VolumeGrowOption) (vi
 		if len(matches) > vl.maxWritableVolumes {
 			matches = vl.fullestWritable(matches)
 		}
-		vid, locationList = vl.weightedPick(matches)
+		vid, _ = vl.weightedPick(matches)
+		vid, count, locationList = vl.avoidStalledDisk(vid, count, option)
 		return vid, count, locationList.Copy(), false, nil
 	}
 
@@ -829,8 +863,45 @@ func (vl *VolumeLayout) PickForWrite(count uint64, option *VolumeGrowOption) (vi
 	if found == 0 {
 		return vid, count, locationList, true, fmt.Errorf("%s in DataCenter:%v Rack:%v DataNode:%v", NoWritableVolumes, option.DataCenter, option.Rack, option.DataNode)
 	}
-	vid, locationList = vl.weightedPick(sample[:found])
+	vid, _ = vl.weightedPick(sample[:found])
+	vid, count, locationList = vl.avoidStalledDisk(vid, count, option)
 	return vid, count, locationList.Copy(), false, nil
+}
+
+// avoidStalledDisk returns the volume picked for count writes, or another one if
+// a copy of it is on a stalled disk. If no other is left it is still used, but
+// for one write only, so that clients keep no stock of file ids on it.
+func (vl *VolumeLayout) avoidStalledDisk(picked needle.VolumeId, count uint64, option *VolumeGrowOption) (needle.VolumeId, uint64, *VolumeLocationList) {
+	if !vl.onStalledDisk(picked) {
+		return picked, count, vl.vid2location[picked]
+	}
+	var others []needle.VolumeId
+	start := rand.IntN(len(vl.writables))
+	for i := range vl.writables {
+		vid := vl.writables[(start+i)%len(vl.writables)]
+		if vl.onStalledDisk(vid) || !slices.ContainsFunc(vl.vid2location[vid].list, func(dn *DataNode) bool { return dn.matchesLocation(option) }) {
+			continue
+		}
+		others = append(others, vid)
+		if vl.maxWritableVolumes <= 0 && len(others) == pickSampleSize {
+			break // only the fullest ones need all of them
+		}
+	}
+	if len(others) == 0 {
+		return picked, 1, vl.vid2location[picked]
+	}
+	if vl.maxWritableVolumes > 0 && len(others) > vl.maxWritableVolumes {
+		others = vl.fullestWritable(others)
+	}
+	vid, locationList := vl.pickWeightedByRemaining(others)
+	return vid, count, locationList
+}
+
+// onStalledDisk reports whether a copy of vid is on a stalled disk. Callers hold
+// accessLock.
+func (vl *VolumeLayout) onStalledDisk(vid needle.VolumeId) bool {
+	locations := vl.vid2location[vid]
+	return locations != nil && slices.ContainsFunc(locations.list, func(dn *DataNode) bool { return dn.onStalledDisk(vid) })
 }
 
 // pickSampleSize is how many random candidates to sample before doing a
@@ -938,9 +1009,15 @@ func (vl *VolumeLayout) DoneGrowRequest() {
 	vl.growRequest.Store(false)
 }
 
+// SetLastGrowCount records an assign on this layout and the writableVolumeCount
+// the client asked for, 0 when it named none.
 func (vl *VolumeLayout) SetLastGrowCount(count uint32) {
 	if vl.lastGrowCount.Load() != count && count != 0 {
 		vl.lastGrowCount.Store(count)
+	}
+	// Last, so that a scan that takes the mark reads this count.
+	if !vl.assigned.Load() {
+		vl.assigned.Store(true)
 	}
 }
 
@@ -948,9 +1025,79 @@ func (vl *VolumeLayout) GetLastGrowCount() uint32 {
 	return vl.lastGrowCount.Load()
 }
 
+// TakeAssigned reports whether a client has assigned from this layout since the
+// last call.
+func (vl *VolumeLayout) TakeAssigned() bool {
+	return vl.assigned.Swap(false)
+}
+
 func (vl *VolumeLayout) ShouldGrowVolumes() bool {
-	writable, crowded := vl.GetWritableVolumeCount()
-	return writable <= crowded
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+	return !slices.ContainsFunc(vl.writables, func(vid needle.VolumeId) bool {
+		_, crowded := vl.crowded[vid]
+		return !crowded && !vl.onStalledDisk(vid)
+	})
+}
+
+const (
+	// roomLeftCheckInterval is how long after a look that found a volume left
+	// the location is looked at again.
+	roomLeftCheckInterval = 100 * time.Millisecond
+	// roomLeftCheckShare puts that off in a layout so large that a look takes
+	// long: looks take one part in this many of the time at most.
+	roomLeftCheckShare = 50
+)
+
+// usedUpBy reports whether a write just placed on vid left the option's
+// location with no writable volume that is not crowded. One on a stalled disk
+// counts as crowded. Writes keep landing on crowded volumes while growth is
+// refused or nobody claims it, so a location found used up is looked at again
+// only an interval later, or once a volume has become writable. One with a
+// volume left is looked at sooner: volumes fill side by side, so the last of
+// them can be crowded, and all of them full, well within the interval.
+func (vl *VolumeLayout) usedUpBy(vid needle.VolumeId, option *VolumeGrowOption, interval time.Duration) bool {
+	vl.accessLock.RLock()
+	_, crowded := vl.crowded[vid]
+	_, writable := vl.writableMembers[vid]
+	stalled := vl.onStalledDisk(vid)
+	vl.accessLock.RUnlock()
+	if writable && !crowded && !stalled {
+		return false
+	}
+	location := growthLocation{option.DataCenter, option.Rack, option.DataNode}
+	now := time.Now()
+	vl.growthCheckLock.Lock()
+	last := vl.growthChecks[location]
+	if last.wait > 0 {
+		interval = min(interval, last.wait)
+	}
+	if now.Sub(last.at) < interval {
+		vl.growthCheckLock.Unlock()
+		return false
+	}
+	if vl.growthChecks == nil {
+		vl.growthChecks = make(map[growthLocation]growthCheck)
+	}
+	// Without a wait, so that nobody else looks before this look is done.
+	vl.growthChecks[location] = growthCheck{at: now}
+	vl.growthCheckLock.Unlock()
+	var usedUp bool
+	if option.DataCenter != "" || option.Rack != "" || option.DataNode != "" {
+		usedUp = vl.ShouldGrowVolumesWithinLocation(option)
+	} else {
+		usedUp = vl.ShouldGrowVolumes()
+	}
+	if !usedUp {
+		wait := max(roomLeftCheckInterval, roomLeftCheckShare*time.Since(now))
+		vl.growthCheckLock.Lock()
+		// Gone if a volume became writable meanwhile: the next write looks.
+		if vl.growthChecks[location] == (growthCheck{at: now}) {
+			vl.growthChecks[location] = growthCheck{at: now, wait: wait}
+		}
+		vl.growthCheckLock.Unlock()
+	}
+	return usedUp
 }
 
 // WritableAvgFill returns the average fill ratio of the writable volumes and
@@ -1014,8 +1161,9 @@ func (vl *VolumeLayout) ShouldGrowVolumesByDcAndRack(writables *[]needle.VolumeI
 				if st := vl.sizeTracking[v]; st != nil {
 					size = st.effectiveSize
 				}
+				stalled := vl.onStalledDisk(v)
 				vl.accessLock.RUnlock()
-				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold {
+				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold && !stalled {
 					return false
 				}
 			}
@@ -1044,8 +1192,9 @@ func (vl *VolumeLayout) ShouldGrowVolumesWithinLocation(option *VolumeGrowOption
 				if st := vl.sizeTracking[v]; st != nil {
 					size = st.effectiveSize
 				}
+				stalled := vl.onStalledDisk(v)
 				vl.accessLock.RUnlock()
-				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold {
+				if float64(size) <= float64(vl.volumeSizeLimit)*VolumeGrowStrategy.Threshold && !stalled {
 					return false
 				}
 			}
@@ -1191,6 +1340,70 @@ func (vl *VolumeLayout) CountUnderReplicatedVolumes() int {
 	return count
 }
 
+// CountVolumesMissingCopies returns how many volumes are out of the writable
+// list only because a server holding one of their copies is gone: the copies
+// still registered take writes and the volume has room, so it is writable
+// again as soon as the missing copy registers, where EnsureCorrectWritables
+// applies the same tests. No volume growth is needed for that, only the
+// server's heartbeat, e.g. after a restart.
+//
+// A location in option narrows the count to the volumes with a registered
+// copy inside it, as PickForWrite matches them. Where the missing copy was is
+// not remembered, so a volume whose only copy in that location is the missing
+// one is not counted, and neither is a volume with no copy left: its entry
+// goes with its last location.
+func (vl *VolumeLayout) CountVolumesMissingCopies(option *VolumeGrowOption) (count int) {
+	located := option != nil && (option.DataCenter != "" || option.Rack != "" || option.DataNode != "")
+
+	vl.accessLock.RLock()
+	defer vl.accessLock.RUnlock()
+
+	for vid, location := range vl.vid2location {
+		if !vl.missesOnlyCopies(vid, location) {
+			continue
+		}
+		if located {
+			matched := false
+			for _, dn := range location.list {
+				if dn.matchesLocation(option) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		count++
+	}
+	return count
+}
+
+// missesOnlyCopies reports whether vid lacks a copy and nothing else keeps it
+// out of the writable list. The cheap tests come first: on a full cluster
+// every volume has its copies and is turned away by the first one. It only
+// reads, so the read lock is enough: a remembered oversized verdict counts
+// without the expiry isMarkedOversized applies, which only errs towards not
+// counting a volume. Callers hold accessLock.
+func (vl *VolumeLayout) missesOnlyCopies(vid needle.VolumeId, location *VolumeLocationList) bool {
+	if location.Length() >= vl.rp.GetCopyCount() || vl.degradedWritable(vid) {
+		return false
+	}
+	if _, deleting := vl.deletingVolumes[vid]; deleting {
+		return false
+	}
+	// Full, or just removed for capacity: ensureCorrectWritables leaves both
+	// out when the copy is back.
+	if st := vl.sizeTracking[vid]; st != nil && (st.effectiveSize >= vl.volumeSizeLimit ||
+		(!st.fullSince.IsZero() && time.Since(st.fullSince) < capacityRecoveryDelay)) {
+		return false
+	}
+	if len(vl.oversizedVolumes[vid]) > 0 || location.AnyOversized() {
+		return false
+	}
+	return vl.isAllWritable(vid)
+}
+
 type WritableDisk struct {
 	DataCenter string
 	Rack       string
@@ -1269,6 +1482,10 @@ func (vl *VolumeLayout) setVolumeWritable(vid needle.VolumeId) bool {
 	vl.noteWritable(vid, true)
 	vl.writables = append(vl.writables, vid)
 	vl.writableMembers[vid] = struct{}{}
+	// What a look found before does not hold any more.
+	vl.growthCheckLock.Lock()
+	clear(vl.growthChecks)
+	vl.growthCheckLock.Unlock()
 	return true
 }
 
@@ -1472,7 +1689,10 @@ type VolumeLayoutInfo struct {
 func (vl *VolumeLayout) ToInfo() (info VolumeLayoutInfo) {
 	info.Replication = vl.rp.String()
 	info.TTL = vl.ttl.String()
-	info.Writables = vl.writables
+	// Unlike CloneWritableVolumes, preserve nil for the status JSON.
+	vl.accessLock.RLock()
+	info.Writables = slices.Clone(vl.writables)
+	vl.accessLock.RUnlock()
 	info.DiskType = vl.diskType.ReadableString()
 	//m["locations"] = vl.vid2location
 	return
@@ -1505,7 +1725,7 @@ func (vl *VolumeLayout) Stats() *VolumeLayoutStats {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
 
-	ret := &VolumeLayoutStats{}
+	ret := &VolumeLayoutStats{VolumeCount: uint64(len(vl.vid2location))}
 
 	freshThreshold := time.Now().Unix() - 60
 

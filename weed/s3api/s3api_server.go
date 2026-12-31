@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,11 +115,8 @@ type S3ApiServerOption struct {
 	MqBroker pb.ServerAddress
 }
 
-// s3ChunkCacheChunkSizeMB is the assumed chunk size (in MiB) used to convert
-// CacheSizeMB into the entry count the in-memory cache accepts. This matches
-// the default -filer.maxMB for all filer/webdav/mini flag sites. It is NOT a
-// hard limit — larger chunks still get cached, this just means the byte budget
-// is approximate when upload-side chunking is configured larger.
+// s3ChunkCacheChunkSizeMB is the default chunk size (in MiB), matching the
+// default -filer.maxMB; the chunk cache never goes below 8 of them.
 const s3ChunkCacheChunkSizeMB = 4
 
 type S3ApiServer struct {
@@ -163,9 +161,14 @@ type S3ApiServer struct {
 	// drops it. Bypasses the gateway's filer health tracking, which no-ops for an
 	// owner outside the static -filer list.
 	unreachableOwners sync.Map
-	// Shared by concurrent GET and encrypted-stream readers.
+	silentFilers      silentFilers
+	// Shared by concurrent GET and encrypted-stream readers. It lives for the
+	// lifetime of the server so that concurrent and repeat reads share a
+	// single in-flight download per chunk.
 	readerCache   *filer.ReaderCache
 	downloadCache *filer.DownloadCache
+	// archives has the indexes of the archives read into.
+	archives *archiveCache
 
 	// ownerIndexReady caches the presence of the owner index backfill marker.
 	ownerIndexReady atomic.Bool
@@ -226,12 +229,31 @@ func isWildcardHost(host string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
+// metadataFollowStart is where the subscription to the metadata log starts: how
+// far the reads of the filer go now.
+func metadataFollowStart(option *S3ApiServerOption) int64 {
+	startTsNs := time.Now().UnixNano()
+	if err := pb.WithOneOfGrpcFilerClients(false, option.Filers, option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		tsNs, err := filer_pb.LogPosition(ctx, client, "/")
+		if tsNs > 0 {
+			startTsNs = tsNs
+		}
+		return err
+	}); err != nil {
+		glog.Warningf("the filer does not say where to follow its changes from, starting at the time here: %v", err)
+	}
+	return startTsNs
+}
+
 func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, explicitStore string) (s3ApiServer *S3ApiServer, err error) {
 	if len(option.Filers) == 0 {
 		return nil, fmt.Errorf("at least one filer address is required")
 	}
 
-	startTsNs := time.Now().UnixNano()
+	// Before the first read that the subscription keeps current.
+	startTsNs := metadataFollowStart(option)
 
 	v := util.GetViper()
 	signingKey := v.GetString("jwt.filer_signing.key")
@@ -363,6 +385,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		cipher:                option.Cipher,
 		readerCache:           readerCache,
 		downloadCache:         option.DownloadCache,
+		archives:              newArchiveCache(archiveCacheBytes),
 	}
 
 	if len(option.Filers) > 0 {
@@ -375,14 +398,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		s3ApiServer.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
 			lockKey := s3ApiServer.objectRouteKey(bucket, object)
 			owner := fmt.Sprintf("s3api-%d", s3ApiServer.randomClientId)
-			lock := objectWriteLockClient.NewShortLivedLock(lockKey, owner)
+			lock := objectWriteLockClient.NewShortLivedLock(lockKey, owner, objectWriteLockTTL)
 			if lock == nil {
 				return nil, fmt.Errorf("objectWriteLock: failed to acquire lock for %s", lockKey)
-			}
-			if err := lock.AttemptToLock(objectWriteLockTTL); err != nil {
-				// The initial acquisition already succeeded with the default short TTL.
-				// Renewal to a longer TTL is opportunistic to cover slower metadata paths.
-				glog.Warningf("objectWriteLock: failed to extend lock TTL for %s: %v", lockKey, err)
 			}
 			return lock, nil
 		}
@@ -396,8 +414,9 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 	iam.policyEngine = policyEngine
 
 	// Give the policy engine a way to look up the SSE algorithm that was
-	// stored at CreateMultipartUpload time, so that UploadPart/UploadPartCopy
-	// policy conditions on s3:x-amz-server-side-encryption evaluate correctly.
+	// stored at CreateMultipartUpload time, so that policy conditions on
+	// s3:x-amz-server-side-encryption evaluate correctly for its parts and
+	// completion.
 	policyEngine.MultipartSSELookup = s3ApiServer.getMultipartSSEAlgorithm
 	policyEngine.RestrictsPublicBuckets = s3ApiServer.restrictsPublicBuckets
 
@@ -410,13 +429,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		_, code := s3ApiServer.getBucketConfig(bucket)
 		return code
 	}
-	iam.objectEntryForPolicy = func(r *http.Request, bucket, object string) (map[string][]byte, bool) {
-		entry, err := s3ApiServer.resolveObjectEntry(bucket, object, r.URL.Query().Get("versionId"))
-		if err != nil || entry == nil {
-			return nil, false
-		}
-		return entry.Extended, true
-	}
+	iam.objectEntryForPolicy = s3ApiServer.objectEntryForPolicy
 	// Through the bucket config cache (positive and negative entries), which
 	// the IAM path above has often just filled: a denied request costs no
 	// extra filer lookup when the answer is cached.
@@ -449,6 +462,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 			// Create S3 IAM integration with the loaded IAM manager
 			// filerAddress not actually used, just for backward compatibility
 			s3iam := NewS3IAMIntegration(iamManager, "")
+			s3iam.multipartSSELookup = s3ApiServer.getMultipartSSEAlgorithm
 
 			// Set IAM integration in server
 			s3ApiServer.iamIntegration = s3iam
@@ -594,8 +608,10 @@ func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
 
 func newS3ReaderCache(option *S3ApiServerOption, filerClient *wdclient.FilerClient) (*filer.ReaderCache, error) {
 	const downloaderLimit = 256
-	if option.CacheSizeMB < 0 {
-		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be >= 0", option.CacheSizeMB)
+	// A negative or overflowing CacheSizeMB is a misconfiguration; fail fast
+	// rather than silently behaving like 0 or caching nothing.
+	if option.CacheSizeMB < 0 || option.CacheSizeMB > math.MaxInt64>>20 {
+		return nil, fmt.Errorf("invalid -s3.cacheCapacityMB %d: must be non-negative and fit in an int64 byte budget", option.CacheSizeMB)
 	}
 	if option.ReaderCacheSizeMB < 0 || option.ReaderCacheSizeMB > math.MaxInt64>>20 {
 		return nil, fmt.Errorf("invalid readerCacheSizeMB %d: must be non-negative and fit in an int64 byte budget", option.ReaderCacheSizeMB)
@@ -607,9 +623,9 @@ func newS3ReaderCache(option *S3ApiServerOption, filerClient *wdclient.FilerClie
 			glog.V(0).Infof("s3: using the download cache instead of the configured in-memory chunk cache")
 		}
 	} else if option.CacheSizeMB > 0 {
-		maxEntries := max(int64(8), option.CacheSizeMB/s3ChunkCacheChunkSizeMB)
-		chunkCache = chunk_cache.NewChunkCacheInMemory(maxEntries)
-		glog.V(0).Infof("s3 chunk cache enabled: in-memory, ~%dMB (%d chunks of ~%dMB)", maxEntries*s3ChunkCacheChunkSizeMB, maxEntries, s3ChunkCacheChunkSizeMB)
+		cacheMB := max(option.CacheSizeMB, 8*s3ChunkCacheChunkSizeMB)
+		chunkCache = chunk_cache.NewChunkCacheInMemory(cacheMB << 20)
+		glog.V(0).Infof("s3 chunk cache enabled: in-memory, %dMB", cacheMB)
 	} else {
 		chunkCache = (*chunk_cache.TieredChunkCache)(nil)
 	}
@@ -739,12 +755,25 @@ func (s3a *S3ApiServer) checkPolicyWithEntry(r *http.Request, bucket, object, ac
 	return s3err.ErrNone, true
 }
 
+// readObjectEntry hands the policy engines the extended attributes of an
+// object that was read. They take nil for tags not read yet, so an object
+// without attributes is passed as one without tags.
+func readObjectEntry(extended map[string][]byte) map[string][]byte {
+	if extended == nil {
+		return map[string][]byte{}
+	}
+	return extended
+}
+
 // recheckPolicyWithObjectEntry performs the second phase of policy evaluation after
 // an object's entry is fetched. It extracts identity from context and checks for
 // tag-based conditions like s3:ExistingObjectTag/<key>.
 //
 // Returns s3err.ErrNone if allowed, or an error code if denied or on error.
 func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, object, action string, objectEntry map[string][]byte, handlerName string) s3err.ErrorCode {
+	if objectEntry == nil {
+		objectEntry = map[string][]byte{} // read, and without tags
+	}
 	recordServedObjectEntry(r, bucket, object, objectEntry)
 	if isAnonymousObjectRead(r) {
 		// Refined like writeAnonymousAwareNotFound's masked miss, so a denied
@@ -766,8 +795,45 @@ func (s3a *S3ApiServer) recheckPolicyWithObjectEntry(r *http.Request, bucket, ob
 		}
 	}
 	principal := buildPrincipalARN(identity, r)
-	errCode, _ := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
-	return errCode
+	errCode, bucketPolicyAllows := s3a.checkPolicyWithEntry(r, bucket, object, action, principal, objectEntry)
+	if errCode != s3err.ErrNone || identity == nil || s3a.iam == nil {
+		return errCode
+	}
+	// An Allow on the tags may have let the request in, and the object changed
+	// since: what is left is what the identity itself may do.
+	tagAllowAdmitted := !bucketPolicyAllows && s3a.policyEngine != nil &&
+		s3a.policyEngine.HasExistingObjectTagCondition(bucket, policy_engine.PolicyEffectAllow)
+	if !tagAllowAdmitted && !policy_engine.ObjectTagUseNoted(r.Context()) {
+		return errCode
+	}
+	// The caller's own policies were decided on the object's tags at the
+	// door; decide them again on the tags of the entry being served.
+	policyReq, errCode := putObjectACLPolicyRequest(r, Action(action), bucket, object)
+	if errCode != s3err.ErrNone {
+		return errCode
+	}
+	policyReq = policyReq.WithContext(policy_engine.WithExistingObjectTags(policyReq.Context(), objectEntry))
+	if tagAllowAdmitted {
+		return s3a.iam.VerifyActionPermission(policyReq, identity, routeAction(action), bucket, object)
+	}
+	return s3a.iam.decideIdentity(policyReq, identity, Action(action), bucket, object, bucketPolicyAllows)
+}
+
+// routeAction returns the action that let a request in at its route, which is
+// all a legacy identity has, for the S3 action a metadata handler rechecks.
+func routeAction(action string) Action {
+	switch {
+	case !strings.HasPrefix(action, "s3:"):
+		return Action(action)
+	case strings.HasSuffix(action, "Acl") && strings.HasPrefix(action, "s3:Put"):
+		return ACTION_WRITE_ACP
+	case strings.HasSuffix(action, "Acl"):
+		return ACTION_READ_ACP
+	case strings.HasPrefix(action, "s3:Get"):
+		return ACTION_READ
+	default:
+		return ACTION_TAGGING
+	}
 }
 
 // checkVersionReadGrant enforces the version read grant AWS requires alongside
@@ -877,7 +943,8 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 		return s3err.ErrAccessDenied
 	}
 	keyReq := objectKeyPolicyRequest(r, method, bucket, object, versionId)
-	errCode, checked := s3a.checkPolicyWithEntry(keyReq, bucket, object, action, "", entry.Extended)
+	keyReq = keyReq.WithContext(policy_engine.WithExistingObjectTags(keyReq.Context(), readObjectEntry(entry.Extended)))
+	errCode, checked := s3a.checkPolicyWithEntry(keyReq, bucket, object, action, "", readObjectEntry(entry.Extended))
 	if errCode != s3err.ErrNone || !checked {
 		return s3err.ErrAccessDenied
 	}
@@ -1029,7 +1096,25 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	}
 }
 
-func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
+// continueEmptyUpload sends the 100 Continue that an upload with an empty body
+// asked for. net/http sends it when the body is read, so not for an empty one.
+// botocore before 1.43.77 then reads the status of the next upload on the
+// connection wrong, waits for its response until it times out, and uploads
+// again.
+func continueEmptyUpload(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength == 0 && r.Proto == "HTTP/1.1" && strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
+			w.WriteHeader(http.StatusContinue)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// registerRouter also returns the routers it mounts behind a matcher function,
+// which router.Walk does not see.
+func (s3a *S3ApiServer) registerRouter(router *mux.Router) (mounted []*mux.Router) {
+	// before anything that may answer the request
+	router.Use(continueEmptyUpload)
 	router.Use(util_http.EscapeSemicolonsInQuery)
 	// a request naming two subresources routes one way and authorizes another;
 	// reject it rather than guess
@@ -1041,7 +1126,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 	// S3 Tables API endpoint
 	// POST / with X-Amz-Target: S3Tables.<OperationName>
 	// plus REST-style endpoints for AWS CLI
-	s3a.registerS3TablesRoutes(apiRouter)
+	mounted = append(mounted, s3a.registerS3TablesRoutes(apiRouter))
 
 	// Health probes
 	apiRouter.Methods(http.MethodGet, http.MethodHead).Path("/status").HandlerFunc(s3a.StatusHandler)
@@ -1113,76 +1198,91 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 		// - requesting bucket with query must precede raw methods with buckets
 		// - requesting bucket must be processed in the end
 
+		// The routes of an object have a router of their own, so the path is matched
+		// once for all of them. A subrouter would match it again in every route,
+		// including those of other methods.
+		objectRouter := func() *mux.Router {
+			object := mux.NewRouter()
+			bucket.Path(objectPath).MatcherFunc(object.Match)
+			mounted = append(mounted, object)
+			return object
+		}
+
 		// objects with query
 
+		object := objectRouter()
 		// CopyObjectPart
-		bucket.Methods(http.MethodPut).Path(objectPath).HeadersRegexp("X-Amz-Copy-Source", `(?i).*?(\/|%2F).*?`).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.CopyObjectPartHandler, ACTION_WRITE)), "PUT")).Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId:.*}")
+		object.Methods(http.MethodPut).HeadersRegexp("X-Amz-Copy-Source", `(?i).*?(\/|%2F).*?`).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(s3a.CopyObjectPartHandler, ACTION_WRITE, memoryPressureWrite)), "PUT")).Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId:.*}")
 		// PutObjectPart
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectPartHandler, ACTION_WRITE)), "PUT")).Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId:.*}")
+		object.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(s3a.PutObjectPartHandler, ACTION_WRITE, memoryPressureWrite)), "PUT")).Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId:.*}")
 		// A distinct operation makes an old gateway reject the request rather
 		// than silently writing it to the bucket's default collection.
-		bucket.Methods(http.MethodPost).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.putMountSSES3Object, ACTION_WRITE)), "POST")).Queries(MountSSES3CollectionQuery, "{expectedCollection:.*}")
+		object.Methods(http.MethodPost).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.putMountSSES3Object, ACTION_WRITE)), "POST")).Queries(MountSSES3CollectionQuery, "{expectedCollection:.*}")
 		// CompleteMultipartUpload
-		bucket.Methods(http.MethodPost).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.CompleteMultipartUploadHandler, ACTION_WRITE)), "POST")).Queries("uploadId", "{uploadId:.*}")
+		object.Methods(http.MethodPost).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.CompleteMultipartUploadHandler, ACTION_WRITE)), "POST")).Queries("uploadId", "{uploadId:.*}")
 		// NewMultipartUpload
-		bucket.Methods(http.MethodPost).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.NewMultipartUploadHandler, ACTION_WRITE)), "POST")).Queries("uploads", "")
+		object.Methods(http.MethodPost).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.NewMultipartUploadHandler, ACTION_WRITE)), "POST")).Queries("uploads", "")
 		// AbortMultipartUpload
-		bucket.Methods(http.MethodDelete).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.AbortMultipartUploadHandler, ACTION_WRITE)), "DELETE")).Queries("uploadId", "{uploadId:.*}")
+		object.Methods(http.MethodDelete).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.AbortMultipartUploadHandler, ACTION_WRITE)), "DELETE")).Queries("uploadId", "{uploadId:.*}")
 		// GetPart; partNumber is checked by the handler so a ?part request never falls through to ListParts
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetPartHandler, ACTION_READ)), "GET")).Queries("part", "", "uploadId", "{uploadId:.*}")
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(s3a.GetPartHandler, ACTION_READ, memoryPressureRead)), "GET")).Queries("part", "", "uploadId", "{uploadId:.*}")
 		// ListObjectParts
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.ListObjectPartsHandler, ACTION_READ)), "GET")).Queries("uploadId", "{uploadId:.*}")
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.ListObjectPartsHandler, ACTION_READ)), "GET")).Queries("uploadId", "{uploadId:.*}")
 		// ListMultipartUploads
 		bucket.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.ListMultipartUploadsHandler, ACTION_READ)), "GET")).Queries("uploads", "")
 
+		// The other object routes follow ListMultipartUploads, so they need a second
+		// router.
+		object = objectRouter()
+
 		// GetObjectAttributes
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectAttributesHandler, ACTION_READ)), "GET")).Queries("attributes", "")
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectAttributesHandler, ACTION_READ)), "GET")).Queries("attributes", "")
 		// GetObjectTagging
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectTaggingHandler, ACTION_READ)), "GET")).Queries("tagging", "")
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectTaggingHandler, ACTION_READ)), "GET")).Queries("tagging", "")
 		// PutObjectTagging
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectTaggingHandler, ACTION_TAGGING)), "PUT")).Queries("tagging", "")
+		object.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectTaggingHandler, ACTION_TAGGING)), "PUT")).Queries("tagging", "")
 		// DeleteObjectTagging
-		bucket.Methods(http.MethodDelete).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteObjectTaggingHandler, ACTION_TAGGING)), "DELETE")).Queries("tagging", "")
+		object.Methods(http.MethodDelete).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteObjectTaggingHandler, ACTION_TAGGING)), "DELETE")).Queries("tagging", "")
 
 		// RenameObject
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.RenameObjectHandler, ACTION_WRITE)), "PUT")).Queries("renameObject", "")
+		object.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.RenameObjectHandler, ACTION_WRITE)), "PUT")).Queries("renameObject", "")
 
 		// PutObjectACL
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectAclHandler, ACTION_WRITE_ACP)), "PUT")).Queries("acl", "")
+		object.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectAclHandler, ACTION_WRITE_ACP)), "PUT")).Queries("acl", "")
 		// PutObjectRetention
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectRetentionHandler, ACTION_PUT_OBJECT_RETENTION)), "PUT")).Queries("retention", "")
+		object.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectRetentionHandler, ACTION_PUT_OBJECT_RETENTION)), "PUT")).Queries("retention", "")
 		// PutObjectLegalHold
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectLegalHoldHandler, ACTION_PUT_OBJECT_LEGAL_HOLD)), "PUT")).Queries("legal-hold", "")
+		object.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectLegalHoldHandler, ACTION_PUT_OBJECT_LEGAL_HOLD)), "PUT")).Queries("legal-hold", "")
 
 		// GetObjectACL
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectAclHandler, ACTION_READ_ACP)), "GET")).Queries("acl", "")
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectAclHandler, ACTION_READ_ACP)), "GET")).Queries("acl", "")
 		// GetObjectRetention
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectRetentionHandler, ACTION_GET_OBJECT_RETENTION)), "GET")).Queries("retention", "")
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectRetentionHandler, ACTION_GET_OBJECT_RETENTION)), "GET")).Queries("retention", "")
 		// GetObjectLegalHold
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectLegalHoldHandler, ACTION_GET_OBJECT_LEGAL_HOLD)), "GET")).Queries("legal-hold", "")
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.GetObjectLegalHoldHandler, ACTION_GET_OBJECT_LEGAL_HOLD)), "GET")).Queries("legal-hold", "")
 
 		// objects with query
 
 		// raw objects
 
 		// HeadObject
-		bucket.Methods(http.MethodHead).Path(objectPath).HandlerFunc(track(s3a.AuthWithPublicRead(func(w http.ResponseWriter, r *http.Request) {
+		object.Methods(http.MethodHead).HandlerFunc(track(s3a.AuthWithPublicRead(func(w http.ResponseWriter, r *http.Request) {
 			limitedHandler, _ := s3a.cb.Limit(s3a.HeadObjectHandler, ACTION_READ)
 			limitedHandler(w, r)
 		}, ACTION_READ), "GET"))
 
 		// GetObject, but directory listing is not supported
-		bucket.Methods(http.MethodGet).Path(objectPath).HandlerFunc(track(s3a.AuthWithPublicRead(func(w http.ResponseWriter, r *http.Request) {
-			limitedHandler, _ := s3a.cb.Limit(s3a.GetObjectHandler, ACTION_READ)
+		object.Methods(http.MethodGet).HandlerFunc(track(s3a.AuthWithPublicRead(refuseObjectSubresource(func(w http.ResponseWriter, r *http.Request) {
+			limitedHandler, _ := s3a.cb.LimitObjectData(s3a.GetObjectHandler, ACTION_READ, memoryPressureRead)
 			limitedHandler(w, r)
-		}, ACTION_READ), "GET"))
+		}), ACTION_READ), "GET"))
 
 		// CopyObject
-		bucket.Methods(http.MethodPut).Path(objectPath).HeadersRegexp("X-Amz-Copy-Source", `(?i).*?(\/|%2F).*?`).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.CopyObjectHandler, ACTION_WRITE)), "COPY"))
+		object.Methods(http.MethodPut).HeadersRegexp("X-Amz-Copy-Source", `(?i).*?(\/|%2F).*?`).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(refuseObjectSubresource(s3a.CopyObjectHandler), ACTION_WRITE, memoryPressureWrite)), "COPY"))
 		// PutObject
-		bucket.Methods(http.MethodPut).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.PutObjectHandler, ACTION_WRITE)), "PUT"))
+		object.Methods(http.MethodPut).HandlerFunc(track(s3a.iam.Auth(s3a.cb.LimitObjectData(refuseObjectSubresource(s3a.PutObjectHandler), ACTION_WRITE, memoryPressureWrite)), "PUT"))
 		// DeleteObject
-		bucket.Methods(http.MethodDelete).Path(objectPath).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(s3a.DeleteObjectHandler, ACTION_WRITE)), "DELETE"))
+		object.Methods(http.MethodDelete).HandlerFunc(track(s3a.iam.Auth(s3a.cb.Limit(refuseObjectSubresource(s3a.DeleteObjectHandler), ACTION_WRITE)), "DELETE"))
 
 		// raw objects
 
@@ -1311,7 +1411,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 		// raw buckets
 
 		// PostPolicy
-		bucket.Methods(http.MethodPost).HeadersRegexp("Content-Type", "multipart/form-data*").HandlerFunc(track(s3a.iam.AuthPostPolicy(s3a.cb.Limit(s3a.PostPolicyBucketHandler, ACTION_WRITE)), "POST"))
+		bucket.Methods(http.MethodPost).HeadersRegexp("Content-Type", "multipart/form-data*").HandlerFunc(track(s3a.iam.AuthPostPolicy(s3a.cb.LimitObjectData(s3a.PostPolicyBucketHandler, ACTION_WRITE, memoryPressureWrite)), "POST"))
 
 		// HeadBucket
 		bucket.Methods(http.MethodHead).HandlerFunc(track(s3a.AuthWithPublicRead(func(w http.ResponseWriter, r *http.Request) {
@@ -1432,6 +1532,7 @@ func (s3a *S3ApiServer) registerRouter(router *mux.Router) {
 	// NotFound
 	apiRouter.NotFoundHandler = http.HandlerFunc(s3err.NotFoundHandler)
 
+	return mounted
 }
 
 // loadIAMManagerFromConfig loads the advanced IAM manager from configuration file
@@ -1674,7 +1775,7 @@ func (s3a *S3ApiServer) ValidateS3Credential(accessKey, secretKey string) (strin
 	if !found {
 		return "", nil, fmt.Errorf("access key not found")
 	}
-	if cred.SecretKey != secretKey {
+	if subtle.ConstantTimeCompare([]byte(cred.SecretKey), []byte(secretKey)) != 1 {
 		return "", nil, fmt.Errorf("invalid secret key")
 	}
 	if identity.Disabled {

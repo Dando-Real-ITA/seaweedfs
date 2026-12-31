@@ -88,6 +88,23 @@ func TestPathAncestors(t *testing.T) {
 	}
 }
 
+// A concurrency out of range is replaced by the default, so events still run.
+func TestMetadataProcessorConcurrencyOutOfRange(t *testing.T) {
+	for _, concurrency := range []int{0, -1, 1025} {
+		ran := make(chan struct{})
+		p := NewMetadataProcessor(func(*filer_pb.SubscribeMetadataResponse) error { close(ran); return nil }, concurrency, 0)
+		if p.concurrencyLimit != DefaultConcurrencyLimit {
+			t.Errorf("concurrency %d: limit %d, want %d", concurrency, p.concurrencyLimit, DefaultConcurrencyLimit)
+		}
+		go p.AddSyncJob(makeResp("/dir1", "file.txt", false, 1, true))
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("concurrency %d: the event never ran", concurrency)
+		}
+	}
+}
+
 // TestFileVsFileConflict verifies that two file operations on the same path conflict,
 // and on different paths do not.
 func TestFileVsFileConflict(t *testing.T) {
@@ -121,6 +138,39 @@ func TestFileVsFileConflict(t *testing.T) {
 
 // TestFileUnderActiveDirConflict verifies that a file under an active directory operation
 // conflicts, but a file outside does not.
+// Events of one hard-linked file wait for each other whatever name they carry.
+func TestHardLinkConflict(t *testing.T) {
+	event := func(name, link string, isNew bool) *filer_pb.SubscribeMetadataResponse {
+		resp := makeResp("/dir", name, false, 1, isNew)
+		for _, entry := range []*filer_pb.Entry{resp.EventNotification.OldEntry, resp.EventNotification.NewEntry} {
+			if entry != nil {
+				entry.HardLinkId = []byte(link)
+			}
+		}
+		return resp
+	}
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	p := NewMetadataProcessor(func(*filer_pb.SubscribeMetadataResponse) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	}, 100, 0)
+	p.AddSyncJob(event("a", "x", true))
+	<-started
+
+	p.activeJobsLock.Lock()
+	sameLink, otherLink := p.conflictsWith(event("b", "x", false)), p.conflictsWith(event("c", "y", true))
+	p.activeJobsLock.Unlock()
+	if !sameLink || otherLink {
+		t.Errorf("conflicts: same link %v, another link %v", sameLink, otherLink)
+	}
+	close(release)
+	p.Drain()
+	if len(p.activeLinks) != 0 {
+		t.Errorf("links left: %v", p.activeLinks)
+	}
+}
+
 func TestFileUnderActiveDirConflict(t *testing.T) {
 	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
 	p := NewMetadataProcessor(noop, 100, 0)
@@ -250,6 +300,24 @@ func TestRenameConflict(t *testing.T) {
 }
 
 // TestActiveRenameConflict verifies that an active rename job registers both paths.
+func TestActiveRenameWithOmittedParentConflict(t *testing.T) {
+	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
+	p := NewMetadataProcessor(noop, 100, 0)
+
+	rename := makeRenameResp("/dir1", "old.txt", "", "new.txt", false, 1)
+	path, newPath, kind := extractJobInfo(rename)
+	if newPath != "/dir1/new.txt" {
+		t.Fatalf("newPath = %q, want /dir1/new.txt", newPath)
+	}
+	p.activeJobTs[rename.TsNs] = 1
+	p.addPathToIndex(path, kind)
+	p.addPathToIndex(newPath, kind)
+
+	if !p.conflictsWith(makeResp("/dir1", "new.txt", false, 2, true)) {
+		t.Error("expected conflict at rename destination in the source directory")
+	}
+}
+
 func TestActiveRenameConflict(t *testing.T) {
 	noop := func(resp *filer_pb.SubscribeMetadataResponse) error { return nil }
 	p := NewMetadataProcessor(noop, 100, 0)
@@ -540,17 +608,22 @@ func TestSamePathBarrierSerialization(t *testing.T) {
 		}
 	})
 
-	t.Run("non-barrier update at p does NOT block same-path non-barrier update", func(t *testing.T) {
+	t.Run("non-barrier update at p blocks same-path non-barrier update", func(t *testing.T) {
 		p := NewMetadataProcessor(noop, 100, 0)
 		active := makeDirUpdateResp("/", "dir1", 1)
 		path, _, kind := extractJobInfo(active)
 		p.activeJobTs[active.TsNs] = 1
 		p.addPathToIndex(path, kind)
 
-		// Concurrent attribute bumps are allowed: last writer wins.
+		// Extended attributes carry catalog records: applied out of order, an
+		// older table pointer would replace a newer one.
 		upd2 := makeDirUpdateResp("/", "dir1", 2)
-		if p.conflictsWith(upd2) {
-			t.Error("concurrent non-barrier dir updates should not conflict")
+		if !p.conflictsWith(upd2) {
+			t.Error("two updates of one directory should apply in log order")
+		}
+		other := makeDirUpdateResp("/", "dir2", 2)
+		if p.conflictsWith(other) {
+			t.Error("updates of different directories should not conflict")
 		}
 	})
 }

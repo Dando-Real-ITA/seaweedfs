@@ -38,6 +38,7 @@ type csiSSETestFiler struct {
 	failLookup      atomic.Bool
 	refuseRollback  atomic.Bool
 	beforeLookup    func()
+	afterLookup     func()
 	beforeRollback  func(*filer_pb.Entry)
 	beforeRename    func()
 	afterUpdate     func()
@@ -123,6 +124,9 @@ func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 func (f *csiSSETestFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if f.beforeLookup != nil {
 		f.beforeLookup()
+	}
+	if f.afterLookup != nil {
+		defer f.afterLookup()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -601,6 +605,34 @@ func TestCSISSES3WriteUpdatesMetaCache(t *testing.T) {
 	}
 }
 
+// Every open of the mount is direct, so the kernel does not sync a write that
+// asks for it: Write stores it before replying.
+func TestCSISSES3SynchronousWriteIsStored(t *testing.T) {
+	wfs, _, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "sync.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v, want OK", code)
+	}
+	write := func(flags uint32, offset int, payload string) {
+		t.Helper()
+		in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh,
+			Flags: flags, Offset: uint64(offset), Size: uint32(len(payload))}
+		if n, code := wfs.Write(nil, in, []byte(payload)); code != fuse.OK || int(n) != len(payload) {
+			t.Fatalf("Write = (%d, %v), want (%d, OK)", n, code, len(payload))
+		}
+	}
+	write(syscall.O_RDWR, 0, "buffered ")
+	if got, _ := gw.decrypted("/b/pvc1/sync.txt"); len(got) != 0 {
+		t.Fatalf("a write without O_SYNC stored %q", got)
+	}
+	write(syscall.O_RDWR|syscall.O_SYNC, len("buffered "), "synced")
+	if got, ok := gw.decrypted("/b/pvc1/sync.txt"); !ok || string(got) != "buffered synced" {
+		t.Fatalf("stored %q (%v) before the reply, want %q", got, ok, "buffered synced")
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+}
+
 func TestCSISSES3CreateRollbackOnGatewayFailure(t *testing.T) {
 	wfs, fakeFiler, gw := newCSISSES3TestMount(t)
 	gw.mu.Lock()
@@ -819,7 +851,8 @@ func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
 		t.Fatalf("stored entry after SetAttr = %+v", stored.GetAttributes())
 	}
 
-	// Verify FUSE cancel channel interrupts resizeCSIEncryptedFile immediately.
+	// Verify FUSE cancel channel interrupts resizeCSIEncryptedFile.
+	endInterrupted(t, 0)
 	gw.block = make(chan struct{})
 	defer close(gw.block)
 	cancel := make(chan struct{})
@@ -833,6 +866,104 @@ func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
 	}, &attrOut)
 	if code != fuse.EINTR {
 		t.Fatalf("cancelled SetAttr = %v, want EINTR", code)
+	}
+}
+
+// A peer renames the file between a truncate by path and the resize's locks:
+// the renamed file keeps its content.
+func TestCSISSES3TruncateOfALostName(t *testing.T) {
+	wfs, fakeFiler, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "tmp", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	defer wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}, []byte("0123456789")); code != fuse.OK {
+		t.Fatalf("Write = %v", code)
+	}
+	if code := wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh}); code != fuse.OK {
+		t.Fatalf("Flush = %v", code)
+	}
+
+	const tmp, final = util.FullPath("/buckets/b/pvc1/tmp"), util.FullPath("/buckets/b/pvc1/final")
+	moved := fakeFiler.stored(tmp)
+	moved.Name = "final"
+	fakeFiler.put(final, moved)
+	fakeFiler.mu.Lock()
+	delete(fakeFiler.entries, tmp)
+	fakeFiler.mu.Unlock()
+	gw.mu.Lock()
+	gw.objects["/b/pvc1/final"] = gw.objects["/b/pvc1/tmp"]
+	delete(gw.objects, "/b/pvc1/tmp")
+	gw.mu.Unlock()
+	wfs.inodeToPath.MovePath(tmp, final, createOut.NodeId)
+
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+		Valid:    fuse.FATTR_SIZE,
+	}}
+	if code := wfs.setAttr(nil, in, &fuse.AttrOut{}, tmp); code != nameLost {
+		t.Fatalf("truncate of tmp = %v, want %v", code, nameLost)
+	}
+	if size := fakeFiler.stored(final).GetAttributes().GetFileSize(); size != 10 {
+		t.Fatalf("final has size %d, want 10", size)
+	}
+}
+
+// A peer renames the file after a truncate by path published its resize: the
+// mode change of the same call still goes to the renamed file.
+func TestCSISSES3TruncateAndChmodOfANameLostAfterTheResize(t *testing.T) {
+	wfs, fakeFiler, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "tmp", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}, []byte("0123456789")); code != fuse.OK {
+		t.Fatalf("Write = %v", code)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+
+	const tmp, final = util.FullPath("/buckets/b/pvc1/tmp"), util.FullPath("/buckets/b/pvc1/final")
+	fakeFiler.afterLookup = func() {
+		if fakeFiler.stored(tmp).GetAttributes().GetFileSize() != 4 {
+			return
+		}
+		fakeFiler.afterLookup = nil
+		moved := fakeFiler.stored(tmp)
+		moved.Name = "final"
+		fakeFiler.put(final, moved)
+		fakeFiler.mu.Lock()
+		delete(fakeFiler.entries, tmp)
+		fakeFiler.mu.Unlock()
+		gw.mu.Lock()
+		gw.objects["/b/pvc1/final"] = gw.objects["/b/pvc1/tmp"]
+		delete(gw.objects, "/b/pvc1/tmp")
+		gw.mu.Unlock()
+		wfs.inodeToPath.MovePath(tmp, final, createOut.NodeId)
+	}
+
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+		Valid:    fuse.FATTR_SIZE | fuse.FATTR_MODE,
+		Size:     4,
+		Mode:     0o640,
+	}}
+	if code := wfs.setAttr(nil, in, &fuse.AttrOut{}, tmp); code != fuse.OK {
+		t.Fatalf("truncate and chmod of tmp = %v, want OK", code)
+	}
+	if fakeFiler.afterLookup != nil {
+		t.Fatal("the rename came before the resize was accepted")
+	}
+	if attrs := fakeFiler.stored(final).GetAttributes(); attrs.GetFileSize() != 4 || attrs.GetFileMode()&0o7777 != 0o640 {
+		t.Fatalf("final = size:%d mode:%o, want size:4 mode:640", attrs.GetFileSize(), attrs.GetFileMode()&0o7777)
 	}
 }
 

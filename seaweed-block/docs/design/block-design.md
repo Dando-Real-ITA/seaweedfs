@@ -102,7 +102,7 @@ flowchart LR
   A["slot A: 0..4095"] --- B["slot B: 4096..8191"] --- W["WAL: starts 8192"] --- E["block extent"]
   A -. "root hash / lineage" .-> M["owned COW chunk LSN map sidecar"]
   B -. "both valid slots pin dependencies" .-> M
-  F["extent fsync + metadata barrier"] --> C["COW map durable"] --> P["single descriptor publisher"] --> R["reuse only above both-slot floor"]
+  F["extent fsync + metadata barrier"] -->|"above 256 GiB a store with a layout identity: only in the coverage map format, except the seed of an empty copy"| C["COW map durable"] --> P["single descriptor publisher"] --> R["reuse only above both-slot floor"]
 ```
 
 The native record is a 62-byte prefix (LSN, batch count, type/flags, LBA/length, DurableLSN, absolute logical start and 128-bit WAL nonce) plus payload and an 8-byte CRC32C/size trailer: 70 bytes overhead. Appends are physically LSN-strict within an incarnation. Reads validate the entire containing record before returning a block. Recovery uses the physical trusted prefix and the mode/BASE watermark rules, then fences dropped byte ranges before reuse. Same-open Recover invalidates map proofs at both entry and exit. All runtime descriptor mutations converge through `descriptorPublisherV3.publishLockedCoreV3`; initial creation and the explicitly offline migration tool are the pre-serving exceptions.
@@ -122,7 +122,7 @@ The [exact temporary legacy test inventory](format-v3-legacy-test-inventory.md) 
 
 Numbers in the figure, all from the code: the superblock is 4096 bytes and the WAL starts at offset 4096 (`superblock.go` `superblockSize`, `newSuperblock`, `validate`), and 96 bytes of it are encoded (`superblock.writeTo`); the WAL region is 64 MiB (the `newSuperblock` default, which walstore does not override), and the extent starts at `WALOffset + WALSize` with one slot per block (`walstore.go` `CreateWALStoreWithOptions`, `openInitializedWithMetadata`); a record has a 30-byte prefix and an 8-byte trailer (`wal_entry.go` `walEntryPrefixSize`, `walEntryHeaderSize`); the group committer waits up to 1 ms or 64 waiters (`openInitializedWithMetadata`, `NewGroupCommitter`); the flusher runs every 100 ms (`flusher.go` `newFlusher`). A store may also bind an optional metadata region after the extent through a metadata factory (`block_metadata.go` `bindBlockMetadata`); it is not shown.
 
-**Write.** `WALStore.Write` takes the capture barrier (shared), the lifecycle lock and WAL admission (back-pressure when the WAL is full), assigns the next LSN under `mu`, appends the record with `pwrite` only, updates the dirty map and notifies an attached chunk layer. The write is not durable until a covering `Sync` returns.
+**Write.** `WALStore.Write` takes the capture barrier (shared), the lifecycle lock and WAL admission (back-pressure when the WAL is full), assigns the next LSN under `mu`, appends the record with `pwrite` only, updates the dirty map and notifies an attached chunk layer. The write is not durable until a covering `Sync` returns. The v3 writer also fills the record's last page with zeros where the ring is free: to change only a part of a page that it does not hold, the kernel first reads that page from the disk (`wal_io_v3.go` `pageRestV3`).
 
 **Sync.** `WALStore.Sync` records the current head, runs a group-committed `fsync` (`core/storage/group_commit.go`), and returns the new durable frontier. A request whose writes are already covered by a completed physical sync reuses it (`walSyncCovered`, `syncWALBatch`); reuse is disabled when a chunk layer is attached or after replica apply and direct extent writes.
 
@@ -152,7 +152,7 @@ The watermarks are `WALStore.checkpointLSN` (persisted as the superblock's `WALC
 stateDiagram-v2
   [*] --> Appended: Write (pwrite, LSN assigned, dirty map)
   Appended --> Synced: covering Sync (group fsync)
-  Synced --> InExtent: flusher writes extent, fsync (a chunk store: only once its chunk layer is attached, held from before Recover; no BASE while held)
+  Synced --> InExtent: flusher writes extent, fsync (a chunk store: only once its chunk layer is attached, held from before Recover#59; no BASE while held)
   InExtent --> Checkpointed: superblock with checkpoint and released tail fsynced
   Checkpointed --> Reusable: writer may overwrite the released WAL bytes
   Appended --> Lost: crash before Sync (allowed)
@@ -247,7 +247,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 **Replica fencing.** The replica listener persists its epoch floor before acting on a higher epoch (`core/transport/replica.go` `raiseFloor`; `floor.go`). It refuses frames below the floor, frames that arrive while it is primary, and frames before its role is known (`acceptMutationLineage`, `EnterDualLane`). A failed `ApplyEntry` closes the connection, so no barrier can acknowledge past the gap. Replication listeners open only when the assignment has replica slots (`cmd/blockvolume/replication_ingress.go`).
 
 **Catch-up and rebuild.** The engine decides per peer (`core/engine/state.go` `RecoveryDecision`):
-- **catch-up** when the gap is still in the primary's WAL: replay WAL entries;
+- **catch-up** when the gap is still in the primary's WAL: replay WAL entries. The decision is by length, so the catch-up first compares histories, as a heal does, and leaves a diverged replica to a rebuild (`core/transport/catchup_sender.go` `requireSharedHistory`);
 - **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
 
 **Promotion.** A replica is promotion-ready only if it is a member, reachable, caught up, has completed its fence at the current epoch, and has delivered the post-rebuild durable acknowledgement (`core/engine/promotion_ready.go` `BuildPromotionReadyFact`).
@@ -264,26 +264,27 @@ stateDiagram-v2
   CatchingUp --> CatchingUp: active session refuses promotion readiness
   Healthy --> Healthy: delayed probe retains completed durable R
   Healthy --> Healthy: completed recovery certifies P, prune version suffix
+  Healthy --> Healthy: live entry at the store's next LSN over a valid epoch table advances P to it, prune versions through P
   Healthy --> Healthy: live ship moves the shipper cursor only over an LSN written or acknowledged
   CatchingUp --> Healthy: caught up to the target and reconciled in sync by (epoch, LSN)
-  CatchingUp --> Degraded: catch-up fails
+  CatchingUp --> Degraded: catch-up fails, or the replica's history is not the primary's (the engine pins a rebuild)
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
   Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
   CatchingUp --> NeedsRebuild: WAL recycled
-  NeedsRebuild --> [*]: terminal for this peer
+  NeedsRebuild --> CatchingUp: the probe loop reports it diverged, the engine starts a rebuild (dual-lane only)
 ```
 
-(Peer states and allowed transitions are in `core/replication/peer.go` `ReplicaState`, `replicaStateTransitionAllowed`. Every route to `Healthy` from a recovery verdict goes through `ReplicaPeer.HealIfInSync`: a barrier in this session whose (last data epoch, end) the primary's epoch table (`core/transport/epoch_table.go`, `SharedEnd`) finds in sync, and no degrade, new recovery session, divergence or rebuild refusal reached the peer after the heal began (`INV-REPL-HEAL-NOT-STALE-001`); diverged history goes to `NeedsRebuild` and is never counted. `NeedsRebuild` is terminal in this state machine; the rebuild itself runs as a separate dual-lane session, and the Kubernetes line drives it through an opt-in operator path, see the [Kubernetes block design](kubernetes-block-design.md#4-replication-and-failover).)
+(Peer states and allowed transitions are in `core/replication/peer.go` `ReplicaState`, `replicaStateTransitionAllowed`. Every route to `Healthy` from a recovery verdict goes through `ReplicaPeer.HealIfInSync`: a barrier in this session whose (last data epoch, end) the primary's epoch table (`core/transport/epoch_table.go`, `SharedEnd`) finds in sync, and no degrade, new recovery session, divergence or rebuild refusal reached the peer after the heal began (`INV-REPL-HEAL-NOT-STALE-001`). A peer that only lacks the last entries of its epoch is sent them first: a guest writes on while a recovery session ends (`INV-REPL-HEAL-SENDS-LATER-ENTRIES-001`). Diverged history goes to `NeedsRebuild` and is never counted. Only the start of a recovery session leaves `NeedsRebuild`: the probe loop probes such a peer too and tells the engine that it is diverged, and the engine starts the rebuild (`INV-REPL-DIVERGED-IS-REBUILT-001`). That runs as a separate session, with `--recovery-mode=dual-lane` only: the default `legacy` executor refuses every rebuild, and the peer stays in `NeedsRebuild`. The Kubernetes line can also start one through an opt-in operator path, see the [Kubernetes block design](kubernetes-block-design.md#4-replication-and-failover).)
 
 **Epoch table** (`core/transport/epoch_table.go`): each volume's durable record of the first LSN of every epoch it holds data from; an entry's identity is (epoch, LSN). A recovery ships history whose epochs arrive only at its end, so the table is invalid from before its first byte until that end, under a random token held by the newest recovery.
 
 ```mermaid
 stateDiagram-v2
   [*] --> Valid
-  Valid --> Valid: live entry of a new epoch, row noted before the apply; primary role adopted at the next LSN; load drops rows above the next LSN
+  Valid --> Valid: live entry of a new epoch, row noted before the apply#59; primary role adopted at the next LSN#59; load drops rows above the next LSN
   Valid --> Invalid: catch-up lane start, rebuild's first base byte, or dual-lane SessionStart (Invalidate, new token)
-  Invalid --> Invalid: another recovery starts (new token takes the mark, marked "took over invalid"); a completion with another token, a catch-up's that took over an invalid table, or a catch-up's final barrier without the primary's rows is refused (no ack)
+  Invalid --> Invalid: another recovery starts (new token takes the mark, marked "took over invalid")#59; a completion with another token, a catch-up's that took over an invalid table, or a catch-up's final barrier without the primary's rows is refused (no ack)
   Invalid --> Valid: the token's recovery synced its data, then its final barrier or rebuild-done (dual-lane too) installs the primary's rows cut at its end
   Invalid --> Valid: primary role adopted over it: exactly [(epoch, next LSN)]
 ```
@@ -366,7 +367,7 @@ The reason is an unhealthy, not-eligible fact; blockmaster does not promote or s
 | #89 | Barrier acknowledged past a gap on a replica | a failed `ApplyEntry` was only logged | #93: close the connection | `TestReplicaApplyFailureStopsBarrierAtTheGap` |
 | #84 | Rebuild port accepted stale or unassigned senders | the dual-lane port had no epoch or role check | #85: same admission rules as the replica listener | `TestDualLaneRebuildPort_RefusesStaleSenderAfterFence` |
 | G1 / G2 | A restarted replica or a new primary accepted a deposed primary's traffic | epoch floor not persisted; new primary did not fence its own listener | #83, #82 | `TestG1_RestartedReplicaRefusesShipBelowItsAcknowledgedEpoch`, `TestG2_PromotedHostRefusesShipFromDeposedPrimary` |
-| #51 | Recovery skips a corrupted committed record and reports ready | no synced watermark, so a torn tail and a corrupted record look alike | #155 reports it as a warning; a format change is planned | `TestWALStoreRecoverWarnsOnMidHistoryHole` |
+| #51 | Recovery skips a corrupted committed record and reports ready | no synced watermark, so a torn tail and a corrupted record look alike | closed by the v3 format: the store keeps the synced position, and a record that is missing or damaged below it ends the recovery (`wal_corrupt`), so the volume does not serve | `TestDurableStartup_Issue51_WALStoreV3CommittedHoleBlocksReadiness` |
 | torn wrap | Synced writes lost after a plain power cut | the WAL writer reused bytes the persisted superblock still retained, and replay used physical order | #159 (reuse only persisted-released bytes) and #156 (replay by LSN) | `TestWALStoreAppendDuringFlushThenTornWrapKeepsSyncedRecords`, `TestWALStoreRecoverLastWriterWinsAcrossScanOrder` |
 | #152 | Four concurrency bugs in volume delete, caught before merge | rollback and claim checks not bound to one delete incarnation; a lost token; a lock released early | incarnation-bound commit, no cascade, request ids | `TestCatalog_ConcurrentDeleteCannotRollBackACommittedOne` |
 | #157 | Old and new hosts could serve together after a forced move | no clock-skew margin between the master's grant and the host's self-fence | #158: skew bound on both sides | `TestWorkspaceSkewSeparatesOldServingFromForcedGrant` |
@@ -378,8 +379,7 @@ These are tracked for fixes. Most were raised by an independent review of this r
 
 - **Process notes in source comments.** #162 removed reviewer names and decision timestamps from code comments. A few comments still cite internal review labels (for example "ruling F1") where a neutral design rationale would be clearer.
 - **fsync latency.** #173 removed the idle group-commit wait: a lone `Sync` no longer waits out the collection delay, and guest `fsync` fell from about 5.5 ms to a median of 3.23 ms against 2.74 ms local (ublk; see [workspace measurements](../workspace-measurements.md)). Remaining lead: the checkpoint superblock `fsync` runs under the exclusive store lock, stalling reads and writes each flush cycle.
-- **Forged records in user data.** WAL records are not bound to a store incarnation or lap, so bytes inside user data that happen to decode as a valid record could be replayed by the defensive scan. **Planned:** an incarnation nonce and lap in the next format, plus a clean-shutdown marker in the meantime.
-- **Mid-history WAL corruption only warns** (§1.2 step 2). Fixing it needs the synced watermark in the next format.
+- **WAL damage above the recorded synced position.** Below it, damage is refused since the v3 format (2.3, #51), and each record is bound to its store and its place in the log, so user data that looks like a record is not replayed (`TestWALStoreV3StaleLapBytesAtTheWrapAreNotReplayed`). In mode C, the default, the recorded position can be behind the last answered sync (1.2). A damaged record between the two looks like a torn tail, and recovery ends before it, so the volume opens without those synced writes and does not say so. It needs damage of the disk; a power cut alone does not do it.
 - **Authentication is partial.** blockmaster's control API authenticates callers with mutual TLS and checks roles when its TLS, role and audit flags are set, and otherwise accepts only loopback connections (Network trust, [operations manual §1](../operations-manual.md#1-install-the-binaries-and-units)). The replication channel and the volume host's status and chunk control endpoints have no authentication, and the filer client uses mutual TLS only when SeaweedFS's gRPC has TLS on and sw-block is given all three of its chunk TLS files (`--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`; a partial set is refused); chunk data goes to the volume servers over plain HTTP, stored unencrypted. Frontends bind to loopback by default.
 - **blockmaster is a single instance.** There is no master high availability. A master outage longer than the lease stops I/O on every workspace: each holder exits when its lease runs out. Once blockmaster is back, the same recorded holder restarted by its unit can resume from its local data as soon as its lease is renewed or re-granted. Renewal may be immediate; an expired lease at blockmaster must wait for the applicable re-grant barrier. If a revocation or move was pending, see [after a crash](../volume-lifecycle.md#after-a-crash). A forced move instead can lose writes after the last published HEAD; Kubernetes volumes cannot fail over while it is down.
 - **Formats are exact-version.** The superblock, HEAD and segment formats are checked exactly and fail closed; the walstore superblock has no CRC. A format change needs a dual-reader release.
@@ -405,7 +405,7 @@ stateDiagram-v2
 
 The cut's transfer work follows CutWindow r1 and CutTime r8c. The provider and
 HTTP control use an inactivity window, not a total duration limit. Completed
-payload uploads and successful ownership/adoption checks of own-plan objects
+chunk compares (read and hashed, equal or not), payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
 cut returns `cut_stalled` and retains completed immutable work for retry,

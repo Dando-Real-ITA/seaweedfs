@@ -13,7 +13,6 @@ import (
 func TestCommandsReturnFlagParseErrors(t *testing.T) {
 	for _, c := range Commands {
 		t.Run(c.Name(), func(t *testing.T) {
-			// fs.meta.load parses every argument but the last as flags.
 			err, needsEnv := doWithoutCommandEnv(c, []string{"-notAFlagOfAnyCommand", "arg"})
 			if needsEnv {
 				t.Skip("uses the command environment before parsing any flags")
@@ -38,6 +37,21 @@ func doWithoutCommandEnv(c command, args []string) (err error, needsEnv bool) {
 	}()
 	var out bytes.Buffer
 	return c.Do(args, nil, &out), false
+}
+
+// -h is for reading about a command first, so it must not run any.
+func TestHelpFlagDoesNotRunTheCommand(t *testing.T) {
+	for _, c := range Commands {
+		t.Run(c.Name(), func(t *testing.T) {
+			err, needsEnv := doWithoutCommandEnv(c, []string{"-h"})
+			if needsEnv {
+				t.Fatal("-h ran the command")
+			}
+			if err != nil && !isHelpError(err) {
+				t.Errorf("-h: %v", err)
+			}
+		})
+	}
 }
 
 func TestProcessEachCmdTreatsHelpAsSuccess(t *testing.T) {

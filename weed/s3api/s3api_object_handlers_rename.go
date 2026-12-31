@@ -87,7 +87,7 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		// phase ran without the source's tags, so a tag-gated Allow can still
 		// grant both the read and the delete the rename performs.
 		if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, srcObject, "", string(s3_constants.ACTION_READ), "RenameObjectHandler") != s3err.ErrNone ||
-			s3a.recheckPolicyForKeyWithLookup(r, http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler") != s3err.ErrNone {
+			s3a.recheckPolicyForKeyWithLookup(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, "", string(s3_constants.ACTION_WRITE), "RenameObjectHandler") != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return
 		}
@@ -137,7 +137,7 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		}
 		// The rename also deletes the source; a tag-gated Deny on the delete
 		// applies the same way it does to a direct DELETE.
-		if errCode := s3a.recheckPolicyWithObjectEntry(objectKeyPolicyRequest(r, http.MethodDelete, bucket, srcObject, ""), bucket, srcObject, string(s3_constants.ACTION_WRITE), entry.Extended, "RenameObjectHandler"); errCode != s3err.ErrNone {
+		if errCode := s3a.recheckPolicyWithObjectEntry(objectKeyPolicyRequest(renameSourceRequest(r), http.MethodDelete, bucket, srcObject, ""), bucket, srcObject, string(s3_constants.ACTION_WRITE), entry.Extended, "RenameObjectHandler"); errCode != s3err.ErrNone {
 			return errCode
 		}
 		if errCode := validateSourceConditionalHeaders(r, entry, renameSourceConditionalHeaders); errCode != s3err.ErrNone {
@@ -257,6 +257,12 @@ func renameSourceAbsent(entry *filer_pb.Entry, err error) bool {
 	return err == nil || errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
+// renameSourceRequest is the request for the delete of the source, whose condition has a
+// header of its own: If-Match is that of the destination.
+func renameSourceRequest(r *http.Request) *http.Request {
+	return requestWithIfMatch(r, r.Header.Get(s3_constants.AmzRenameSourceIfMatch))
+}
+
 func (s3a *S3ApiServer) authorizeRenameSource(r *http.Request, bucket, srcObject string) s3err.ErrorCode {
 	if s3a.iam == nil || !s3a.iam.isEnabled() {
 		return s3err.ErrNone
@@ -269,7 +275,7 @@ func (s3a *S3ApiServer) authorizeRenameSource(r *http.Request, bucket, srcObject
 	if errCode := s3a.iam.AuthorizeCopySource(r, identity, bucket, srcObject, ""); errCode != s3err.ErrNone {
 		return errCode
 	}
-	return s3a.iam.AuthorizeObjectDelete(r, identity, bucket, srcObject, "")
+	return s3a.iam.AuthorizeObjectDelete(renameSourceRequest(r), identity, bucket, srcObject, "")
 }
 
 // renameTokenValidity bounds how long a committed rename answers for its own
@@ -464,6 +470,13 @@ func (s3a *S3ApiServer) renameObjectEntry(ctx context.Context, bucket, srcObject
 		if isTransientFilerError(err) {
 			return s3err.ErrServiceUnavailable
 		}
+		// the destination's storage rule refused it, as it would a PUT there
+		switch message := status.Convert(err).Message(); {
+		case strings.HasSuffix(message, ": "+filer_pb.ErrReadOnly.Error()):
+			return s3err.ErrAccessDenied
+		case strings.HasSuffix(message, ": "+filer_pb.ErrEntryNameTooLong.Error()):
+			return s3err.ErrKeyTooLongError
+		}
 		return s3err.ErrInternalError
 	}
 	return s3err.ErrNone
@@ -480,18 +493,28 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
+	// A manifest chunk is not object data, what it holds is.
+	if _, err := s3a.flattenManifestChunks(context.Background(), srcEntry); err != nil {
+		glog.Errorf("RenameObject %s: resolve manifest chunks of %s: %v", bucket, srcObject, err)
+		return manifestResolveErrorCode(err)
+	}
 	chunks, err := s3a.copyChunks(context.Background(), srcEntry, string(dstPath))
 	if err != nil {
 		glog.Errorf("RenameObject %s: copy chunks of %s: %v", bucket, srcObject, err)
 		return s3err.ErrInternalError
 	}
+	keepChunkPrecedence(chunks, srcEntry.GetChunks())
+	entryChunks := s3a.manifestizeChunks(string(dstPath), bucket, 0, chunks)
 
-	if err := s3a.mkFile(dstDir, dstName, chunks, func(entry *filer_pb.Entry) {
+	if err := s3a.mkFileOnce(dstDir, dstName, entryChunks, func(entry *filer_pb.Entry) {
 		copyEntryToTarget(entry, srcEntry)
-		entry.Chunks = chunks
+		entry.Chunks = entryChunks
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
-		s3a.deleteOrphanedChunks(context.Background(), chunks)
+		// Any other failure can follow a stored destination, which holds the copies.
+		if mountCreateRefused(err) || errors.Is(err, errFilerConnNotReady) {
+			s3a.deleteOrphanedChunks(context.Background(), copyOwnedChunks(srcEntry.GetChunks(), chunks, entryChunks))
+		}
 		return filerErrorToS3Error(err)
 	}
 

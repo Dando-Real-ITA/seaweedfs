@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -89,7 +89,8 @@ func (r *Plugin) laneSchedulerLoop(ls *schedulerLaneState) {
 
 		r.setLaneLoopState(ls, "", "sleeping")
 		idleSleep := LaneIdleSleep(ls.lane)
-		if nextRun := r.earliestLaneDetectionAt(ls.lane); !nextRun.IsZero() {
+		// Without a worker nothing that is due can start. One that connects or is heard from again wakes the lane.
+		if nextRun := r.earliestLaneDetectionAt(ls.lane, ls.runningJobTypes()); !nextRun.IsZero() && len(r.detectableLaneJobTypes(ls.lane)) > 0 {
 			if until := time.Until(nextRun); until <= 0 {
 				idleSleep = 0
 			} else if until < idleSleep {
@@ -130,14 +131,7 @@ func (r *Plugin) laneSchedulerLoop(ls *schedulerLaneState) {
 func (r *Plugin) runLaneSchedulerIteration(ls *schedulerLaneState) bool {
 	r.expireStaleJobs(time.Now().UTC())
 
-	allJobTypes := r.registry.DetectableJobTypes()
-	// Filter to only job types belonging to this lane.
-	var jobTypes []string
-	for _, jt := range allJobTypes {
-		if JobTypeLane(jt) == ls.lane {
-			jobTypes = append(jobTypes, jt)
-		}
-	}
+	jobTypes := r.detectableLaneJobTypes(ls.lane)
 	if len(jobTypes) == 0 {
 		r.setLaneLoopState(ls, "", "idle")
 		return false
@@ -150,6 +144,13 @@ func (r *Plugin) runLaneSchedulerIteration(ls *schedulerLaneState) bool {
 		return r.runLaneSchedulerIterationSequential(ls, jobTypes)
 	}
 	return r.runLaneSchedulerIterationConcurrent(ls, jobTypes)
+}
+
+// detectableLaneJobTypes returns the job types of the lane that a connected worker can detect.
+func (r *Plugin) detectableLaneJobTypes(lane SchedulerLane) []string {
+	return slices.DeleteFunc(r.registry.DetectableJobTypes(), func(jobType string) bool {
+		return JobTypeLane(jobType) != lane
+	})
 }
 
 // dueJobType pairs a job type with its resolved scheduling policy.
@@ -209,31 +210,41 @@ func (r *Plugin) runLaneSchedulerIterationSequential(ls *schedulerLaneState, job
 	return hadJobs
 }
 
-// runLaneSchedulerIterationConcurrent processes each job type in its own
-// goroutine so they run independently. Used by lanes (e.g. iceberg,
-// lifecycle) whose job types do not share global state.
+// runLaneSchedulerIterationConcurrent starts each due job type in its own
+// goroutine and returns, so that a job type that runs long holds back no other.
+// Used by lanes (e.g. iceberg, lifecycle) whose job types do not share global
+// state. A job type stays out of later passes while it runs, and wakes the lane
+// when it ends, as it may be due again by then.
 func (r *Plugin) runLaneSchedulerIterationConcurrent(ls *schedulerLaneState, jobTypes []string) bool {
-	active, due := r.collectDueJobTypes(ls, jobTypes)
+	running := ls.runningJobTypes()
+	active, due := r.collectDueJobTypes(ls, slices.DeleteFunc(jobTypes, func(jobType string) bool {
+		_, ok := running[jobType]
+		return ok
+	}))
+	for jobType := range running {
+		active[jobType] = struct{}{}
+	}
 
-	r.setLaneLoopState(ls, "", "busy")
-
-	var hadJobs atomic.Bool
-	var wg sync.WaitGroup
+	if len(due) > 0 {
+		r.setLaneLoopState(ls, "", "busy")
+	}
 	for _, w := range due {
-		wg.Add(1)
+		ls.setRunning(w.jobType, true)
+		r.wg.Add(1)
 		go func(jobType string, policy schedulerPolicy) {
-			defer wg.Done()
-			if r.runJobTypeIteration(jobType, policy) {
-				hadJobs.Store(true)
-			}
+			defer r.wg.Done()
+			hadJobs := r.runJobTypeIteration(jobType, policy)
+			ls.setRunning(jobType, false)
+			r.setLaneLoopState(ls, "", "idle")
+			r.recordLaneIterationComplete(ls, hadJobs)
+			ls.wake()
 		}(w.jobType, w.policy)
 	}
-	wg.Wait()
 
 	r.pruneSchedulerState(ls.lane, active)
 	r.pruneDetectorLeases(ls.lane, active)
 	r.setLaneLoopState(ls, "", "idle")
-	return hadJobs.Load()
+	return false
 }
 
 // wakeAllLanes wakes all lane scheduler goroutines.
@@ -242,10 +253,7 @@ func (r *Plugin) wakeAllLanes() {
 		return
 	}
 	for _, ls := range r.lanes {
-		select {
-		case ls.wakeCh <- struct{}{}:
-		default:
-		}
+		ls.wake()
 	}
 }
 
@@ -407,6 +415,9 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 		OccurredAt: timeToPtr(time.Now().UTC()),
 	})
 	r.recordSchedulerDetectionSuccess(jobType, len(proposals))
+	if scanErr := report.Complete.GetErrorMessage(); scanErr != "" {
+		r.recordSchedulerDetectionError(jobType, errors.New(scanErr))
+	}
 
 	detected := len(proposals) > 0
 
@@ -734,7 +745,7 @@ func (r *Plugin) markDetectionDue(jobType string, interval, initialDelay time.Du
 
 // earliestLaneDetectionAt returns the earliest next detection time among
 // job types that belong to the given lane.
-func (r *Plugin) earliestLaneDetectionAt(lane SchedulerLane) time.Time {
+func (r *Plugin) earliestLaneDetectionAt(lane SchedulerLane, except map[string]struct{}) time.Time {
 	if r == nil {
 		return time.Time{}
 	}
@@ -745,6 +756,9 @@ func (r *Plugin) earliestLaneDetectionAt(lane SchedulerLane) time.Time {
 	var earliest time.Time
 	for jobType, nextRun := range r.nextDetectionAt {
 		if JobTypeLane(jobType) != lane {
+			continue
+		}
+		if _, skip := except[jobType]; skip {
 			continue
 		}
 		if nextRun.IsZero() {
@@ -888,6 +902,11 @@ func (r *Plugin) dispatchScheduledProposals(
 	jobsRequireLock := LaneRequiresLock(JobTypeLane(jobType))
 
 	jobs := make([]*plugin_pb.JobSpec, 0, len(proposals))
+	defer func() {
+		for _, job := range jobs {
+			r.setDispatching(job.JobId, nil)
+		}
+	}()
 	for index, proposal := range proposals {
 		select {
 		case <-r.shutdownCh:
@@ -901,6 +920,7 @@ func (r *Plugin) dispatchScheduledProposals(
 		if !r.schedulerExt().admitJob(job) {
 			continue
 		}
+		r.setDispatching(job.JobId, ctx)
 		r.trackExecutionQueued(job)
 		jobs = append(jobs, job)
 	}
@@ -991,6 +1011,7 @@ func (r *Plugin) dispatchScheduledProposals(
 					releaseJobLock, lockErr = r.acquireAdminLock(fmt.Sprintf("plugin scheduler %s job %s", jobType, item.job.JobId))
 					if lockErr != nil {
 						release()
+						r.setDispatching(item.job.JobId, nil)
 						statsMu.Lock()
 						errorCount++
 						statsMu.Unlock()
@@ -1024,6 +1045,7 @@ func (r *Plugin) dispatchScheduledProposals(
 					}
 					continue
 				}
+				r.setDispatching(item.job.JobId, nil)
 				if err != nil {
 					if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 						r.cancelQueuedJob(item.job, err)
@@ -1689,6 +1711,29 @@ func (r *Plugin) countWaitingTrackedJobs(jobType string) int {
 	return waiting
 }
 
+// setDispatching records that the dispatch with the context ctx will run the job. A nil
+// ctx records that it will not run the job any more.
+func (r *Plugin) setDispatching(jobID string, ctx context.Context) {
+	r.jobsMu.Lock()
+	defer r.jobsMu.Unlock()
+	if ctx != nil {
+		r.dispatchingJobs[jobID] = ctx
+	} else {
+		delete(r.dispatchingJobs, jobID)
+	}
+}
+
+// isDispatchingLocked reports whether a dispatch will still run the job. The state of a job
+// that a full worker sent back, or that is retried, is "failed" until it starts again.
+func (r *Plugin) isDispatchingLocked(jobID string) bool {
+	ctx, ok := r.dispatchingJobs[jobID]
+	return ok && ctx.Err() == nil
+}
+
+// clearWaitingJobQueue cancels the waiting jobs that are in no queue any more, such as
+// those from before a restart of the admin. A job that is still in a queue will run, so it
+// stays waiting, which keeps detection from proposing the same work again. Its dispatch
+// may end before it gets to the job, so the next detection is brought forward.
 func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 	normalizedJobType := strings.TrimSpace(jobType)
 	if normalizedJobType == "" {
@@ -1697,6 +1742,7 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 
 	jobIDs := make([]string, 0)
 	seen := make(map[string]struct{})
+	kept := false
 
 	r.jobsMu.RLock()
 	for _, job := range r.jobs {
@@ -1706,7 +1752,12 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 		if strings.TrimSpace(job.JobType) != normalizedJobType {
 			continue
 		}
-		if !isWaitingTrackedJobState(job.State) {
+		waiting := isWaitingTrackedJobState(job.State)
+		if r.isDispatchingLocked(job.JobID) {
+			kept = kept || waiting || !isActiveTrackedJobState(job.State)
+			continue
+		}
+		if !waiting {
 			continue
 		}
 		jobID := strings.TrimSpace(job.JobID)
@@ -1721,6 +1772,9 @@ func (r *Plugin) clearWaitingJobQueue(jobType string) int {
 	}
 	r.jobsMu.RUnlock()
 
+	if kept {
+		r.bringDetectionForward(normalizedJobType, capacityGiveUpRedetectDelay)
+	}
 	if len(jobIDs) == 0 {
 		return 0
 	}
@@ -1880,7 +1934,7 @@ func (r *Plugin) filterProposalsWithActiveJobs(jobType string, proposals []*plug
 		if strings.TrimSpace(job.JobType) != strings.TrimSpace(jobType) {
 			continue
 		}
-		if !isActiveTrackedJobState(job.State) {
+		if !isActiveTrackedJobState(job.State) && !r.isDispatchingLocked(job.JobID) {
 			continue
 		}
 

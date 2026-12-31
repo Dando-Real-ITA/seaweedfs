@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -56,6 +58,8 @@ This command:
 	4) verifies the merged copy is not short before touching the replicas
 	5) replaces the original replicas with the merged volume
 	6) restores writable state if it was writable before
+
+A version 1 volume is refused, since its records have no timestamps.
 `
 }
 
@@ -97,6 +101,12 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 		return fmt.Errorf("volume %d has %d replicas; merge supports at most %d", volumeId, len(replicas), mergeMaxReplicas)
 	}
 
+	for _, replica := range replicas {
+		if needle.Version(replica.info.Version) == needle.Version1 {
+			return fmt.Errorf("volume %d on %s is version 1, whose records have no timestamps to merge by", volumeId, replica.location.dataNode.Id)
+		}
+	}
+
 	volumeInfo := replicas[0].info
 	replicaPlacement, err := super_block.NewReplicaPlacementFromByte(byte(volumeInfo.ReplicaPlacement))
 	if err != nil {
@@ -125,25 +135,23 @@ func (c *commandVolumeMerge) Do(args []string, commandEnv *CommandEnv, writer io
 			return
 		}
 		if delErr := deleteVolume(context.Background(), commandEnv.option.GrpcDialOption, volumeId, targetServer, false, false, false); delErr != nil {
-			glog.Warningf("failed to clean up temporary merge volume %d on %s: %v", volumeId, targetServer, delErr)
+			err = errors.Join(err, fmt.Errorf("temporary merge volume %d is left on %s: %w", volumeId, targetServer, delErr))
 		}
 	}()
 
 	writableReplicaIndices, err := ensureVolumeReadonly(commandEnv, replicas)
-	if err != nil {
-		return err
-	}
 	if len(writableReplicaIndices) > 0 {
 		defer func() {
 			// Only restore writable state for replicas that were originally writable
-			writableReplicas := make([]*VolumeReplica, 0, len(writableReplicaIndices))
 			for _, idx := range writableReplicaIndices {
-				writableReplicas = append(writableReplicas, replicas[idx])
-			}
-			if restoreErr := markReplicasWritable(commandEnv.option.GrpcDialOption, writableReplicas, true, false); restoreErr != nil {
-				glog.Warningf("failed to restore writable state for volume %d: %v", volumeId, restoreErr)
+				if restoreErr := markReplicasWritable(commandEnv.option.GrpcDialOption, replicas[idx:idx+1], true, false); restoreErr != nil {
+					err = errors.Join(err, fmt.Errorf("volume %d stays read-only on %s: %w", volumeId, replicas[idx].location.dataNode.Id, restoreErr))
+				}
 			}
 		}()
+	}
+	if err != nil {
+		return err
 	}
 
 	done := make(chan struct{})
@@ -566,9 +574,13 @@ func ensureVolumeReadonly(commandEnv *CommandEnv, replicas []*VolumeReplica) ([]
 			writableReplicaIndices = append(writableReplicaIndices, i)
 		}
 	}
-	if len(writableReplicaIndices) > 0 {
-		if err := markReplicasWritable(commandEnv.option.GrpcDialOption, replicas, false, false); err != nil {
-			return nil, err
+	if len(writableReplicaIndices) == 0 {
+		return nil, nil
+	}
+	for i := range replicas {
+		if err := markReplicasWritable(commandEnv.option.GrpcDialOption, replicas[i:i+1], false, false); err != nil {
+			// the caller reopens the replicas frozen so far, the failed one may be half-marked
+			return slices.DeleteFunc(writableReplicaIndices, func(idx int) bool { return idx > i }), err
 		}
 	}
 	return writableReplicaIndices, nil

@@ -2,8 +2,11 @@ package shell
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -43,7 +46,7 @@ func (c *commandFsMkdir) Do(args []string, commandEnv *CommandEnv, writer io.Wri
 		return err
 	}
 
-	dir, name := util.FullPath(path).DirAndName()
+	dir, name := util.FullPath(strings.TrimRight(path, "/")).DirAndName()
 
 	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
@@ -58,7 +61,11 @@ func (c *commandFsMkdir) Do(args []string, commandEnv *CommandEnv, writer io.Wri
 					FileMode: uint32(0777 | os.ModeDir),
 				},
 			},
+			OExcl: true,
 		})
+		if errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) {
+			return fmt.Errorf("%s already exists", path)
+		}
 		return createErr
 	})
 

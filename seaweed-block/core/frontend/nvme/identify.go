@@ -39,7 +39,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math/bits"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend"
 )
+
+// firmwareRevision is Identify Controller's FR and the firmware slot log's FRS1.
+const firmwareRevision = "0001"
 
 // handleAdminIdentify decodes the CNS value from CDW10 and
 // dispatches to the matching builder. Unknown CNS values return
@@ -61,6 +66,13 @@ func (s *Session) handleAdminIdentify(req *Request) error {
 		data = s.buildActiveNSList(cmd.NSID)
 	case cnsNSDescriptorList:
 		data = s.buildNSDescriptorList(cmd.NSID)
+	case cnsCommandSetController:
+		if s.handler.discardUnit() == 0 || cmd.D11>>24 != 0 { // the NVM command set only
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+			s.enqueueResponse(&response{resp: req.resp})
+			return nil
+		}
+		data = s.buildIdentifyDiscardLimits()
 	default:
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
@@ -96,7 +108,7 @@ func (s *Session) buildIdentifyController() []byte {
 	copyPaddedWithSpace(buf[24:64], "SeaweedFS V3 BlockVol")
 
 	// bytes 64-71: Firmware Revision (8 bytes, space-padded ASCII).
-	copyPaddedWithSpace(buf[64:72], "0001")
+	copyPaddedWithSpace(buf[64:72], firmwareRevision)
 
 	// byte 72: RAB (Recommended Arbitration Burst)
 	buf[72] = 6
@@ -186,12 +198,17 @@ func (s *Session) buildIdentifyController() []byte {
 	// the connection. Matches V2 behavior.
 	binary.LittleEndian.PutUint16(buf[320:], 1)
 
-	// byte 341: ANACAP (ANA Capabilities).
+	// byte 342: ANATT (ANA Transition Time, seconds): how long a group may
+	// stay in the change state. Required with ANA; Linux resets the
+	// controller after twice this time. 10 is what Linux nvmet reports.
+	//
+	// byte 343: ANACAP (ANA Capabilities).
 	// Advertise the states V3 can report through ANAProvider:
 	// optimized, non-optimized, inaccessible, and ANA change.
 	// Persistent loss stays off until a product state maps to it.
 	if ana != nil {
-		buf[341] = 0x17
+		buf[342] = 10
+		buf[343] = 0x17
 	}
 
 	// bytes 344-347: ANAGRPMAX; bytes 348-351: NANAGRPID.
@@ -214,8 +231,11 @@ func (s *Session) buildIdentifyController() []byte {
 
 	// bytes 520-521: ONCS (Optional NVM Command Support).
 	// D3 fix: V2 sets bits 2+3 (Dataset Mgmt / Write Zeros).
-	// Neither is implemented in T2 → all 0.
-	binary.LittleEndian.PutUint16(buf[520:], 0x0000)
+	// Dataset Management only when the volume gives space back.
+	if s.handler.discardUnit() != 0 {
+		binary.LittleEndian.PutUint16(buf[520:], 1<<2) // Dataset Management
+		buf[111] = 1                                   // CNTRLTYPE: an I/O controller, so the host asks for the limits
+	}
 
 	// byte 525: VWC (Volatile Write Cache). bit 0 = present.
 	// We have ioFlush mapped to Good in ckpt 7; VWC=1 is
@@ -266,6 +286,17 @@ func (s *Session) buildIdentifyController() []byte {
 	return buf
 }
 
+// buildIdentifyDiscardLimits is the NVM command set's Identify Controller data:
+// one range for each discard, and the size limit in blocks (DMRL, DMRSL, DMSL).
+func (s *Session) buildIdentifyDiscardLimits() []byte {
+	buf := make([]byte, identifySize)
+	blocks := frontend.DiscardLimit / s.handler.BlockSize()
+	buf[3] = 1
+	binary.LittleEndian.PutUint32(buf[4:], blocks)
+	binary.LittleEndian.PutUint64(buf[8:], uint64(blocks))
+	return buf
+}
+
 // buildIdentifyNamespace emits the 4 KiB Identify Namespace
 // structure. Per NVMe 1.3 §5.15.2.3. Only NSID=1 is valid in
 // T2; other NSIDs return a zero-filled buffer per spec
@@ -298,6 +329,16 @@ func (s *Session) buildIdentifyNamespace(nsid uint32) []byte {
 	// byte 24: NSFEAT. D4 fix: V2 sets bit 0 (Thin provisioning
 	// / Trim). DSM is skip-list → 0.
 	buf[24] = 0x00
+
+	// bytes 68-71: NPDG and NPDA (preferred granularity and alignment of a
+	// discard, blocks minus one), valid with NSFEAT bit 4: a discard gives
+	// back whole chunks only. DLFEAT stays 0: no zeros are promised.
+	if unit := s.handler.discardUnit() / blockSize; unit > 0 {
+		buf[24] |= 1 << 4
+		n := uint16(min(unit, 1<<16) - 1)
+		binary.LittleEndian.PutUint16(buf[68:], n)
+		binary.LittleEndian.PutUint16(buf[70:], n)
+	}
 
 	// byte 25: NLBAF (Number of LBA Formats minus 1). One format.
 	buf[25] = 0

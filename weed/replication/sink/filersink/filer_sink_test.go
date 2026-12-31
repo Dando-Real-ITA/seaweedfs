@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -84,6 +85,14 @@ func dstEntry(mtime int64, srcFids ...string) *filer_pb.Entry {
 		e.Chunks = append(e.Chunks, &filer_pb.FileChunk{FileId: "dst", SourceFileId: s, Offset: int64(i), Size: 1})
 	}
 	return e
+}
+
+// manifestEntry builds a destination entry of one manifest spanning size bytes.
+// An empty src marks a manifest the destination's own filer made.
+func manifestEntry(mtime int64, size uint64, src string) *filer_pb.Entry {
+	return &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: mtime}, Chunks: []*filer_pb.FileChunk{
+		{FileId: "dst", SourceFileId: src, Size: size, IsChunkManifest: true},
+	}}
 }
 
 // sized sets attr.FileSize, which the chunk helpers leave at zero.
@@ -214,6 +223,12 @@ func TestChooseUpdateAction(t *testing.T) {
 		{"older, stale backup chunk -> repair", dstEntry(100, "A", "X"), srcEntry(100, "A", "B"), srcEntry(200, "A", "B"), updateRepair},
 		{"equal-mtime stale -> deferred (normal)", dstEntry(200, "A", "X"), srcEntry(200, "A", "B"), srcEntry(200, "A", "B"), updateNormal},
 		{"older, rsync chunks -> normal", dstEntry(100, "", ""), srcEntry(100, "A", "B"), srcEntry(200, "A", "B"), updateNormal},
+		// a manifest the destination made itself cannot follow a truncate
+		{"source shrank, dest has its own manifest -> repair", manifestEntry(100, 10, ""), sized(srcEntry(100, "A"), 10), srcEntry(200), updateRepair},
+		{"equal-mtime shrink, dest has its own manifest -> deferred (normal)", manifestEntry(200, 10, ""), sized(srcEntry(200, "A"), 10), srcEntry(200), updateNormal},
+		{"newer growth after a deferred shrink, dest has its own manifest -> repair", manifestEntry(200, 10, ""), srcEntry(200), sized(srcEntry(300), 20), updateRepair},
+		{"source grew, dest has its own manifest -> normal", manifestEntry(100, 1, ""), srcEntry(100, "A"), srcEntry(200, "A", "B"), updateNormal},
+		{"source shrank, dest has a copy of a source manifest -> normal", manifestEntry(100, 10, "A"), srcEntry(100, "A", "B"), srcEntry(200), updateNormal},
 		// in-sync fast path: destination holds exactly oldEntry's chunks → normal
 		{"in-sync (fast path) -> normal", dstEntry(100, "A", "B"), srcEntry(100, "A", "B"), srcEntry(200, "A", "B"), updateNormal},
 		// A mount rewrite that sets mtime back (cp -p, robocopy, Samba): truncate and
@@ -364,6 +379,12 @@ func TestDestinationHoldsContent(t *testing.T) {
 			e.Attributes.Ctime = 200
 			return e
 		}(), srcEntry(200, "A", "B"), true},
+		// a source entry that was stored without a ctime
+		{"zero-time ctime -> skip", func() *filer_pb.Entry { e := dstEntry(200, "A", "B"); e.Attributes.Ctime = 200; return e }(), func() *filer_pb.Entry {
+			e := srcEntry(200, "A", "B")
+			e.Attributes.Ctime = time.Time{}.Unix()
+			return e
+		}(), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

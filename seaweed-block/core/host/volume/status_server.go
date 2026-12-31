@@ -71,11 +71,13 @@ type StatusServer struct {
 	nvmeSource      nvmeStatusSource
 	guestSources    map[string]func() int // frontend -> guests connected now
 	ublkSource      ublkStatusSource
+	ublkNote        string // under mu: SetUblkNote
 	runtimeSource   runtimeRecoverySource
 	frontendCaps    []FrontendTransportCapability
 	nvmePending     bool         // configured listener has not started (or is stopping)
 	chunkEnabled    bool         // gates /chunk/*; off by default
 	chunkControl    ChunkControl // nil until SetChunkControl
+	volumeRights    VolumeRights
 }
 
 // SetNVMeListenerReady gates only external readiness, not storage recovery or
@@ -173,8 +175,9 @@ type NVMeStatus struct {
 
 // UblkStatus is the /status/ublk body: the ublk device's request counters.
 type UblkStatus struct {
-	VolumeID string     `json:"volumeID"` // the served volume
-	Stats    ublk.Stats `json:"stats"`    // the ublk device's request counters since start
+	VolumeID string     `json:"volumeID"`       // the served volume
+	Stats    ublk.Stats `json:"stats"`          // the ublk device's request counters since start
+	Note     string     `json:"note,omitempty"` // what the process says about serving on ublk (a named volume: any exit is an I/O error to the guest); absent when it says nothing
 }
 
 const (
@@ -199,7 +202,8 @@ type StatusProjection struct {
 	frontend.Projection
 	// Version is the build revision plus modified flag, matching master product_revision.
 	// Unknown provenance does not prove that two builds are equal.
-	Version string
+	Version     string
+	*Protection // a volume with a store; absent before its local store is open
 	// Memory is the process's memory use at the time of the request.
 	Memory ProcessMemoryStatus
 	// FrontendPrimaryReady: this replica is the healthy, non-superseded
@@ -258,6 +262,31 @@ func (s *StatusServer) SetMasterWait(f func() *MasterWait) {
 	s.mu.Lock()
 	s.masterWait = f
 	s.mu.Unlock()
+}
+
+// Protection says what is not in the store yet, at the time of the request.
+type Protection struct {
+	// Covered: every write answered before is in the store.
+	Covered bool `json:"covered"`
+	// UnprotectedSince: the store holds everything up to here. Null: unknown.
+	UnprotectedSince *time.Time `json:"unprotectedSince"`
+	// UnprotectedBytes were written after that point; a block written twice
+	// counts twice.
+	UnprotectedBytes uint64 `json:"unprotectedBytes"`
+	// Unsaved: how long writes have been unsaved, the limit and the alarm.
+	Unsaved *durable.UnsavedStatus `json:"unsaved,omitempty"`
+}
+
+func protectionOf(c *durable.ChunkStatus) *Protection {
+	if c == nil {
+		return nil
+	}
+	p := &Protection{Covered: c.Stats.Covered, UnprotectedBytes: c.Stats.UnprotectedBytes, Unsaved: c.Unsaved}
+	if ns := c.Stats.UnprotectedSinceNs; ns != 0 {
+		since := time.Unix(0, ns).UTC()
+		p.UnprotectedSince = &since
+	}
+	return p
 }
 
 // CatchUpStatus is a supporting replica's catch-up state.
@@ -339,6 +368,13 @@ func (s *StatusServer) SetUblkStatusSource(src ublkStatusSource) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ublkSource = src
+}
+
+// SetUblkNote sets the sentence /status/ublk carries (empty: none).
+func (s *StatusServer) SetUblkNote(note string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ublkNote = note
 }
 
 // SetNVMeStatusSource enables /status/nvme with a read-only target snapshot.
@@ -538,14 +574,14 @@ func (s *StatusServer) handleStatusUblk(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.mu.Lock()
-	src := s.ublkSource
+	src, note := s.ublkSource, s.ublkNote
 	s.mu.Unlock()
 	if src == nil {
 		http.Error(w, "ublk status source unavailable", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(UblkStatus{VolumeID: p.VolumeID, Stats: src.Stats()})
+	_ = json.NewEncoder(w).Encode(UblkStatus{VolumeID: p.VolumeID, Stats: src.Stats(), Note: note})
 }
 
 // GuestsStatus is /status/guests: the guests connected now through each
@@ -628,8 +664,12 @@ func (s *StatusServer) statusProjection() StatusProjection {
 	s.mu.Lock()
 	nvmePending := s.nvmePending
 	p.Healthy = p.Healthy && !nvmePending
-	p.FrontendPrimaryReady = p.FrontendPrimaryReady && !nvmePending
 	src := s.durableSource
+	if bound, ok := src.(interface{ RecordBound() bool }); ok && bound.RecordBound() {
+		// Block 1.2: bound by its record; the backend's own gate below decides.
+		p.Healthy, p.FrontendPrimaryReady = !nvmePending, true
+	}
+	p.FrontendPrimaryReady = p.FrontendPrimaryReady && !nvmePending
 	masterWait := s.masterWait
 	s.mu.Unlock()
 	// INV-FE-PRIMARY-READY-OPERATIONAL-001: not FrontendPrimaryReady while the
@@ -643,6 +683,7 @@ func (s *StatusServer) statusProjection() StatusProjection {
 		for _, st := range src.DurableStatuses() {
 			if st.VolumeID == p.VolumeID {
 				p.Warnings = append(p.Warnings, st.Warnings...)
+				p.Protection = protectionOf(st.Chunk)
 				if st.Degraded {
 					p.Degraded = true
 					p.DegradedReason = "wal_reclaim_stalled"
@@ -656,6 +697,9 @@ func (s *StatusServer) statusProjection() StatusProjection {
 		}
 	}
 	leaseNotHeld := s.view.workspaceLeaseNotHeld()
+	if bound, ok := src.(interface{ RecordBound() bool }); ok && bound.RecordBound() {
+		leaseNotHeld = false // Block 1.2: bound to its record by its own restart write; no master lease asked
+	}
 	// Read once: the refusal is the cause of the backend's refusal too, so
 	// it is named before the backend's generic reason.
 	profileRefusal := s.view.ackProfileRefusal()

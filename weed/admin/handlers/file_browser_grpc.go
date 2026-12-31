@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"path"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/admin/dash"
@@ -85,19 +84,35 @@ func (h *FileBrowserHandlers) downloadFileGrpc(ctx context.Context, filePath str
 	// Resolve mime like the viewer does so Content-Type and the inline check agree.
 	contentType := dash.ResolveEntryMime(entry)
 
-	// Only inline images and PDFs; serve the rest as attachments so a hostile upload
-	// (HTML, SVG) can't run as same-origin script. nosniff locks the declared type.
-	disposition := "attachment"
-	if inline && (strings.HasPrefix(contentType, "image/") || contentType == "application/pdf") {
-		disposition = "inline"
-	}
-	w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": fileName}))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(downloadDisposition(contentType, inline), map[string]string{"filename": fileName}))
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
 
 	return h.streamEntryContent(ctx, entry, size, w)
+}
+
+// inlineSafeMimes lists the types a browser renders without running script.
+// Anything else, including SVG and other XML-based images, is an attachment so
+// a hostile upload can't run as same-origin script. nosniff locks the type.
+var inlineSafeMimes = map[string]bool{
+	"image/png":                true,
+	"image/jpeg":               true,
+	"image/gif":                true,
+	"image/webp":               true,
+	"image/bmp":                true,
+	"image/avif":               true,
+	"image/x-icon":             true,
+	"image/vnd.microsoft.icon": true,
+	"application/pdf":          true,
+}
+
+func downloadDisposition(contentType string, inline bool) string {
+	if inline && inlineSafeMimes[contentType] {
+		return "inline"
+	}
+	return "attachment"
 }
 
 // uploadFileGrpc streams the upload to volumes in 8 MiB chunks via the shared
@@ -150,15 +165,15 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		}, nil
 	}
 
-	var digest string
+	var conf *filer_pb.GetFilerConfigurationResponse
 	if err := h.adminServer.WithFilerClient(func(client filer_pb.SeaweedFilerClient) error {
 		var readErr error
-		digest, readErr = filer_pb.ReadFilerDigest(ctx, client)
+		conf, readErr = client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 		return readErr
 	}); err != nil {
-		return fmt.Errorf("read filer digest: %w", err)
+		return fmt.Errorf("read filer configuration: %w", err)
 	}
-	if err := util.CheckDigest(digest); err != nil {
+	if err := util.CheckDigest(conf.Digest); err != nil {
 		return fmt.Errorf("filer digest: %w", err)
 	}
 
@@ -166,7 +181,8 @@ func (h *FileBrowserHandlers) uploadFileGrpc(ctx context.Context, filePath strin
 		ChunkSize:  adminUploadChunkSize,
 		MimeType:   mimeType,
 		AssignFunc: assignFunc,
-		Digest:     digest,
+		Digest:     conf.Digest,
+		Cipher:     conf.Cipher,
 		LookupJwtFunc: func(lookupCtx context.Context, fileId string) security.EncodedJwt {
 			return operation.LookupJwt(lookupCtx, h.adminServer.GetMasterClient().GetMaster(lookupCtx), h.adminServer.GetGrpcDialOption(), fileId)
 		},

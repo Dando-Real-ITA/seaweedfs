@@ -20,7 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -217,7 +217,7 @@ func TestRenameRefusesProtectedSourceAndTarget(t *testing.T) {
 			tt.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true}
 			tt.entries["/buckets/b/f.versions"] = &filer_pb.Entry{Name: "f.versions", IsDirectory: true}
 			fs, fake := newLockTestServer(t, tt.entries)
-			err := fs.renameEntry(tt.from, tt.to)
+			err := fs.renameEntry(tt.from, tt.to, true)
 			renames := fake.renameRequests()
 			if tt.refused {
 				if !errors.Is(err, os.ErrPermission) {
@@ -329,7 +329,7 @@ func TestRenameOntoItselfKeepsProtectedEntry(t *testing.T) {
 		"/buckets/b/f.versions": {Name: "f.versions", IsDirectory: true},
 		p:                       lockedEntry("v_1", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}),
 	})
-	if err := fs.renameEntry(p, p); err != nil {
+	if err := fs.renameEntry(p, p, true); err != nil {
 		t.Fatalf("rename onto itself: %v", err)
 	}
 }
@@ -428,7 +428,7 @@ func TestRenameRefusesDirectoryHoldingProtectedEntries(t *testing.T) {
 				tt.dir + "/f.versions/v_1": tt.child,
 				"/buckets/b":               {Name: "b", IsDirectory: true},
 			})
-			err := fs.renameEntry(tt.dir, "/buckets/b/moved")
+			err := fs.renameEntry(tt.dir, "/buckets/b/moved", true)
 			if tt.refused {
 				if !errors.Is(err, os.ErrPermission) {
 					t.Fatalf("rename: got %v, want os.ErrPermission", err)
@@ -530,6 +530,44 @@ func TestChmodKeepsEntryType(t *testing.T) {
 		}
 		if got := os.FileMode(fake.lastUpdate.GetEntry().GetAttributes().GetFileMode()); got != c.want {
 			t.Errorf("chmod %s stored mode %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
+func TestSetstatRefusesResizeInReadOnlyLocation(t *testing.T) {
+	entries := map[string]*filer_pb.Entry{
+		"/etc/seaweedfs/filer.conf": {Name: "filer.conf", Content: []byte(`{"locations":[{"locationPrefix":"/buckets/ro/","readOnly":true}]}`), Attributes: &filer_pb.FuseAttributes{}},
+		"/buckets/ro":               {Name: "ro", IsDirectory: true},
+		"/buckets/ro/f":             {Name: "f", Content: []byte("original"), Attributes: &filer_pb.FuseAttributes{FileSize: 8, FileMode: 0644, Uid: 1000}},
+		"/buckets/ro/short":         {Name: "short", Content: []byte("original"), Attributes: &filer_pb.FuseAttributes{FileSize: 4, FileMode: 0644, Uid: 1000}},
+		"/buckets/b":                {Name: "b", IsDirectory: true},
+		"/buckets/b/f":              {Name: "f", Content: []byte("original"), Attributes: &filer_pb.FuseAttributes{FileSize: 8, FileMode: 0644, Uid: 1000}},
+	}
+	fs, fake := newLockTestServer(t, entries)
+	for _, size := range []uint64{0, 100} {
+		err := fs.setFileStat("/buckets/ro/f", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: size})
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("resize to %d in a read-only location: got %v, want os.ErrPermission", size, err)
+		}
+	}
+	// the recorded size, but the inline content past it would be cut
+	if err := fs.setFileStat("/buckets/ro/short", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 4}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("cut of inline content in a read-only location: got %v, want os.ErrPermission", err)
+	}
+	if fake.updates != 0 {
+		t.Fatalf("a resize in a read-only location reached the filer")
+	}
+	for _, tc := range []struct {
+		path  string
+		flags sftp.FileAttrFlags
+		attrs sftp.FileStat
+	}{
+		{"/buckets/ro/f", sftp.FileAttrFlags{Size: true}, sftp.FileStat{Size: 8}},
+		{"/buckets/ro/f", sftp.FileAttrFlags{Permissions: true}, sftp.FileStat{Mode: 0600}},
+		{"/buckets/b/f", sftp.FileAttrFlags{Size: true}, sftp.FileStat{Size: 0}},
+	} {
+		if err := fs.setFileStat(tc.path, tc.flags, &tc.attrs); err != nil {
+			t.Errorf("setstat of %s with %+v: %v", tc.path, tc.flags, err)
 		}
 	}
 }

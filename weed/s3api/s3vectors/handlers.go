@@ -547,6 +547,9 @@ func validateVectorPolicy(raw string) error {
 			return fmt.Errorf("invalid policy document: an Allow statement's Condition must not be null")
 		}
 	}
+	if err := s3tables.CheckPolicyElements(raw); err != nil {
+		return fmt.Errorf("invalid policy document: %w", err)
+	}
 	for _, stmt := range typed.Statement {
 		if stmt.SplitCondition() {
 			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
@@ -583,6 +586,7 @@ func validateVectorPolicy(raw string) error {
 
 // vectorConditionKey reports whether the vector evaluation supplies key.
 func vectorConditionKey(key string) bool {
+	key = policy_engine.CanonicalConditionKey(key)
 	if key == "aws:TagKeys" {
 		return true
 	}
@@ -795,7 +799,7 @@ func readsResourceTags(policy string) bool {
 	for _, stmt := range doc.Statement {
 		for _, keys := range stmt.Condition {
 			for key := range keys {
-				if strings.HasPrefix(key, "aws:ResourceTag/") {
+				if strings.HasPrefix(policy_engine.CanonicalConditionKey(key), "aws:ResourceTag/") {
 					return true
 				}
 			}

@@ -1,9 +1,14 @@
 package mount
 
 import (
+	"bytes"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -13,12 +18,27 @@ type FileHandleToInode struct {
 	sync.RWMutex
 	inode2fh map[uint64]*FileHandle
 	fh2inode map[FileHandleId]uint64
+	// renamedTo has the open files a late rename brought to a name that leads
+	// to a file made since here, by that name.
+	renamedTo map[util.FullPath]renamedNote
+	// leftName has the open files that another client took from a name before a
+	// change made here did, by that name, until the events come that tell. One
+	// after the other, several can have left it by then.
+	leftName map[util.FullPath][]*FileHandle
+}
+
+// renamedNote is an open file noted by the name the rename at tsNs brought it to.
+type renamedNote struct {
+	fh   *FileHandle
+	tsNs int64
 }
 
 func NewFileHandleToInode() *FileHandleToInode {
 	return &FileHandleToInode{
-		inode2fh: make(map[uint64]*FileHandle),
-		fh2inode: make(map[FileHandleId]uint64),
+		inode2fh:  make(map[uint64]*FileHandle),
+		fh2inode:  make(map[FileHandleId]uint64),
+		renamedTo: make(map[util.FullPath]renamedNote),
+		leftName:  make(map[util.FullPath][]*FileHandle),
 	}
 }
 
@@ -37,6 +57,108 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 	defer i.RUnlock()
 	fh, found = i.inode2fh[inode]
 	return
+}
+
+// SetRenamedTo notes fh, unless it is closed by now, by the name the rename at
+// tsNs brought its file to. It gives up its previous one. Another file a later
+// rename brought there keeps the name, and SetRenamedTo reports false: fh then
+// keeps its previous one. So it does while keep, if not nil, is noted there.
+func (i *FileHandleToInode) SetRenamedTo(name util.FullPath, fh *FileHandle, tsNs int64, keep *FileHandle) bool {
+	i.Lock()
+	defer i.Unlock()
+	noted, found := i.renamedTo[name]
+	if found && noted.fh != fh && noted.tsNs > tsNs {
+		return false
+	}
+	if found && noted.fh == keep {
+		return true
+	}
+	i.dropRenamedTo(fh)
+	if i.inode2fh[fh.inode] == fh {
+		i.renamedTo[name] = renamedNote{fh: fh, tsNs: tsNs}
+	}
+	return true
+}
+
+// NoteLeft notes fh, unless it is closed by now, as one of the files that have
+// left the name. It gives up its previous note.
+func (i *FileHandleToInode) NoteLeft(name util.FullPath, fh *FileHandle) {
+	i.Lock()
+	defer i.Unlock()
+	i.dropRenamedTo(fh)
+	if i.inode2fh[fh.inode] == fh {
+		i.leftName[name] = append(i.leftName[name], fh)
+	}
+}
+
+// NotedAt returns the handles noted by the name: of the file a rename brought
+// there, and of those that have left it, the first one first.
+func (i *FileHandleToInode) NotedAt(name util.FullPath) (noted []*FileHandle) {
+	i.RLock()
+	defer i.RUnlock()
+	if renamed, found := i.renamedTo[name]; found {
+		noted = append(noted, renamed.fh)
+	}
+	return append(noted, i.leftName[name]...)
+}
+
+// FindRenamedTo returns the handle of the file noted as brought to the name by a
+// rename, or nil.
+func (i *FileHandleToInode) FindRenamedTo(name util.FullPath) *FileHandle {
+	i.RLock()
+	defer i.RUnlock()
+	return i.renamedTo[name].fh
+}
+
+// IsRenamedTo reports whether fh is noted by a name, one a rename brought it to
+// or one it has left.
+func (i *FileHandleToInode) IsRenamedTo(fh *FileHandle) bool {
+	i.RLock()
+	defer i.RUnlock()
+	for _, noted := range i.renamedTo {
+		if noted.fh == fh {
+			return true
+		}
+	}
+	for _, left := range i.leftName {
+		if slices.Contains(left, fh) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropRenamedTo needs the lock held.
+func (i *FileHandleToInode) dropRenamedTo(fh *FileHandle) {
+	maps.DeleteFunc(i.renamedTo, func(_ util.FullPath, noted renamedNote) bool { return noted.fh == fh })
+	for name, left := range i.leftName {
+		if left = slices.DeleteFunc(left, func(noted *FileHandle) bool { return noted == fh }); len(left) > 0 {
+			i.leftName[name] = left
+		} else {
+			delete(i.leftName, name)
+		}
+	}
+}
+
+// FindHardLink returns the open handles on the file hardLinkId names,
+// whichever of its names they are open by: the one on inode first, if that is
+// such a handle.
+func (i *FileHandleToInode) FindHardLink(hardLinkId []byte, inode uint64) (found []*FileHandle) {
+	if len(hardLinkId) == 0 {
+		return nil
+	}
+	i.RLock()
+	defer i.RUnlock()
+	for at, fh := range i.inode2fh {
+		if bytes.Equal(fh.baseEntry.Load().GetHardLinkId(), hardLinkId) {
+			found = append(found, fh)
+			if at == inode {
+				last := len(found) - 1
+				found[0], found[last] = found[last], found[0]
+			}
+		}
+	}
+	return found
 }
 
 // MarkInodeRenamed sets or clears isRenamed on the inode's open handle.
@@ -77,15 +199,24 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 // published file. An existing handle, whose inode number outlived an earlier
 // file, comes back as from AcquireFileHandle; the caller installs the create
 // under its lock.
-func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
-	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, nil, func(fh *FileHandle) {
-		fh.installCreated(entry, deferred)
+//
+// No new handle is made for an inode path does not lead to any more: an event
+// took the name off it. With the handle in the map it no longer can, unseen by
+// the handle: see moveUnopened.
+func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, path util.FullPath, inode uint64, entry *filer_pb.Entry, deferred bool, in *fuse.CreateIn) (*FileHandle, FileHandleId, bool, bool) {
+	return i.acquireFileHandle(wfs, inode, entry, 0, 0, in.Flags&syscall.O_APPEND != 0, nil, func(fh *FileHandle) bool {
+		if named, found := wfs.inodeToPath.GetInode(path); !found || named != inode {
+			return false
+		}
+		fh.installCreated(entry, deferred, in)
+		return true
 	})
 }
 
 // acquireFileHandle runs prepare, if given, on a new handle before the handle
-// is in the map.
-func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode bool, observed *FileHandle, prepare func(fh *FileHandle)) (*FileHandle, FileHandleId, bool, bool) {
+// is in the map. Where prepare returns false the handle is not used, and the
+// caller goes again as for a draining one.
+func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode bool, observed *FileHandle, prepare func(fh *FileHandle) bool) (*FileHandle, FileHandleId, bool, bool) {
 	// Bind before publishing the handle or queuing any async close. Capture
 	// under the inode-table lock, but release it before taking the fhMap lock.
 	var writebackError *atomic.Bool
@@ -101,9 +232,10 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	i.Lock()
 	defer i.Unlock()
 	fh, found := i.inode2fh[inode]
-	if wfs.option.SSES3CSIWrite && observed != nil && observed != fh {
-		// The handle that supplied entry finished retiring during open.
-		// Rebuild the open from the post-rollback name and metadata.
+	if observed != nil && observed != fh {
+		// The handle that supplied entry finished retiring during open, and
+		// entry may be one the filer does not have (dropUnstoredCreate).
+		// Rebuild the open from the name and metadata as they are now.
 		return nil, 0, false, true
 	}
 	if !found {
@@ -112,8 +244,8 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 		fh.fhs[fh.fh] = appendMode
 		fh.entryVersionTsNs.Store(versionTsNs)
 		fh.entryVersionSignature.Store(signature)
-		if prepare != nil {
-			prepare(fh)
+		if prepare != nil && !prepare(fh) {
+			return nil, 0, false, true
 		}
 		i.inode2fh[inode] = fh
 		i.fh2inode[fh.fh] = inode
@@ -191,7 +323,7 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 
 	fhHandle.counter--
 	if fhHandle.counter <= 0 {
-		if fhHandle.asyncFlushPending || fhHandle.wfs.option.SSES3CSIWrite {
+		if fhHandle.asyncFlushPending.Load() || fhHandle.wfs.option.SSES3CSIWrite {
 			// Keep the zero-count handle visible until its deferred flush or
 			// synchronous SSE rollback finishes. Acquires must wait and retry.
 			return fhHandle
@@ -200,7 +332,12 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 		if fhHandle.dirtyContent && !fhHandle.isDeleted {
 			(&contentPublication{failure: fhHandle.writebackContentError}).abandon()
 		}
+		if fhHandle.unpublishedCreate() {
+			// As above, until its entry is off the metadata cache.
+			return fhHandle
+		}
 		delete(i.inode2fh, inode)
+		i.dropRenamedTo(fhHandle)
 		for openFh := range fhHandle.fhs {
 			delete(i.fh2inode, openFh)
 		}
@@ -217,6 +354,7 @@ func (i *FileHandleToInode) RemoveFileHandle(fh FileHandleId, inode uint64) {
 	i.Lock()
 	defer i.Unlock()
 	if fhHandle, ok := i.inode2fh[inode]; ok {
+		i.dropRenamedTo(fhHandle)
 		for openFh := range fhHandle.fhs {
 			delete(i.fh2inode, openFh)
 		}

@@ -418,6 +418,7 @@ func TestCollectEntryInvalidationsCarryAuthoritativeEntries(t *testing.T) {
 	newEntry := &filer_pb.Entry{
 		Name:       "file.txt",
 		Attributes: &filer_pb.FuseAttributes{FileSize: 42},
+		CommitTsNs: 76,
 	}
 
 	update := &filer_pb.SubscribeMetadataResponse{
@@ -448,6 +449,12 @@ func TestCollectEntryInvalidationsCarryAuthoritativeEntries(t *testing.T) {
 		got[1].Path != "/dst/file.txt" || got[1].Entry != newEntry || got[1].TsNs != 78 {
 		t.Fatalf("rename invalidations = %+v, want [{/src/file.tmp nil} {/dst/file.txt NewEntry}]", got)
 	}
+	if got[0].RenamedFrom != "" || got[1].RenamedFrom != "/src/file.tmp" {
+		t.Fatalf("rename invalidations name sources %q and %q, want only the destination to name /src/file.tmp", got[0].RenamedFrom, got[1].RenamedFrom)
+	}
+	if got[0].RenamedNs != 76 {
+		t.Fatalf("the vacated name has %d as the stamp of the renamed entry, want 76", got[0].RenamedNs)
+	}
 
 	create := &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
@@ -476,11 +483,13 @@ func TestCollectEntryInvalidationsCarryAuthoritativeEntries(t *testing.T) {
 
 // TestRenameFragmentsKeepSignatures: a handle fences an invalidation by its
 // timestamp only within the filer clock the signatures name, so the halves a
-// rename is split into keep the event's.
+// rename is split into keep the event's. They keep its commit stamp too: when
+// a listing is complete, the position of what waited for it is raised.
 func TestRenameFragmentsKeepSignatures(t *testing.T) {
 	rename := &filer_pb.SubscribeMetadataResponse{
-		Directory: "/src",
-		TsNs:      78,
+		Directory:    "/src",
+		TsNs:         78,
+		MutationTsNs: 77,
 		EventNotification: &filer_pb.EventNotification{
 			OldEntry:      &filer_pb.Entry{Name: "file.tmp"},
 			NewEntry:      &filer_pb.Entry{Name: "file.txt"},
@@ -499,6 +508,9 @@ func TestRenameFragmentsKeepSignatures(t *testing.T) {
 		if len(invalidation.Signatures) != 1 || invalidation.Signatures[0] != 7 {
 			t.Errorf("invalidation of %s carries signatures %v, want [7]", invalidation.Path, invalidation.Signatures)
 		}
+		if invalidation.TsNs != 78 || invalidation.MutationTsNs != 77 {
+			t.Errorf("invalidation of %s is at %d with commit stamp %d, want 78 and 77", invalidation.Path, invalidation.TsNs, invalidation.MutationTsNs)
+		}
 	}
 }
 
@@ -509,14 +521,15 @@ func TestRenameFragmentsKeepSignatures(t *testing.T) {
 // that has the name deleted, and that handle's writes are dropped. It keeps
 // which file went as well, from the moved entry when the event names only the
 // one that left, as a rename's own answer does: a handle on a file put at the
-// name since is another's and stays.
+// name since is another's and stays. A filer before 4.18 sends two events.
 func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 	for _, c := range []struct {
-		building util.FullPath
-		nameOnly bool
-	}{{"/dst", false}, {"/src", false}, {"/dst", true}, {"/src", true}} {
+		building  util.FullPath
+		nameOnly  bool
+		twoEvents bool
+	}{{"/dst", false, false}, {"/src", false, false}, {"/dst", true, false}, {"/src", true, false}, {"/dst", false, true}, {"/src", false, true}, {"/other", false, true}} {
 		building, nameOnly := c.building, c.nameOnly
-		t.Run(fmt.Sprintf("%s/nameOnly=%v", building, nameOnly), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/nameOnly=%v/twoEvents=%v", building, nameOnly, c.twoEvents), func(t *testing.T) {
 			mapper, err := NewUidGidMapper("", "")
 			if err != nil {
 				t.Fatalf("uid/gid mapper: %v", err)
@@ -553,7 +566,7 @@ func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 			if nameOnly {
 				left = &filer_pb.Entry{Name: "a"}
 			}
-			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+			events := []*filer_pb.SubscribeMetadataResponse{{
 				Directory: "/src",
 				TsNs:      200,
 				EventNotification: &filer_pb.EventNotification{
@@ -561,8 +574,17 @@ func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 					NewEntry:      file("b"),
 					NewParentPath: "/dst",
 				},
-			}, SubscriberMetadataResponseApplyOptions); err != nil {
-				t.Fatalf("rename: %v", err)
+			}}
+			if c.twoEvents {
+				events = []*filer_pb.SubscribeMetadataResponse{
+					{Directory: "/dst", TsNs: 199, EventNotification: &filer_pb.EventNotification{NewEntry: file("b"), NewParentPath: "/dst"}},
+					{Directory: "/src", TsNs: 200, EventNotification: &filer_pb.EventNotification{OldEntry: left}},
+				}
+			}
+			for _, event := range events {
+				if err := mc.ApplyMetadataResponse(ctx, event, SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Fatalf("rename: %v", err)
+				}
 			}
 			if err := mc.CompleteDirectoryBuild(ctx, building, 150, nil); err != nil {
 				t.Fatalf("complete build: %v", err)
@@ -679,7 +701,7 @@ func TestUnversionedWriteClearsEntryVersion(t *testing.T) {
 		t.Fatalf("versioned entry = ts %d, %v; want 1000", versionTsNs, err)
 	}
 
-	if err := mc.UpdateEntry(context.Background(), &filer.Entry{
+	if err := mc.InsertEntry(context.Background(), &filer.Entry{
 		FullPath: "/dir/file.txt",
 		Attr: filer.Attr{
 			Crtime:   time.Unix(1, 0),

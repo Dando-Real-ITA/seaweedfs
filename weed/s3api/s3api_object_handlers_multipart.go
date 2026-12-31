@@ -147,7 +147,9 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 	}
 	response, errCode := s3a.createMultipartUpload(r, createMultipartUploadInput)
 
-	glog.V(3).Info("NewMultipartUploadHandler", string(s3err.EncodeXMLResponse(response)), errCode)
+	if glog.V(3) {
+		glog.Info("NewMultipartUploadHandler", string(s3err.EncodeXMLResponse(response)), errCode)
+	}
 
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -215,7 +217,9 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 		UploadId: aws.String(uploadID),
 	}, parts)
 
-	glog.V(3).Info("CompleteMultipartUploadHandler", string(s3err.EncodeXMLResponse(response)), errCode)
+	if glog.V(3) {
+		glog.Info("CompleteMultipartUploadHandler", string(s3err.EncodeXMLResponse(response)), errCode)
+	}
 
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -338,7 +342,9 @@ func (s3a *S3ApiServer) ListMultipartUploadsHandler(w http.ResponseWriter, r *ht
 		UploadIdMarker: aws.String(uploadIDMarker),
 	})
 
-	glog.V(3).Infof("ListMultipartUploadsHandler %s errCode=%d", string(s3err.EncodeXMLResponse(response)), errCode)
+	if glog.V(3) {
+		glog.Infof("ListMultipartUploadsHandler %s errCode=%d", string(s3err.EncodeXMLResponse(response)), errCode)
+	}
 
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -391,7 +397,9 @@ func (s3a *S3ApiServer) ListObjectPartsHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	glog.V(3).Infof("ListObjectPartsHandler %s count=%d", string(s3err.EncodeXMLResponse(response)), len(response.Part))
+	if glog.V(3) {
+		glog.Infof("ListObjectPartsHandler %s count=%d", string(s3err.EncodeXMLResponse(response)), len(response.Part))
+	}
 
 	writeSuccessResponseXML(w, r, response)
 
@@ -456,6 +464,11 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 	} else if err != nil {
 		glog.Errorf("Could not retrieve upload entry for %s/%s: %v", bucket, uploadID, err)
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		return
+	}
+
+	if errCode := checkPartCustomerKey(r, uploadEntry); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -551,7 +564,7 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 	// start the TTL clock before CompleteMultipartUpload ever assembled
 	// the object. filer.conf storage rules are the opposite case: they
 	// place the bytes the part becomes, so they resolve against the object.
-	r, commit := withObjectCommit(r)
+	r, commit := withObjectCommit(withPutChunkTimeout(r))
 	etag, errCode, sseMetadata := s3a.putToFiler(withMultipartPart(r, s3a.uploadFiler(bucket, object)), filePath, dataReader, bucket, "", partID, 0, nil, false, s3a.toFilerPath(bucket, object))
 	if errCode != s3err.ErrNone {
 		glog.Errorf("PutObjectPart: putToFiler failed with error code %v for bucket=%s, object=%s, partNumber=%d",
@@ -628,11 +641,20 @@ func (s3a *S3ApiServer) uploadStillOpen(bucket, object, uploadID string) s3err.E
 
 // getMultipartSSEAlgorithm returns the canonical SSE algorithm ("AES256" or
 // "aws:kms") that was stored when the multipart upload was initiated, or ""
-// if the upload entry is not found or had no SSE. It is used by the bucket
-// policy engine to evaluate s3:x-amz-server-side-encryption conditions for
-// UploadPart and UploadPartCopy, which do not re-send the SSE header.
+// if neither the upload nor the object it committed is found, or it had no
+// SSE. Policies evaluate s3:x-amz-server-side-encryption with it for the parts
+// and the completion of an upload, which do not re-send the SSE header.
 func (s3a *S3ApiServer) getMultipartSSEAlgorithm(bucket, object, uploadID string) string {
 	entry, err := s3a.uploadFiler(bucket, object).getEntry(s3a.genUploadsFolder(bucket), uploadID)
+	if isFilerNotFound(err) {
+		// A completion is sent again when its answer is lost. The upload is
+		// gone by then, but the current object may be the one it committed,
+		// which keeps what the upload was created with.
+		entry, err = s3a.resolveObjectEntry(bucket, object, "")
+		if entry != nil && string(entry.Extended[s3_constants.SeaweedFSUploadId]) != uploadID {
+			return ""
+		}
+	}
 	if err != nil || entry == nil || entry.Extended == nil {
 		return ""
 	}

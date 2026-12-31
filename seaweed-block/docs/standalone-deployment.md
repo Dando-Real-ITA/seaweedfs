@@ -197,7 +197,7 @@ Do these steps before you start blockvolume:
    see the
    [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)), a durability
    shortfall becomes an I/O error once the host's retries run out, and
-   `sync-all` refuses writes while any replica is down (see
+   `sync-all` refuses writes while a replica it counts is down (see
    [replicated volumes (preview)](operator-guide.md#replicated-volumes-preview)).
    - **One replicated factor per cluster.** `--expected-slots-per-volume` is one
      number for the whole cluster, and blockmaster decides only replicated
@@ -221,19 +221,31 @@ Do these steps before you start blockvolume:
        through a fencing round. blockmaster fences the other replicas at the
        next epoch and promotes one only when enough of them answer. With
        `--replication-ack` `sync-quorum` or `sync-all`, the new primary holds
-       every write the old one acknowledged. With default flags the new
-       primary is assigned about 30 to 35 s after the old host is lost: its
-       heartbeat counts as stale after `--freshness-window` (30 s), then the
+       every write that a successful flush (`fsync`) covered on the old one.
+       The disk reports a write cache, so a write that completed after the
+       last flush may be missing: recover the guest as after a crash (see the
+       [operator guide](operator-guide.md#replicated-volumes-preview)). Over
+       NVMe/TCP with native multipath, a flush in flight when the target
+       stops can report success without being durable: there, count the writes
+       since the last flush that ended before the interruption as possibly
+       lost too, and check or restore them before the workload resumes. With
+       default flags the new primary is assigned about 30 to 35 s after the
+       old host is lost: its heartbeat counts as stale after
+       `--freshness-window` (30 s), then the
        probe round and the fencing round wait at most 2 s each, on the
        lifecycle loop's next tick. The guest's I/O waits for that time plus
        its own reconnect to the new primary.
+     - Do not count on the new primary to hold every flushed write. In v1.1.4
+       and v1.2.x a former primary could come back with old blocks and serve
+       them later; v1.3.0 repairs that, and we have not run the repair
+       ([known issue](releases/replicated-volumes-preview.md#known-issue-up-to-v12x-a-failover-could-lose-flushed-writes)).
      - With `best-effort` (the default of `--replication-ack`) a write is
        acknowledged after the primary's own sync, with no replica, so
        blockmaster does not replace a lost primary by itself: the volume
        waits and is shown as `best_effort_no_automatic_failover`, and
-       `sw-block ops failover` refuses it. For a replicated volume whose
-       acknowledged writes must survive the loss of its primary, set
-       `--replication-ack` to `sync-quorum` (or `sync-all`).
+       `sw-block ops failover` refuses it. For a replicated volume that
+       has to fail over, set `--replication-ack` to `sync-quorum` (or
+       `sync-all`), and read the same known issue first.
      - A volume whose replicas answer with no profile, or with another one
        than blockmaster's `--launcher-replication-ack`, is not replaced by
        itself either: it waits and is shown as `ack_profile_mismatch`, and
@@ -442,7 +454,7 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_FILER` | `--chunk-filer` | empty | SeaweedFS filer gRPC address; required with `walstore-chunk` |
 | `SWB_CHUNK_PATH` | `--chunk-path` | `/swblock/chunks` | Filer directory, one directory per volume |
 | `SWB_CHUNK_COLLECTION`, `SWB_CHUNK_REPLICATION` | `--chunk-collection`, `--chunk-replication` | empty (filer default) | Placement of chunk needles |
-| `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m` |
+| `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m`. With the timer enabled, the first timer cut after a start becomes due within min(interval, 5 minutes) |
 | `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period on a stable per-volume grid, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
@@ -542,7 +554,7 @@ mini uses the commands of the sections below; the steps there remain the way to 
 
 **`sudo sw-block volume stop <volume> [--force] [--no-cut] [--timeout 2m]`**
 1. **Guests.** It refuses while a guest is connected (`/status/guests`: NVMe/TCP hosts and iSCSI sessions), unless `--force`. This protects a connected guest from I/O errors; it is not a completeness guarantee. A host that vanished (a killed VM, a partitioned host) still counts until its TCP connection closes: when you know nothing uses the volume, `--force` stops it. ublk and NVMe/RDMA guests are not counted.
-2. **Cut.** It takes a cut (walstore-chunk). When the cut fails or its outcome is unknown, it refuses and stops nothing: the local data is safe on this host, and the message gives the age of the object store's recovery point (from the holder's last cut; "age unknown (since restart)" after a restart). A cut that timed out keeps what it uploaded, so running the same command again continues from it. `--no-cut` stops without a cut. The time in the closing line is taken before the cut's request, so the cut covers every write before it.
+2. **Cut.** It takes a cut (walstore-chunk). When the cut fails or its outcome is unknown, it refuses and stops nothing: the local data is safe on this host, and the message gives the age of the object store's recovery point (from the holder's last cut; "age unknown (since restart)" after a restart). Running the same command again starts a fresh attempt, which can upload everything again after a failed cut; a cut whose outcome is unknown may settle without uploading again. A cut has no total time limit, only its progress window. `--no-cut` stops without a cut. The time in the closing line is taken before the cut's request, so the cut covers every write before it.
 3. **Release mode.** It reads the master's bindings and prints the selected mode. If this host has no live binding for the volume, it uses the v1.1.0 path: cut, unit stop, no revoke. With this host's binding, it revokes the running holder's own epoch and waits, bounded by one lease, for the recorded clean release. The ACK retains the binding for the next same-host epoch+1 start; no admin preparation is needed. Only the recorded ACK reads `released`, never the unit's exit status. A moved volume prints `not released`; an unreadable record/status, refused or unanswered revoke, or missing ACK prints `release not confirmed`; either way the unit stops and exits 1. A stopped unit's rerun only reads the record. A revoked bound line without an ACK is refused by start; unknown or elsewhere ownership never receives force advice.
 4. **Unit.** It runs `systemctl stop`. Only an `inactive` or `failed` unit is "nothing to stop". A unit in a transitional state (`activating`, `deactivating`, `reloading`) may still have a live holder, so the guest read and the cut stay; if the holder is down they refuse, and `--force --no-cut` stops the unit. It then disables the unit, including an already inactive unit, so stop persists across reboot. A direct restart of a cleanly released epoch is refused by the holder (exit 79). Use `volume start` with the same flags to obtain the clean epoch+1 grant before starting it again.
 
@@ -596,7 +608,7 @@ device; it only creates local backing files, a topology file and logs under
 [write test (scratch host only)](#write-test-scratch-host-only).
 
 Needs Linux, bash, `nvme-cli`, `ss` (iproute2), `lsblk`, `curl`, `sudo`, and
-the binaries from the [quick start's download](../README.md#quick-start-explained) in the current directory.
+the binaries from the [quick start's download](v1.1/README.md#quick-start-explained) in the current directory.
 Paste the blocks into one bash shell. A failed check returns an error instead
 of exiting your shell.
 
@@ -796,10 +808,10 @@ Perform a clean hand-over in this order:
    what happened, so a seal that runs out still answers within the timeout,
    aborted (nothing published, the volume serves again) or unknown.
    Busy admission refuses the operation. Do not proceed on any failure or
-   unknown outcome. A seal that runs out of time keeps the chunks it uploaded
-   and compared while the volume's process keeps running: rerun the same
-   command, and each rerun reuses the chunks already uploaded and compared,
-   so it advances. Seal a large volume by rerunning, never by a revoke with
+   unknown outcome. A fresh attempt after a failed seal can upload its tail
+   again; an unknown outcome may settle without uploading again. For a large
+   volume, cut first (`sw-block ops chunk cut`: no total time limit, only its
+   progress window), then seal the small tail. Never use a revoke with
    `--without-seal`, which abandons the writes not yet published.
    JSON remains on stdout; a successful command also prints
    `sealed HEAD generation: G` on its own stderr line, taken from the same
@@ -910,9 +922,13 @@ Space comes back in two steps. Neither is immediate.
 
 ### Cut retries and cleaning after a dirty start
 
-Automatic cuts and scheduled snapshots retry at the next scheduling opportunity
-when a failed attempt finished staging new chunks. An attempt with no new staging
-keeps the ordinary doubling backoff. The per-attempt deadline is unchanged; retry
+After a failed attempt that sent objects, automatic cuts and scheduled snapshots
+wait 10, then 20, 40 and 60 minutes, never longer than the cut interval (5 minutes when no interval is set);
+any cut that succeeds sets the wait back to 10 minutes.
+An automatic cut that found no room on the local disk waits as long. An attempt
+that sent nothing for another reason keeps the ordinary doubling backoff. A
+scheduled snapshot that fails again and again always keeps that backoff too, and
+the longer of the two waits counts: it can reach an hour. The per-attempt deadline is unchanged; retry
 progress is in-process, and a restart recovers objects by their content names.
 
 When the layer starts dirty, its first cleaning pass waits for the first cut
@@ -1104,8 +1120,16 @@ curl --fail -H 'Content-Type: application/json' \
   -d '{"volumeID":"v1"}' http://127.0.0.1:9181/chunk/schedule/now
 ```
 
-The reply is `{"volumeID":"v1","state":"queued"}`; it confirms scheduling, not
-snapshot completion. Check scheduled-snapshot status for its result. This runs
+The reply is HTTP 200 with `{"volumeID":"v1","state":"queued","message":"..."}`: it
+confirms that an attempt is queued and promises no snapshot. Read the snapshot
+list (or the scheduled-snapshot status) for the result: a scheduled snapshot is
+named by the second of its attempt, and the scheduler picks that time when it
+takes the queued attempt (possibly a second later than the request), so an
+attempt in the second of an existing scheduled snapshot is that snapshot's
+retry and makes nothing. A caller that needs every
+acknowledged write covered by the record does not get that from this request;
+for a named volume it gets it from a stop whose exit status is 0 (the final cut
+was confirmed) or from a detach whose answer carries the seal. This runs
 the existing scheduler's capture, admission, retry and retention steps. It does
 not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other

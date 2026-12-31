@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -91,6 +92,45 @@ func TestAppendWithConditionsReportsThemChecked(t *testing.T) {
 	}
 }
 
+// lookedUp returns entry as a lookup sends it, which reads it from the bytes that
+// a store keeps.
+func lookedUp(t *testing.T, entry *filer.Entry) *filer_pb.Entry {
+	t.Helper()
+	value, err := entry.EncodeAttributesAndChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := &filer.Entry{FullPath: entry.FullPath}
+	if err := read.DecodeAttributesAndChunks(value); err != nil {
+		t.Fatal(err)
+	}
+	return read.ToProtoEntry()
+}
+
+// The reply has the entry as a lookup would find it, and its log position: the
+// caller need not look it up.
+func TestAppendRepliesWithTheStoredEntry(t *testing.T) {
+	fs, store := newAppendConditionServer(t, false)
+	fs.filer.Signature = 41
+	before := store.entries[appendLockTestPath]
+	before.FileSize = before.Size()
+	size := before.FileSize + 10
+	resp, err := conditionalAppend(fs, true, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.FindEntry(context.Background(), appendLockTestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := lookedUp(t, stored); !proto.Equal(resp.GetEntry(), want) || want.Attributes.FileSize != size {
+		t.Fatalf("the reply has %v, a lookup finds %v, want %d bytes", resp.GetEntry(), want, size)
+	}
+	if resp.GetLogTsNs() == 0 || resp.GetLogSignature() != 41 {
+		t.Fatalf("the reply's log position is %d of filer %d, want one of filer 41", resp.GetLogTsNs(), resp.GetLogSignature())
+	}
+}
+
 // findFailStore fails every lookup of the appended path with an error that
 // carries FailedPrecondition, as a store or a layer below it might.
 type findFailStore struct{ *renameTestStore }
@@ -127,5 +167,25 @@ func TestFilerAdvertisesAppendConditions(t *testing.T) {
 	}
 	if !slices.Contains(resp.GetCapabilities(), filer_pb.CapabilityAppendConditions) {
 		t.Fatalf("capabilities %v lack %q", resp.GetCapabilities(), filer_pb.CapabilityAppendConditions)
+	}
+}
+
+// An append's event carries the caller's signatures, as the other mutations'
+// do, so the mount that made it knows it for its own.
+func TestAppendEventCarriesSignatures(t *testing.T) {
+	queue := &captureQueue{}
+	swapNotificationQueue(t, queue)
+	fs, _ := newAppendConditionServer(t, false)
+	if _, err := fs.AppendToEntry(context.Background(), &filer_pb.AppendToEntryRequest{
+		Directory:  "/data",
+		EntryName:  "app.log",
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}},
+		Signatures: []int32{42},
+	}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	events := queue.snapshot()
+	if len(events) != 1 || !slices.Contains(events[0].notification.GetSignatures(), 42) {
+		t.Fatalf("append events = %v, want one carrying signature 42", events)
 	}
 }

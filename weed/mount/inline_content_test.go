@@ -35,14 +35,21 @@ func openInlineFile(t *testing.T) (*WFS, uint64, *g6ConditionalPeer) {
 		CommitTsNs: 100,
 	}
 	peer := &g6ConditionalPeer{entry: proto.Clone(base).(*filer_pb.Entry), blobs: make(map[string][]byte)}
+	w, handle := openPeerFile(t, base, peer, peer)
+	return w, handle, peer
+}
 
+// openPeerFile opens /dir/file, stored as base, on a mount of server, which
+// keeps the file in peer.
+func openPeerFile(t *testing.T, base *filer_pb.Entry, peer *g6ConditionalPeer, server filer_pb.SeaweedFilerServer) (*WFS, uint64) {
+	t.Helper()
 	w := newInvalidateTestWFS(t)
 	w.option.CacheDirForWrite = t.TempDir()
 	w.option.DefaultPermissions = true
 	w.posixLocks = NewPosixLockTable()
 	w.option.ConcurrentWriters = 1
 	w.concurrentWriters = util.NewLimitedConcurrentExecutor(1)
-	startFakeFiler(t, w, peer)
+	startFakeFiler(t, w, server)
 	w.inodeToPath.Lookup("/dir", 1, true, false, 0, false)
 	w.inodeToPath.Lookup("/dir/file", 1, false, false, 42, true)
 	w.inodeToPath.MarkChildrenCached("/dir")
@@ -54,7 +61,7 @@ func openInlineFile(t *testing.T) (*WFS, uint64, *g6ConditionalPeer) {
 		t.Fatalf("open: %v", code)
 	}
 	g6AppendUploader(t, w.GetHandle(FileHandleId(out.Fh)), 100, peer)
-	return w, out.Fh, peer
+	return w, out.Fh
 }
 
 // storedInlineFile flushes the handle and returns the file as the filer has
@@ -93,6 +100,37 @@ func writeInlineFile(t *testing.T, w *WFS, handle, offset uint64, data string) {
 	n, code := w.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: offset, Size: uint32(len(data))}, []byte(data))
 	if code != fuse.OK || n != uint32(len(data)) {
 		t.Fatalf("write %q at %d: %d %v", data, offset, n, code)
+	}
+}
+
+// The kernel places an append at the end it knows, which is behind the file's when the
+// handle has taken another client's content since. One request of a long write follows
+// the other.
+func TestAppendBehindTheEndOfAnInlineFileGoesToTheEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+		cache uint32
+		want  string
+	}{
+		{"an append", syscall.O_WRONLY | syscall.O_APPEND, 0, "0123456789abcdefghijklmnop"},
+		{"a write", syscall.O_WRONLY, 0, "abcdefghijklmnop"},
+		{"a mapped page", syscall.O_RDWR | syscall.O_APPEND, fuse.WRITE_CACHE, "abcdefghijklmnop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, handle, peer := openInlineFile(t)
+			offset := uint64(0)
+			for _, data := range []string{"abcdefghijkl", "mnop"} {
+				in := &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: 42}, Fh: handle, Offset: offset, Size: uint32(len(data)), Flags: tc.flags, WriteFlags: tc.cache}
+				if n, code := w.Write(nil, in, []byte(data)); code != fuse.OK || n != in.Size {
+					t.Fatalf("write %q at %d: %d %v", data, offset, n, code)
+				}
+				offset += uint64(len(data))
+			}
+			if got := storedInlineFile(t, w, handle, peer); string(got) != tc.want {
+				t.Fatalf("stored %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

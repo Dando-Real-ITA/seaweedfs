@@ -12,8 +12,53 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
+
+type preconditionFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	updates atomic.Int32
+}
+
+func (f *preconditionFiler) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.updates.Add(1)
+	return nil, status.Error(codes.FailedPrecondition, "precondition failed: /vendor/InternalError.php")
+}
+
+func TestWithFilerClientStopsOnFailedPrecondition(t *testing.T) {
+	var addresses []pb.ServerAddress
+	var filers []*preconditionFiler
+	for i := 0; i < 2; i++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		server := pb.NewGrpcServer()
+		filer := &preconditionFiler{}
+		filer_pb.RegisterSeaweedFilerServer(server, filer)
+		go server.Serve(listener)
+		t.Cleanup(server.Stop)
+		addresses = append(addresses, pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port))
+		filers = append(filers, filer)
+	}
+	wfs := &WFS{option: &Option{
+		FilerAddresses: addresses,
+		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+	err := wfs.withFilerClient(context.Background(), false, time.Second, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{})
+		return err
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("error = %v, want FailedPrecondition", err)
+	}
+	if first, second := filers[0].updates.Load(), filers[1].updates.Load(); first != 1 || second != 0 {
+		t.Fatalf("updates = %d, %d; want 1, 0", first, second)
+	}
+}
 
 // readOnlyCreateFiler refuses every create as a write to a read-only path.
 type readOnlyCreateFiler struct {
@@ -191,5 +236,50 @@ func TestWithFilerClientKeepsTheLiveFilersNotFound(t *testing.T) {
 		if i := atomic.LoadInt32(&wfs.option.filerIndex); i != 1 {
 			t.Fatalf("start at %d: filerIndex = %d, want the live filer 1", startAt, i)
 		}
+	}
+}
+
+// refusingUpdateFiler answers every update with the status refusal.
+type refusingUpdateFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	refusal error
+	updates atomic.Int32
+}
+
+func (f *refusingUpdateFiler) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.updates.Add(1)
+	return nil, f.refusal
+}
+
+// An update that is refused because the entry has changed, or is gone, has its
+// answer from the live filer, whichever filer the walk starts at. A filer that
+// is down must not turn it into a retry, nor must the path in the message.
+func TestWithFilerClientKeepsTheLiveFilersRefusalOfAnUpdate(t *testing.T) {
+	for _, code := range []codes.Code{codes.FailedPrecondition, codes.NotFound} {
+		t.Run(code.String(), func(t *testing.T) {
+			filer := &refusingUpdateFiler{refusal: status.Error(code, "refused: /transport/f")}
+			live, down := listenFiler(t, filer), pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+			wfs := &WFS{option: &Option{
+				FilerAddresses: []pb.ServerAddress{down, live, down},
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			}}
+			for startAt := range int32(3) {
+				atomic.StoreInt32(&wfs.option.filerIndex, startAt)
+				before := filer.updates.Load()
+				err := wfs.withFilerClient(context.Background(), false, time.Second, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+					_, updateErr := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/transport", Entry: &filer_pb.Entry{Name: "f"}})
+					return updateErr
+				})
+				if status.Code(err) != code {
+					t.Fatalf("start at %d: withFilerClient error = %v, want %v", startAt, err, code)
+				}
+				if n := filer.updates.Load() - before; n != 1 {
+					t.Fatalf("start at %d: updates = %d, want 1", startAt, n)
+				}
+				if i := atomic.LoadInt32(&wfs.option.filerIndex); i != 1 {
+					t.Fatalf("start at %d: filerIndex = %d, want the live filer 1", startAt, i)
+				}
+			}
+		})
 	}
 }

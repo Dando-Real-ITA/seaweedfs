@@ -299,3 +299,96 @@ func TestRefusedEventIsHandledInTheApplyStepThatRefusedIt(t *testing.T) {
 		t.Errorf("kernel invalidations from the apply: %v, want /d/x and /e/x", got)
 	}
 }
+
+// tombstoneRefusingStore takes everything but the records of removed names.
+type tombstoneRefusingStore struct {
+	filer.VirtualFilerStore
+}
+
+func (s tombstoneRefusingStore) KvPut(ctx context.Context, key []byte, value []byte) error {
+	if len(value) > 8 && value[8] == entryVersionTombstone {
+		return errCacheDiskFull
+	}
+	return s.VirtualFilerStore.KvPut(ctx, key, value)
+}
+
+// The cache disk is full when a file whose create was never stored is to go. A
+// cached listing would go on naming the file, or call the name free although the
+// filer may have it: it goes, and the filer is asked.
+func TestDropUnstoredOnAFullDiskDropsTheListing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fill func(mc *MetaCache, store *fullDiskStore)
+		want []util.FullPath
+	}{
+		{"room", func(*MetaCache, *fullDiskStore) {}, nil},
+		{"no room to delete the entry", func(_ *MetaCache, store *fullDiskStore) { store.full.Store(true) }, []util.FullPath{"/dir"}},
+		{"no room for the record of its removal", func(mc *MetaCache, _ *fullDiskStore) {
+			mc.localStore = tombstoneRefusingStore{mc.localStore}
+		}, []util.FullPath{"/dir"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc, store, dropped, _ := newFullDiskMetaCache(t, "/dir")
+			defer mc.Shutdown()
+			created := &filer.Entry{FullPath: "/dir/f", Attr: filer.Attr{Mode: 0644, Inode: 7}}
+			if err := mc.InsertEntry(context.Background(), created, 0); err != nil {
+				t.Fatal(err)
+			}
+			tc.fill(mc, store)
+			if !mc.DropUnstored(context.Background(), "/dir/f", 7) {
+				t.Fatal("the entry of the create was not found")
+			}
+			if got := dropped(); !sameDirs(got, tc.want) {
+				t.Fatalf("dropped the listings %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Another client renames the directory of a file that no filer has yet. What the cache
+// has of the file goes along, and what it has of other files stays: one at the old name
+// since, and one that the renamed directory has by the name.
+func TestMoveUnstoredMovesThatFileOnly(t *testing.T) {
+	const from, to = util.FullPath("/dir.tmp/f"), util.FullPath("/dir/f")
+	for name, tc := range map[string]struct {
+		cached map[util.FullPath]uint64 // by path, the number of the file there
+		want   map[util.FullPath]uint64
+	}{
+		"the entry of its create":      {map[util.FullPath]uint64{from: 7}, map[util.FullPath]uint64{to: 7}},
+		"no entry":                     {nil, map[util.FullPath]uint64{to: 7}},
+		"a later file at the old name": {map[util.FullPath]uint64{from: 8}, map[util.FullPath]uint64{from: 8, to: 7}},
+		"another file at the new one":  {map[util.FullPath]uint64{from: 7, to: 9}, map[util.FullPath]uint64{to: 9}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mc, _, _, _ := newFullDiskMetaCache(t, "/dir.tmp", "/dir")
+			defer mc.Shutdown()
+			entry := func(path util.FullPath, inode uint64) *filer.Entry {
+				return &filer.Entry{FullPath: path, Attr: filer.Attr{Mode: 0644, Inode: inode}}
+			}
+			for path, inode := range tc.cached {
+				versionTsNs := int64(5)
+				if inode == 7 {
+					versionTsNs = 0
+				}
+				if err := mc.InsertEntry(context.Background(), entry(path, inode), versionTsNs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mc.MoveUnstored(context.Background(), from, entry(to, 7)); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []util.FullPath{from, to} {
+				var inode uint64
+				if found, _, err := mc.FindEntry(context.Background(), path); err == nil && found != nil {
+					inode = found.Attr.Inode
+				}
+				if inode != tc.want[path] {
+					t.Errorf("%s has the file %d, want %d", path, inode, tc.want[path])
+				}
+			}
+			if tc.want[to] == 7 && !mc.DropUnstored(context.Background(), to, 7) {
+				t.Error("it does not count as a file that no filer has")
+			}
+		})
+	}
+}

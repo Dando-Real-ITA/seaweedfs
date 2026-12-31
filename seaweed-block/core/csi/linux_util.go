@@ -1,14 +1,18 @@
 package csi
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -35,7 +39,7 @@ func NewDefaultNodeServerWithState(nodeID, iqnPrefix, nqnPrefix, stateDir string
 		NQNPrefix:     nqnPrefix,
 		StateDir:      stateDir,
 		ISCSIUtil:     &realISCSIUtil{},
-		NVMeUtil:      &realNVMeUtil{},
+		NVMeUtil:      &realNVMeUtil{nodeID: nodeID},
 		MountUtil:     &realMountUtil{},
 		Lookup:        lookup,
 		EventReporter: reporter,
@@ -376,7 +380,9 @@ func (r *realISCSIUtil) RescanDevice(ctx context.Context, iqn string) error {
 
 // realNVMeUtil reads the kernel's NVMe state under sysRoot ("/sys" when empty).
 // loadCore loads the nvme_core kernel module ("modprobe nvme_core" when nil).
+// nodeID is the CSI node ID that the node's NVMe host identity comes from.
 type realNVMeUtil struct {
+	nodeID   string
 	sysRoot  string
 	loadCore func(ctx context.Context) error
 }
@@ -397,7 +403,9 @@ func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport,
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "nvme", "connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn)
+	identity := nodeNVMeHostIdentity(r.nodeID)
+	cmd := exec.CommandContext(ctx, "nvme", "connect", "-t", string(transport), "-a", host, "-s", port, "-n", nqn,
+		"--hostnqn", identity.nqn, "--hostid", identity.id)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if nvmeConnectAlreadyConnected(string(out)) {
@@ -406,6 +414,26 @@ func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport,
 		return fmt.Errorf("nvme connect: %s: %w", string(out), err)
 	}
 	return nil
+}
+
+// nvmeHostIdentity is what a target tells hosts apart by. The kernel refuses one
+// NQN with two identifiers and one identifier with two NQNs, so the two always
+// go together.
+type nvmeHostIdentity struct {
+	nqn string
+	id  string
+}
+
+// nodeNVMeHostIdentity derives the identity from the node ID, so it is the
+// node's own and outlives the plugin. /etc/nvme of the image is no identity: it
+// is the same on every node.
+func nodeNVMeHostIdentity(nodeID string) nvmeHostIdentity {
+	sum := sha256.Sum256([]byte(DriverName + "/node/" + nodeID))
+	u := sum[:16]
+	u[6] = u[6]&0x0f | 0x80 // UUID version 8
+	u[8] = u[8]&0x3f | 0x80 // RFC 9562 variant
+	id := fmt.Sprintf("%x-%x-%x-%x-%x", u[:4], u[4:6], u[6:8], u[8:10], u[10:])
+	return nvmeHostIdentity{nqn: "nqn.2014-08.org.nvmexpress:uuid:" + id, id: id}
 }
 
 func nvmeConnectAlreadyConnected(out string) bool {
@@ -796,19 +824,23 @@ func nvmeNamespaceDevices(sysRoot, nqn string) ([]string, error) {
 
 type realMountUtil struct{}
 
-func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsType string) error {
+func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsType string, mkfsOptions, mountOptions []string) error {
 	formatted, err := r.isFormatted(ctx, device)
 	if err != nil {
 		return err
 	}
 	if !formatted {
-		cmd := exec.CommandContext(ctx, "mkfs."+fsType, device)
+		cmd := exec.CommandContext(ctx, "mkfs."+fsType, append(slices.Clone(mkfsOptions), device)...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("mkfs.%s: %s: %w", fsType, string(out), err)
 		}
 	}
-	cmd := exec.CommandContext(ctx, "mount", "-t", fsType, device, target)
+	args := []string{"-t", fsType}
+	if len(mountOptions) > 0 {
+		args = append(args, "-o", strings.Join(mountOptions, ","))
+	}
+	cmd := exec.CommandContext(ctx, "mount", append(args, device, target)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("mount: %s: %w", string(out), err)
@@ -851,13 +883,37 @@ func (r *realMountUtil) IsMounted(ctx context.Context, target string) (bool, err
 func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, error) {
 	cmd := exec.CommandContext(ctx, "blkid", "-p", device)
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 2 {
-			return false, nil
-		}
+	if err != nil && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2) {
 		return false, fmt.Errorf("blkid: %s: %w", string(out), err)
 	}
-	return strings.Contains(string(out), "TYPE="), nil
+	if err == nil && strings.Contains(string(out), "TYPE=") {
+		return true, nil
+	}
+	// blkid says the same of a device that it could not read.
+	if err := readsEmpty(device); err != nil {
+		return false, fmt.Errorf("blkid finds no filesystem on %s, but the device is not known to be empty and is not formatted: %w", device, err)
+	}
+	return false, nil
+}
+
+// readsEmpty reads the first 2 KiB of device: the boot sector, a partition
+// table and the superblock of ext2, ext3, ext4 and XFS are there. It returns
+// an error when they cannot be read or are not all zeros. An mkfs.ext4 that
+// was interrupted leaves them zero: it writes its superblock last.
+func readsEmpty(device string) error {
+	f, err := os.Open(device)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	head := make([]byte, 2048)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return fmt.Errorf("read its first 2 KiB: %w", err)
+	}
+	if !bytes.Equal(head, make([]byte, len(head))) {
+		return errors.New("its first 2 KiB hold data")
+	}
+	return nil
 }
 
 // mountedAt reports whether target is a mount point per the mountinfo file:

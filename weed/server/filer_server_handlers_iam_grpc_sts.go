@@ -289,7 +289,7 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 	if in.TrustPolicy == "" {
 		return nil, status.Error(codes.InvalidArgument, "role.trust_policy is required")
 	}
-	var trust policy.PolicyDocument
+	var trust policy.SubmittedPolicy
 	if err := json.Unmarshal([]byte(in.TrustPolicy), &trust); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "parse trust policy: %v", err)
 	}
@@ -301,7 +301,7 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 	role := &integration.RoleDefinition{
 		RoleName:           in.RoleName,
 		RoleArn:            in.RoleArn,
-		TrustPolicy:        &trust,
+		TrustPolicy:        &trust.PolicyDocument,
 		AttachedPolicies:   in.AttachedPolicies,
 		Description:        in.Description,
 		MaxSessionDuration: in.MaxSessionDuration,
@@ -326,6 +326,7 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 	// earlier role of the same name do not carry over. The store's atomic
 	// update decides which, against the role as it is when written: a Put
 	// racing a DeleteRole cannot write the deleted role back with its old ID.
+	var roleArn string
 	err = store.UpdateRole(ctx, "", in.RoleName, func(existing *integration.RoleDefinition) (*integration.RoleDefinition, error) {
 		next := *role
 		next.CreatedAt = time.Now().UTC()
@@ -335,13 +336,20 @@ func (s *IamGrpcServer) PutRole(ctx context.Context, req *iam_pb.PutRoleRequest)
 			if existing.RoleId != "" {
 				next.RoleId = existing.RoleId
 			}
+			// and, unless the request names another, its ARN
+			if in.RoleArn == "" && existing.RoleArn != "" {
+				next.RoleArn = existing.RoleArn
+			}
+			// and its inline policies, which a request has no field for
+			next.InlinePolicies = existing.InlinePolicies
 		}
+		roleArn = next.RoleArn
 		return &next, nil
 	})
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "store role: %v", err)
 	}
-	return &iam_pb.PutRoleResponse{RoleArn: role.RoleArn}, nil
+	return &iam_pb.PutRoleResponse{RoleArn: roleArn}, nil
 }
 
 func (s *IamGrpcServer) GetRole(ctx context.Context, req *iam_pb.GetRoleRequest) (*iam_pb.GetRoleResponse, error) {

@@ -371,6 +371,36 @@ func readEntryContent(ctx context.Context, client filer_pb.SeaweedFilerClient, e
 	return data, nil
 }
 
+// copyEntryContent writes a chunked file's bytes to out and returns how many.
+func copyEntryContent(ctx context.Context, out io.Writer, client filer_pb.SeaweedFilerClient, entry *filer_pb.Entry) (int64, error) {
+	initGlobalHTTPClientOnce.Do(util_http.InitGlobalHttpClient)
+	reader := filer.NewFileReader(singleFilerClient{client: client}, entry)
+	if closer, ok := reader.(io.Closer); ok {
+		defer closer.Close()
+	}
+	n, err := io.Copy(out, readerWithContext{ctx, reader})
+	if err != nil {
+		return n, err
+	}
+	if want := int64(filer.FileSize(entry)); n != want {
+		return n, fmt.Errorf("read %d bytes of %d", n, want)
+	}
+	return n, nil
+}
+
+// readerWithContext ends a long read once its context is done.
+type readerWithContext struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r readerWithContext) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
 // parquetSchemaByIcebergPath reads a file's parquet schema from its footer,
 // so the file's body is never fetched: a chunked file's ReadAt pulls only the
 // chunks the footer spans.
@@ -585,11 +615,11 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 		}, nil
 	}
 
-	digest, err := filer_pb.ReadFilerDigest(ctx, client)
+	conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 	if err != nil {
-		return nil, fmt.Errorf("read filer digest: %w", err)
+		return nil, fmt.Errorf("read filer configuration: %w", err)
 	}
-	if err := util.CheckDigest(digest); err != nil {
+	if err := util.CheckDigest(conf.Digest); err != nil {
 		return nil, fmt.Errorf("filer digest: %w", err)
 	}
 
@@ -597,7 +627,8 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 	result, err := operation.UploadReaderInChunks(ctx, util.NewBytesReader(content), &operation.ChunkedUploadOption{
 		ChunkSize:  filerFileChunkSize,
 		AssignFunc: assignFn,
-		Digest:     digest,
+		Digest:     conf.Digest,
+		Cipher:     conf.Cipher,
 	})
 	if err != nil {
 		// Chunks uploaded before the failure are orphaned: nothing references
@@ -617,6 +648,20 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 	return filer_pb.DoRemove(ctx, client, dir, fileName, true, false, true, false, nil)
 }
 
+// renameClaim is the claim a rename holds on the table it moves.
+const renameClaim = "rename"
+
+// requireUnclaimedRecord refuses a write to a record that a create, delete or
+// rename has claimed, unless the claim is except. The operation finishes, or
+// lifts its claim, only while the record is as it claimed it.
+func requireUnclaimedRecord(entry *filer_pb.Entry, except string) error {
+	claim, claimed := entry.Extended[s3tables.ExtendedKeyDeleting]
+	if !claimed || (except != "" && string(claim) == except) {
+		return nil
+	}
+	return fmt.Errorf("%w: table is claimed by a %s", s3tables.ErrConcurrentUpdate, claim)
+}
+
 // updateTableMetadataXattr updates the table entry's metadata xattr with
 // the new Iceberg metadata through the catalog's one mutation. The stored
 // metadataVersion must still be expectedVersion; a concurrent writer fails
@@ -624,16 +669,17 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 // newMetadataLocation is the absolute location of the new metadata file
 // (e.g. "s3://bucket/ns/table/metadata/v3.metadata.json"), matching the form
 // the S3 Tables catalog stores. A table entry carrying fence, when set, is
-// refused, and so is one gaining it before the update lands.
+// refused, and so is one gaining it before the update lands. One that an
+// operation has claimed is a conflict too.
 func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation, fence string) error {
-	return updateTableMetadataXattrWith(ctx, client, tableDir, expectedVersion, newFullMetadata, newMetadataLocation, commitOptions{fence: fence})
+	return updateTableMetadataXattrWith(ctx, client, tableDir, expectedVersion, "", newFullMetadata, newMetadataLocation, commitOptions{fence: fence})
 }
 
 // updateTableMetadataXattrWith is updateTableMetadataXattr fenced by
 // opts.fence, under the table lock opts.held, when set, also applying
 // opts.catalog to the entry in the same write. A held lock the filer no
 // longer honors fails it unretried.
-func updateTableMetadataXattrWith(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string, opts commitOptions) error {
+func updateTableMetadataXattrWith(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, expectedToken string, newFullMetadata []byte, newMetadataLocation string, opts commitOptions) error {
 	var mutateErr error
 	held := opts.held
 	fence := opts.fence
@@ -642,7 +688,10 @@ func updateTableMetadataXattrWith(ctx context.Context, client filer_pb.SeaweedFi
 			mutateErr = fmt.Errorf("table %s carries %s: %w", tableDir, fence, errTopicTableMarkedLeft)
 			return mutateErr
 		}
-		mutateErr = setTableMetadata(entry, expectedVersion, newFullMetadata, newMetadataLocation)
+		if err := requireUnclaimedRecord(entry, opts.pastClaim); err != nil {
+			return err
+		}
+		mutateErr = setTableMetadata(entry, expectedVersion, expectedToken, newFullMetadata, newMetadataLocation)
 		if mutateErr == nil && opts.catalog != nil {
 			mutateErr = opts.catalog(entry)
 		}
@@ -663,8 +712,10 @@ func updateTableMetadataXattrWith(ctx context.Context, client filer_pb.SeaweedFi
 	return fmt.Errorf("update table entry: %w: %w", errCommitOutcomeUnknown, err)
 }
 
-// setTableMetadata is updateTableMetadataXattr's change to the entry.
-func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
+// setTableMetadata is updateTableMetadataXattr's change to the entry. An
+// expectedToken, when set, must still be the record's version token: an
+// update can change the metadata without changing the version.
+func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, expectedToken string, newFullMetadata []byte, newMetadataLocation string) error {
 	existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
 	if !ok {
 		return fmt.Errorf("no metadata xattr on table entry")
@@ -686,6 +737,15 @@ func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, newFullMetadat
 	}
 	if storedVersion != expectedVersion {
 		return fmt.Errorf("%w: expected version %d, found %d", errMetadataVersionConflict, expectedVersion, storedVersion)
+	}
+	if expectedToken != "" {
+		var storedToken string
+		if raw, ok := internalMeta["versionToken"]; ok {
+			_ = json.Unmarshal(raw, &storedToken)
+		}
+		if storedToken != expectedToken {
+			return fmt.Errorf("%w: version token changed at version %d", errMetadataVersionConflict, storedVersion)
+		}
 	}
 
 	// Update the metadata.fullMetadata field

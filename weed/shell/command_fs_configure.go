@@ -2,7 +2,6 @@ package shell
 
 import (
 	"bytes"
-	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"google.golang.org/protobuf/proto"
 )
@@ -72,6 +72,7 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 	worm := fsConfigureCommand.Bool("worm", false, "write-once-read-many, written files are readonly; unset inherits from the parent path")
 	wormGracePeriod := fsConfigureCommand.Uint64("wormGracePeriod", 0, "grace period before worm is enforced, in seconds")
 	wormRetentionTime := fsConfigureCommand.Uint64("wormRetentionTime", 0, "retention time for a worm enforced file, in seconds")
+	filerCopies := fsConfigureCommand.Uint("filerCopies", 1, "answer a write once this many other filers have it, 0 for none, in buckets with an owner filer; unset inherits from the parent path")
 	maxFileNameLength := fsConfigureCommand.Uint("maxFileNameLength", 0, "file name length limits in bytes for compatibility with Unix-based systems")
 	dataCenter := fsConfigureCommand.String("dataCenter", "", "assign writes to this dataCenter")
 	rack := fsConfigureCommand.String("rack", "", "assign writes to this rack")
@@ -83,11 +84,7 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 		return err
 	}
 
-	fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
-	if err != nil {
-		return err
-	}
-
+	edit := func(fc *filer.FilerConf) {}
 	if *locationPrefix != "" {
 		infoAboutSimulationMode(writer, *apply, "-apply")
 		// A path rule cannot express "the collection with no name": an empty
@@ -112,12 +109,14 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 			WormRetentionTimeSeconds: *wormRetentionTime,
 		}
 
-		// fsync and worm are only carried when the flag is passed, so a rule that
+		// fsync, worm and filerCopies are only carried when the flag is passed, so a rule that
 		// says nothing about them keeps inheriting from the enclosing path
 		fsConfigureCommand.Visit(func(f *flag.Flag) {
 			switch f.Name {
 			case "fsync":
 				locConf.Fsync = proto.Bool(*fsync)
+			case "filerCopies":
+				locConf.FilerCopies = proto.Uint32(uint32(*filerCopies))
 			case "worm":
 				locConf.Worm = proto.Bool(*worm)
 			}
@@ -147,12 +146,16 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 			if !match {
 				return fmt.Errorf("ttl should be of the following format [1 to 255][unit] (e.g., 5m, 2h, 180d, 1w, 2y)")
 			}
+			if _, err := needle.ReadTTLSeconds(*ttl); err != nil {
+				return fmt.Errorf("ttl %s: %w", *ttl, err)
+			}
 		}
 
-		// save it
-		if *isDelete {
-			fc.DeleteLocationConf(*locationPrefix)
-		} else {
+		edit = func(fc *filer.FilerConf) {
+			if *isDelete {
+				fc.DeleteLocationConf(*locationPrefix)
+				return
+			}
 			fc.AddLocationConf(locConf)
 			// AddLocationConf merges this boolean field with OR, which can never
 			// turn it off; let an explicitly passed false win, e.g. -readOnly=false
@@ -170,20 +173,27 @@ func (c *commandFsConfigure) Do(args []string, commandEnv *CommandEnv, writer io
 	}
 
 	var buf2 bytes.Buffer
-	fc.ToText(&buf2)
+	update := func(fc *filer.FilerConf) error {
+		edit(fc)
+		buf2.Reset()
+		return fc.ToText(&buf2)
+	}
+	if *apply {
+		if err = updateFilerConf(commandEnv, update); err != nil {
+			return err
+		}
+	} else {
+		fc, err := filer.ReadFilerConf(commandEnv.FilerAddress(), commandEnv.option.GrpcDialOption, commandEnv.MasterClient, commandEnv.option.FilerTokenSource)
+		if err != nil {
+			return err
+		}
+		if err = update(fc); err != nil {
+			return err
+		}
+	}
 
 	fmt.Fprint(writer, buf2.String())
 	fmt.Fprintln(writer)
-
-	if *apply {
-
-		if err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			return filer.SaveInsideFiler(context.Background(), client, filer.DirectoryEtcSeaweedFS, filer.FilerConfName, buf2.Bytes())
-		}); err != nil && err != filer_pb.ErrNotFound {
-			return err
-		}
-
-	}
 
 	return nil
 

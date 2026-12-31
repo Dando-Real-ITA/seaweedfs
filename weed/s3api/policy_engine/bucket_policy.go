@@ -45,13 +45,14 @@ func ValidateBucketPolicy(policyDoc *PolicyDocument, bucket string) error {
 
 		// Validate actions are S3 actions
 		for _, action := range statement.Action.Strings() {
-			if !strings.HasPrefix(action, "s3:") {
+			if action != "*" && !strings.HasPrefix(action, "s3:") {
 				return fmt.Errorf("statement %d: bucket policies only support S3 actions, got %s", i, action)
 			}
 		}
 
 		for operator := range statement.Condition {
-			if _, err := GetConditionEvaluator(operator); err != nil {
+			base, _ := CutIfExists(operator)
+			if _, err := GetConditionEvaluator(base); err != nil {
 				return fmt.Errorf("statement %d: unsupported condition operator %q: %v", i, operator, err)
 			}
 		}

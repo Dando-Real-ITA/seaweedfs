@@ -99,7 +99,32 @@ func clauseSatisfied(c *filer_pb.WriteCondition_Clause, current *filer.Entry) bo
 		filer_pb.BeforeEntrySerialization(expected.Chunks)
 		actual := proto.Clone(current.ToProtoEntry()).(*filer_pb.Entry)
 		filer_pb.BeforeEntrySerialization(actual.Chunks)
-		return proto.Equal(filer.FromPbEntry("", actual).ToProtoEntry(), filer.FromPbEntry("", expected).ToProtoEntry())
+		// A filer or a client from before commit stamps hands an entry on
+		// without its stamp: the rest of the entry decides then.
+		if expected.CommitTsNs == 0 {
+			actual.CommitTsNs = 0
+		}
+		// Nor does indexing a file change it, but for its stamp.
+		if a, b := actual.GetAttributes(), expected.GetAttributes(); a.GetIndexed() != b.GetIndexed() || a.GetIndexedFromRoot() != b.GetIndexedFromRoot() {
+			actual.CommitTsNs, expected.CommitTsNs = 0, 0
+		}
+		// Either form of no ctime, read from any filer, is the mtime.
+		actual, expected = filer.FromPbEntry("", actual).ToProtoEntry(), filer.FromPbEntry("", expected).ToProtoEntry()
+		for _, attr := range []*filer_pb.FuseAttributes{actual.Attributes, expected.Attributes} {
+			if attr != nil {
+				attr.Ctime, attr.CtimeNs = filer.CtimeOf(attr)
+				attr.Indexed, attr.IndexedFromRoot = false, false
+			}
+		}
+		return proto.Equal(actual, expected)
+	case filer_pb.WriteCondition_IF_INODE:
+		return exists && current.Attr.Inode == c.Inode
+	case filer_pb.WriteCondition_IF_EXTENDED_EXISTS, filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS:
+		hasKey := false
+		if exists {
+			_, hasKey = current.Extended[c.ExtKey]
+		}
+		return hasKey == (c.Kind == filer_pb.WriteCondition_IF_EXTENDED_EXISTS)
 	default:
 		// An unrecognized clause kind (e.g. from a newer client) must not be
 		// treated as satisfied, which would silently bypass the guard. Fail

@@ -131,8 +131,12 @@ func (c *commandFsPitrApply) Do(args []string, commandEnv *CommandEnv, writer io
 	if err != nil {
 		return err
 	}
+	checkNoWholeBucketDelete := newPitrBucketDeleteCheck(bucketsRoot, func(sourcePath string) error {
+		return recoveryCheckNoWholeBucketDelete(ctx, commandEnv, bucketsRoot, sourcePath,
+			at.UnixNano(), effectiveThrough.UnixNano(), *maxEvents)
+	})
 	if err := validatePitrDestination(ctx, commandEnv, bucketsRoot, *destination, plan.Scope, resolved,
-		at.UnixNano(), effectiveThrough.UnixNano(), *maxEvents); err != nil {
+		checkNoWholeBucketDelete); err != nil {
 		return err
 	}
 	ops := newRecoveryRestoreOps(commandEnv)
@@ -173,8 +177,7 @@ func (c *commandFsPitrApply) Do(args []string, commandEnv *CommandEnv, writer io
 			if err := recoveryCheckBucketEligible(ctx, commandEnv, bucketsRoot, item.destination, "destination"); err != nil {
 				return err
 			}
-			if err := recoveryCheckNoWholeBucketDelete(ctx, commandEnv, bucketsRoot, item.sourcePath,
-				at.UnixNano(), effectiveThrough.UnixNano(), *maxEvents); err != nil {
+			if err := checkNoWholeBucketDelete(item.sourcePath); err != nil {
 				return err
 			}
 			return recoveryCheckNoTtl(commandEnv, util.FullPath(item.destination))
@@ -415,8 +418,30 @@ func pitrDestinationPath(scope, source, destination string) string {
 	return path.Join(destination, relative)
 }
 
+// newPitrBucketDeleteCheck runs check at most once per bucket while it
+// passes. Apply checks a fixed history range behind the snapshot watermark, so
+// a bucket that passed passes for every path in it; a failure is not kept, so
+// a transient history read is retried by the next path.
+func newPitrBucketDeleteCheck(bucketsRoot string, check func(sourcePath string) error) func(sourcePath string) error {
+	passed := make(map[string]bool)
+	return func(sourcePath string) error {
+		bucket, ok := recoveryBucketName(sourcePath, bucketsRoot)
+		if !ok {
+			return nil
+		}
+		if passed[bucket] {
+			return nil
+		}
+		if err := check(sourcePath); err != nil {
+			return err
+		}
+		passed[bucket] = true
+		return nil
+	}
+}
+
 func validatePitrDestination(ctx context.Context, commandEnv *CommandEnv, bucketsRoot, destination, scope string,
-	paths []pitrResolvedPath, sinceNs, untilNs int64, maxEvents int) error {
+	paths []pitrResolvedPath, checkNoWholeBucketDelete func(sourcePath string) error) error {
 	if err := recoveryCheckBucketEligible(ctx, commandEnv, bucketsRoot, destination, "destination"); err != nil {
 		return err
 	}
@@ -453,8 +478,7 @@ func validatePitrDestination(ctx context.Context, commandEnv *CommandEnv, bucket
 		if err := recoveryCheckNoTtl(commandEnv, util.FullPath(item.destination)); err != nil {
 			return err
 		}
-		if err := recoveryCheckNoWholeBucketDelete(ctx, commandEnv, bucketsRoot, item.sourcePath,
-			sinceNs, untilNs, maxEvents); err != nil {
+		if err := checkNoWholeBucketDelete(item.sourcePath); err != nil {
 			return err
 		}
 	}

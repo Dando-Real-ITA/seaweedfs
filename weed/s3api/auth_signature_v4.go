@@ -26,6 +26,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -36,6 +37,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	weed_iam "github.com/seaweedfs/seaweedfs/weed/iam"
@@ -191,6 +194,9 @@ func parseSignV4(v4Auth string) (sv signValues, aec s3err.ErrorCode) {
 	var err s3err.ErrorCode
 	// Save credential values.
 	signV4Values.Credential, err = parseCredentialHeader(authFields[0])
+	if err == s3err.ErrMalformedCredentialDate {
+		err = s3err.ErrAuthorizationHeaderMalformedCredentialDate
+	}
 	if err != s3err.ErrNone {
 		return sv, err
 	}
@@ -413,11 +419,23 @@ hostCandidates:
 		if found {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
-		if signedBucket, ok := bucketFromVirtualHost(matchedHost, iam.domain); ok {
+		signedBucket, signedByVirtualHost := bucketFromVirtualHost(matchedHost, iam.domain)
+		hostBucket, routedByHost := bucketFromVirtualHost(r.Host, iam.domain)
+		if !signedByVirtualHost && routedByHost {
+			if h, port, err := net.SplitHostPort(r.Host); err == nil && matchedHost == h && (port == "80" || port == "443") {
+				signedBucket = hostBucket
+			}
+		}
+		if signedByVirtualHost || routedByHost {
 			if routedBucket, _ := s3_constants.GetBucketAndObject(r); routedBucket != "" && routedBucket != signedBucket {
 				glog.V(2).Infof("reject %s %s: signed host %q implies bucket %q but routed to %q",
 					r.Method, r.URL.Path, matchedHost, signedBucket, routedBucket)
 				return nil, nil, "", nil, s3err.ErrAccessDenied
+			}
+		}
+		if authInfo.IsPresigned {
+			if errCode = applyPresignedQueryHeaders(r); errCode != s3err.ErrNone {
+				return nil, nil, "", nil, errCode
 			}
 		}
 		return identity, cred, calculatedSignature, authInfo, s3err.ErrNone
@@ -540,6 +558,10 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	}
 	// Token attributes reach the request context; only the bearer path asserts trusted issuers.
 	delete(claims, "seaweed:oidc-issuers")
+	delete(claims, s3_constants.SessionOwnersClaim)
+	if integration, ok := iam.iamIntegration.(*S3IAMIntegration); ok {
+		claims[s3_constants.SessionOwnersClaim] = integration.stsService.SessionOwners(sessionInfo)
+	}
 	// The session's user is the one it was issued to, never a claim the
 	// identity provider forwarded.
 	if sessionInfo.ExternalUserId != "" {
@@ -644,6 +666,17 @@ func extractV4AuthInfo(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
 	return extractV4AuthInfoFromHeader(r)
 }
 
+const maxClockSkew = 15 * time.Minute
+
+// checkClockSkew refuses a request signed more than 15 minutes away from the
+// server's time, so that a captured one cannot be replayed later.
+func checkClockSkew(signedAt time.Time) s3err.ErrorCode {
+	if skew := time.Since(signedAt); skew > maxClockSkew || skew < -maxClockSkew {
+		return s3err.ErrRequestTimeTooSkewed
+	}
+	return s3err.ErrNone
+}
+
 func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
 	authHeader := r.Header.Get("Authorization")
 	signV4Values, errCode := parseSignV4(authHeader)
@@ -670,11 +703,8 @@ func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode)
 		t = parsed.UTC()
 	}
 
-	// Validate clock skew: requests cannot be older than 15 minutes from server time to prevent replay attacks
-	const maxSkew = 15 * time.Minute
-	now := time.Now().UTC()
-	if now.Sub(t) > maxSkew || t.Sub(now) > maxSkew {
-		return nil, s3err.ErrRequestTimeTooSkewed
+	if errCode := checkClockSkew(t); errCode != s3err.ErrNone {
+		return nil, errCode
 	}
 
 	hashedPayload := getContentSha256Cksum(r)
@@ -795,6 +825,11 @@ func checkPresignedRequestExpiry(r *http.Request, t time.Time) s3err.ErrorCode {
 	}
 	if expires > 604800 {
 		return s3err.ErrMaximumExpires
+	}
+	// Dated ahead, a URL would be good for longer than that: from now on until
+	// seven days after its date.
+	if time.Until(t) > maxClockSkew {
+		return s3err.ErrRequestNotReadyYet
 	}
 
 	expirationTime := t.Add(time.Duration(expires) * time.Second)
@@ -1012,20 +1047,101 @@ var presignedUnsignedSSECHeaders = map[string]struct{}{
 	strings.ToLower(s3_constants.AmzCopySourceServerSideEncryptionCustomerKeyMD5): {},
 }
 
-// verifySignedHeadersCoverage checks x-amz-* headers and the vector search
-// mode header against SignedHeaders. AWS SigV4 requires every x-amz-* header
-// present in the request to be covered by the signature; without this check a
-// presigned-URL holder can add unsigned headers (ACL, tagging, storage class,
-// user metadata, encryption options, object lock) that the server still
-// persists to object metadata.
+// presignedQueryHeaderNames are the headers, besides x-amz-meta-*, that a
+// presigner may put in the signed query string instead. ACL and grant values
+// are not listed: preparePutObjectACL reads them from the query itself.
+var presignedQueryHeaderNames = map[string]bool{
+	s3_constants.AmzObjectTagging:                        true,
+	s3_constants.AmzStorageClass:                         true,
+	"X-Amz-Website-Redirect-Location":                    true,
+	s3_constants.AmzServerSideEncryption:                 true,
+	s3_constants.AmzServerSideEncryptionAwsKmsKeyId:      true,
+	s3_constants.AmzServerSideEncryptionContext:          true,
+	s3_constants.AmzServerSideEncryptionBucketKeyEnabled: true,
+	s3_constants.AmzObjectLockMode:                       true,
+	s3_constants.AmzObjectLockRetainUntilDate:            true,
+	s3_constants.AmzObjectLockLegalHold:                  true,
+}
+
+// presignedQueryHeaders returns the request headers carried by a presigned
+// URL's query string.
+func presignedQueryHeaders(r *http.Request) http.Header {
+	headers := make(http.Header)
+	for key, values := range parseRequestQuery(r) {
+		name := http.CanonicalHeaderKey(key)
+		if presignedQueryHeaderNames[name] || hasPrefixFold(name, s3_constants.AmzUserMetaPrefix) {
+			headers[name] = append(headers[name], values...)
+		}
+	}
+	// The signature covers the values in sorted order only.
+	for _, values := range headers {
+		slices.Sort(values)
+	}
+	return headers
+}
+
+// takesPresignedQueryHeaders reports whether the request is a PutObject,
+// CopyObject or CreateMultipartUpload. A part upload or completion uses the
+// settings of its upload, and subresource, STS or bucket requests store none.
+func takesPresignedQueryHeaders(r *http.Request) bool {
+	query := r.URL.Query()
+	if _, object := s3_constants.GetBucketAndObject(r); object == "" || query.Has("uploadId") {
+		return false
+	}
+	switch r.Method {
+	case http.MethodPost:
+		return query.Has("uploads")
+	case http.MethodPut:
+		for _, subresource := range []string{"tagging", "renameObject", "acl", "retention", "legal-hold"} {
+			if query.Has(subresource) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// applyPresignedQueryHeaders adds a verified presigned upload's query headers
+// to the request, so policies and handlers see them as if sent as headers. A
+// header the client sent wins.
+func applyPresignedQueryHeaders(r *http.Request) s3err.ErrorCode {
+	if !takesPresignedQueryHeaders(r) {
+		return s3err.ErrNone
+	}
+	headers := presignedQueryHeaders(r)
+	for name := range headers {
+		if _, sent := r.Header[name]; sent {
+			delete(headers, name)
+		} else if !httpguts.ValidHeaderFieldName(name) {
+			return s3err.ErrInvalidRequest
+		}
+	}
+	if !validHeaderValues(headers) {
+		return s3err.ErrInvalidRequest
+	}
+	maps.Copy(r.Header, headers)
+	return s3err.ErrNone
+}
+
+// verifySignedHeadersCoverage checks x-amz-* headers, the vector search mode
+// header and the one that has an archive unpacked against SignedHeaders. AWS SigV4
+// requires every x-amz-* header present in the request to be covered by the
+// signature; without this check a presigned-URL holder can add unsigned headers
+// (ACL, tagging, storage class, user metadata, encryption options, object lock)
+// that the server still persists to object metadata.
 func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPresigned bool) s3err.ErrorCode {
 	signedSet := make(map[string]struct{}, len(signedHeaders))
 	for _, h := range signedHeaders {
 		signedSet[strings.ToLower(h)] = struct{}{}
 	}
+	var queryHeaders http.Header
+	if isPresigned && takesPresignedQueryHeaders(r) {
+		queryHeaders = presignedQueryHeaders(r)
+	}
 	for name := range r.Header {
 		lower := strings.ToLower(name)
-		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode {
+		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode && !strings.EqualFold(name, s3_constants.SeaweedFSExtract) {
 			continue
 		}
 		if _, ok := signedSet[lower]; ok {
@@ -1035,6 +1151,10 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 			continue
 		}
 		if isPresigned {
+			// A header repeating a signed query value adds nothing.
+			if values, ok := queryHeaders[name]; ok && slices.Equal(values, slices.Sorted(slices.Values(r.Header[name]))) {
+				continue
+			}
 			if _, exempt := presignedSigV4ProtocolHeaders[lower]; exempt {
 				continue
 			}

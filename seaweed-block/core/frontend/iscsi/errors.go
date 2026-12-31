@@ -37,6 +37,10 @@ const (
 	ASCNotReady           uint8 = 0x04
 	ASCNotReadyManualIntv uint8 = 0x03
 	ASCQTargetPortStandby uint8 = 0x0B
+
+	ASCQTargetPortUnavailable uint8 = 0x0C
+	ASCQAccessStateTransition uint8 = 0x0A
+
 	// ASCWriteError — T3b: SYNC_CACHE backend-sync failure maps
 	// here per SPC-5 §D.2.14 ("WRITE ERROR" 0x0C/00).
 	ASCWriteError uint8 = 0x0C
@@ -49,6 +53,9 @@ const (
 	// ASCSavingParamsNotSupported answers a MODE SENSE for saved
 	// values: no mode page is saved (SPC-5 Annex F, 0x39/00).
 	ASCSavingParamsNotSupported uint8 = 0x39
+	// ASCLUNNotSupported answers a command for a LUN the target does not
+	// have (SPC-5 Annex F, 0x25/00).
+	ASCLUNNotSupported uint8 = 0x25
 
 	// Stale primary: 0x04 / 0x0A = "LOGICAL UNIT NOT READY,
 	// ASYMMETRIC ACCESS STATE TRANSITION" (SPC-5 Annex F). This

@@ -6,6 +6,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestFindMountedRemoteMapping(t *testing.T) {
@@ -45,4 +46,41 @@ func TestFindMountedRemoteMapping(t *testing.T) {
 			assert.Equal(t, tt.wantName, loc.Name)
 		})
 	}
+}
+
+// A folder mounted over itself, to change a setting, has the time of its first
+// mount. Mounted to another place it is a new mount.
+func TestMountingAgainKeepsTheTimeOfTheMount(t *testing.T) {
+	var content []byte
+	for _, tc := range []struct {
+		location *remote_pb.RemoteStorageLocation
+		want     int64
+	}{
+		{&remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/", MountedAtNs: 5}, 5},
+		{&remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/", MountedAtNs: 9, ListingCacheTtlSeconds: 60}, 5},
+		{&remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/sub", MountedAtNs: 12}, 12},
+	} {
+		var err error
+		if content, err = addRemoteStorageMapping(content, "/buckets/b", tc.location); err != nil {
+			t.Fatal(err)
+		}
+		mappings, err := UnmarshalRemoteStorageMappings(content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := mappings.Mappings["/buckets/b"]; got.MountedAtNs != tc.want || got.Path != tc.location.Path || got.ListingCacheTtlSeconds != tc.location.ListingCacheTtlSeconds {
+			t.Errorf("mount table has %v, want mounted at %d", got, tc.want)
+		}
+	}
+}
+
+func TestAddMappingToATableWithoutMounts(t *testing.T) {
+	table, err := proto.Marshal(&remote_pb.RemoteStorageMapping{PrimaryBucketStorageName: "cloud"})
+	require.NoError(t, err)
+	content, err := addRemoteStorageMapping(table, "/buckets/b", &remote_pb.RemoteStorageLocation{Name: "cloud", Bucket: "b", Path: "/"})
+	require.NoError(t, err)
+	mappings, err := UnmarshalRemoteStorageMappings(content)
+	require.NoError(t, err)
+	assert.Equal(t, "cloud", mappings.PrimaryBucketStorageName)
+	assert.Contains(t, mappings.Mappings, "/buckets/b")
 }

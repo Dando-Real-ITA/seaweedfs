@@ -26,7 +26,7 @@ const recursiveListWindow = 1024
 const recursiveListRetry = time.Minute
 
 // errRecursiveListFallback ends a recursive listing that met something only
-// the directory walk renders, such as a .versions folder.
+// the directory walk renders, such as the versions of a key.
 var errRecursiveListFallback = errors.New("listing needs the directory walk")
 
 // listRecursiveFromStore answers a listing without a delimiter from one path
@@ -89,7 +89,7 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 	for !page.done() {
 		listCtx, cancel := context.WithCancel(ctx)
 		stream, listErr := client.ListEntriesRecursive(listCtx, &filer_pb.ListEntriesRecursiveRequest{
-			Directory: bucketDir, Prefix: prefix, StartFrom: startFrom, Limit: recursiveListWindow,
+			Directory: bucketDir, Prefix: prefix, StartFrom: startFrom, Limit: recursiveListWindow, ChunksAsEtag: true,
 		})
 		received, inUploads := 0, false
 		for listErr == nil && !page.done() {
@@ -191,9 +191,6 @@ func (p *recursiveListPage) add(dir string, entry *filer_pb.Entry) error {
 		if part == s3_constants.MultipartUploadsFolder {
 			return nil
 		}
-		if strings.HasSuffix(part, s3_constants.VersionsFolder) {
-			return errRecursiveListFallback
-		}
 	}
 	if !entry.IsDirectory {
 		p.append(key, dir, entry, false)
@@ -201,7 +198,7 @@ func (p *recursiveListPage) add(dir string, entry *filer_pb.Entry) error {
 	}
 	switch {
 	case entry.Name == s3_constants.MultipartUploadsFolder:
-	case strings.HasSuffix(entry.Name, s3_constants.VersionsFolder):
+	case isHistoryFolder(entry, true):
 		return errRecursiveListFallback
 	case entry.IsPrefixObject():
 		p.append(key, dir, entry, false)

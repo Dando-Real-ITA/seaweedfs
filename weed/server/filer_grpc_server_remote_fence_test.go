@@ -240,10 +240,12 @@ type remoteCacheVolumeFailing struct {
 func (v *remoteCacheVolumeFailing) FetchAndWriteNeedle(_ context.Context, req *volume_server_pb.FetchAndWriteNeedleRequest) (*volume_server_pb.FetchAndWriteNeedleResponse, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.sent = append(v.sent, fmt.Sprintf("%d,%x%08x", req.VolumeId, req.NeedleId, req.Cookie))
+	fileId := fmt.Sprintf("%d,%x%08x", req.VolumeId, req.NeedleId, req.Cookie)
 	if req.Offset == v.failOffset {
+		v.sent = append(v.sent, "?"+fileId) // the mark for a delete that checks the cookie
 		return nil, errors.New("write needle: no space left on device")
 	}
+	v.sent = append(v.sent, fileId)
 	v.stored[req.VolumeId] = struct{}{}
 	return &volume_server_pb.FetchAndWriteNeedleResponse{ETag: "etag"}, nil
 }
@@ -255,11 +257,14 @@ func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
 	const chunkSize = 5 * 1024 * 1024
 	for _, tc := range []struct {
 		name       string
+		object     string
 		remoteSize int64
 		chunks     int
 	}{
-		{name: "only chunk", remoteSize: 10, chunks: 1},
-		{name: "one of three chunks", remoteSize: 3 * chunkSize, chunks: 3},
+		{name: "only chunk", object: "obj.bin", remoteSize: 10, chunks: 1},
+		{name: "one of three chunks", object: "obj.bin", remoteSize: 3 * chunkSize, chunks: 3},
+		// the volume server's error is not the object's name
+		{name: "object named like a taken file id", object: "cookie mismatch.bin", remoteSize: 10, chunks: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, store, _ := newRemoteMountTestServer(t)
@@ -268,12 +273,12 @@ func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
 			volume := &remoteCacheVolumeFailing{stored: map[uint32]struct{}{}}
 			startRemoteCacheCluster(t, fs, volume)
 
-			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+			obj := remoteOnlyFileEntry("/buckets/b/" + tc.object)
 			obj.Remote.RemoteSize = tc.remoteSize
 			store.entries[string(obj.FullPath)] = obj
 
 			_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
-				Directory: "/buckets/b", Name: "obj.bin",
+				Directory: "/buckets/b", Name: tc.object,
 			})
 			require.ErrorContains(t, err, "no space left")
 			require.Len(t, volume.sent, tc.chunks)

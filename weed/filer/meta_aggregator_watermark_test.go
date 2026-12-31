@@ -1,8 +1,14 @@
 package filer
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -15,9 +21,14 @@ func newTestAggregator() *MetaAggregator {
 		peerFlushWatermarks: make(map[pb.ServerAddress]int64),
 		peerRemovedAtNs:     make(map[pb.ServerAddress]int64),
 		peerResumeTsNs:      make(map[pb.ServerAddress]int64),
+		peerReplayedTsNs:    make(map[pb.ServerAddress]int64),
+		peerEnded:           make(map[pb.ServerAddress]chan struct{}),
+		superseded:          make(map[pb.ServerAddress]supersededEvents),
 
 		peerUnreachableSinceNs: make(map[pb.ServerAddress]int64),
 		peerSharesStore:        make(map[pb.ServerAddress]bool),
+		leftSharedStore:        make(map[pb.ServerAddress]int64),
+		peerCapabilities:       make(map[pb.ServerAddress][]string),
 	}
 	ma.peerSubscribeLoop = ma.loopSubscribeToOneFiler
 	return ma
@@ -132,6 +143,83 @@ func TestPeerWatermarkRemovalGrace(t *testing.T) {
 	}
 	if _, found := ma.peerFlushWatermarks[b]; found {
 		t.Fatalf("dropped peer resurrected in flush watermark set")
+	}
+}
+
+// Filers before 4.12 register as host:port, later ones as host:port.grpcPort,
+// so one that is upgraded, or rolled back, leaves and joins as two addresses.
+// It is one peer: it resumes where its former subscription ended, and its former
+// address does not pin the low-watermarks until the grace ends.
+func TestPeerBackUnderOtherFormOfItsAddress(t *testing.T) {
+	self, host := pb.ServerAddress("filer-a:8888.18888"), pb.ServerAddress("filer-b:8888")
+	for name, forms := range map[string][2]pb.ServerAddress{
+		"upgraded":    {host, host + ".18888"},
+		"rolled back": {host + ".18888", host},
+	} {
+		for _, joinsFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, joins first: %v", name, joinsFirst), func(t *testing.T) {
+				former, peer := forms[0], forms[1]
+				ma := newTestAggregator()
+				ma.self = self
+				starts := make(chan int64, 3)
+				ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, startFrom time.Time, _ chan struct{}) {
+					starts <- startFrom.UnixNano()
+				}
+				update := func(address pb.ServerAddress, isAdd bool) {
+					ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(address), IsAdd: isAdd}, time.Now())
+				}
+				update(self, true)
+				update(former, true)
+				<-starts
+				<-starts
+				for _, peer := range []pb.ServerAddress{self, former} {
+					ma.advancePeerWatermark(peer, 50)
+					ma.advancePeerFlushWatermark(peer, 50)
+				}
+
+				if joinsFirst {
+					update(peer, true)
+					update(former, false)
+				} else {
+					update(former, false)
+					update(peer, true)
+				}
+				if got := <-starts; got != 50 {
+					t.Errorf("resumes at %d, want 50 where its former subscription ended", got)
+				}
+				if ma.PeersCaughtUpTo([]pb.ServerAddress{former}, 100) {
+					t.Error("who waits for its former address does not wait for it any more")
+				}
+				if low, flushLow := ma.PeerLowWatermarkTsNs(), ma.PeerLowFlushWatermarkTsNs(); low != 0 || flushLow != 0 {
+					t.Errorf("low watermarks %d and %d, want 0: the new address claims what its former one delivered before its own stream does", low, flushLow)
+				}
+				for _, peer := range []pb.ServerAddress{self, peer} {
+					ma.advancePeerWatermark(peer, 100)
+					ma.advancePeerFlushWatermark(peer, 100)
+				}
+				if !ma.PeerDeliveredThrough(former, 100) {
+					t.Error("who waits for its former address does not see what it delivered")
+				}
+				if low, flushLow := ma.PeerLowWatermarkTsNs(), ma.PeerLowFlushWatermarkTsNs(); low != 100 || flushLow != 100 {
+					t.Errorf("low watermarks %d and %d, want 100: its former address still counts", low, flushLow)
+				}
+				if len(ma.peerRemovedAtNs) != 0 {
+					t.Errorf("still counted as removed: %v", ma.peerRemovedAtNs)
+				}
+			})
+		}
+	}
+
+	// a filer of its own on the same host does not take the place of one that left
+	ma := newTestAggregator()
+	other := host + ".28888"
+	ma.initPeerWatermark(host)
+	ma.advancePeerWatermark(host, 50)
+	ma.markPeerWatermarkRemoved(host)
+	ma.initPeerWatermark(other)
+	ma.advancePeerWatermark(other, 100)
+	if got := ma.PeerLowWatermarkTsNs(); got != 50 {
+		t.Errorf("low watermark %d, want 50: another filer took the place of the removed one", got)
 	}
 }
 
@@ -345,6 +433,39 @@ func TestLongUnreachablePeerIsReportedOnce(t *testing.T) {
 	}
 }
 
+// A peer that does not answer may be an older version once it does.
+func TestUnreachablePeerKeepsNoCapabilities(t *testing.T) {
+	ma := newTestAggregator()
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	peer := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+	ma.TrackPeerForTesting(peer)
+	ma.NotePeerStoreForTesting(peer, true, "one")
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", peer, 0, ma.peerChans[peer]); !errors.Is(err, errPeerUnreachable) {
+		t.Fatalf("subscribed to a peer that does not listen: %v", err)
+	}
+	if ma.PeerHasCapability(peer, "one") || !ma.SharesStore(peer) {
+		t.Fatal("a peer that does not answer must lose its capabilities, and nothing else")
+	}
+}
+
+// A peer that shared this filer's store can come back on another one. Until it
+// has answered, it may bring changes of any age.
+func TestUnreachablePeerClaimsNothing(t *testing.T) {
+	ma := newTestAggregator()
+	ma.filer = newReplayTestFiler(newStubFilerStore())
+	ma.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	peer := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1)
+	ma.TrackPeerForTesting(peer)
+	ma.notePeerReplayed(peer, ma.peerChans[peer], math.MaxInt64)
+	if _, err := ma.doSubscribeToOneFiler(ma.filer, "self:8888", peer, 0, ma.peerChans[peer]); !errors.Is(err, errPeerUnreachable) {
+		t.Fatalf("subscribed to a peer that does not listen: %v", err)
+	}
+	if got := ma.ReplayedThroughTsNs(); got != 0 {
+		t.Fatalf("replayed through %d before the peer has answered, want 0", got)
+	}
+}
+
 func TestSharesStoreFollowsTheConnectedSubscription(t *testing.T) {
 	ma := newTestAggregator()
 	ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, _ chan struct{}) {}
@@ -355,15 +476,50 @@ func TestSharesStoreFollowsTheConnectedSubscription(t *testing.T) {
 		t.Fatal("a peer that has not connected yet must not count as sharing the store")
 	}
 	stopShared := ma.peerChans[shared]
-	ma.notePeerStore(shared, stopShared, true)
-	ma.notePeerStore(separate, ma.peerChans[separate], false)
+	ma.notePeerStore(shared, stopShared, true, []string{"one", "two"})
+	ma.notePeerStore(separate, ma.peerChans[separate], false, nil)
 	if !ma.SharesStore(shared) || ma.SharesStore(separate) {
 		t.Fatalf("shared=%v separate=%v, want true false", ma.SharesStore(shared), ma.SharesStore(separate))
 	}
+	if !ma.PeerHasCapability(shared, "two") || ma.PeerHasCapability(shared, "three") || ma.PeerHasCapability(separate, "two") {
+		t.Fatal("a followed peer must have the capabilities it reported, and no other")
+	}
+	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
+		t.Fatal("a followed peer must answer as SharesStore does")
+	}
 
 	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(shared), IsAdd: false}, time.Now())
-	ma.notePeerStore(shared, stopShared, true)
-	if ma.SharesStore(shared) {
-		t.Fatal("a removed peer, or its exiting subscription, must not keep the shared mark")
+	ma.notePeerStore(shared, stopShared, true, []string{"one", "two"})
+	if ma.SharesStore(shared) || ma.PeerHasCapability(shared, "two") {
+		t.Fatal("a removed peer, or its exiting subscription, must not keep the shared mark or the capabilities")
+	}
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(separate), IsAdd: false}, time.Now())
+	if !ma.RanOnThisStore(shared) || ma.RanOnThisStore(separate) {
+		t.Fatal("what was known of a removed peer's store must stay known")
+	}
+
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(shared), IsAdd: true}, time.Now())
+	if ma.SharesStore(shared) || ma.RanOnThisStore(shared) {
+		t.Fatal("a peer that came back must not count as sharing the store before it has connected")
+	}
+}
+
+func TestRanOnThisStoreForgetsPeersRemovedLongAgo(t *testing.T) {
+	ma := newTestAggregator()
+	ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, _ chan struct{}) {}
+	old, recent := pb.ServerAddress("10.0.0.1:8888"), pb.ServerAddress("10.0.0.2:8888")
+	for _, peer := range []pb.ServerAddress{old, recent} {
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
+		ma.notePeerStore(peer, ma.peerChans[peer], true, nil)
+	}
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(old)}, time.Now())
+	ma.leftSharedStore[old] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
+
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(recent)}, time.Now())
+	if ma.RanOnThisStore(old) || !ma.RanOnThisStore(recent) {
+		t.Fatalf("old=%v recent=%v, want false true", ma.RanOnThisStore(old), ma.RanOnThisStore(recent))
+	}
+	if len(ma.leftSharedStore) != 1 {
+		t.Fatalf("leftSharedStore has %d peers, want 1", len(ma.leftSharedStore))
 	}
 }

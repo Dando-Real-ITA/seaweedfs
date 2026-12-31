@@ -13,7 +13,7 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
+	"github.com/seaweedfs/seaweedfs/weed/security/user"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -186,7 +186,7 @@ func TestRequireParentDirEnforced(t *testing.T) {
 		t.Error("mkdir created a directory under a missing parent")
 	}
 
-	if err := fs.renameEntry("/home/alice/a.t", "/home/alice/missing/b.t"); err != os.ErrNotExist {
+	if err := fs.renameEntry("/home/alice/a.t", "/home/alice/missing/b.t", true); err != os.ErrNotExist {
 		t.Fatalf("rename into a missing folder: got %v, want os.ErrNotExist", err)
 	}
 	if _, ok := filer.entries["/home/alice/missing/b.t"]; ok {
@@ -350,19 +350,19 @@ func TestRenameEntryChecksTargetFile(t *testing.T) {
 	}
 
 	renameDenied := func(src, dst string) bool {
-		return errors.Is(fs.renameEntry(src, dst), os.ErrPermission)
+		return errors.Is(fs.renameEntry(src, dst, true), os.ErrPermission)
 	}
 
 	if !renameDenied("/home/alice/own.txt", "/home/alice/locked.txt") {
 		t.Error("expected rename over a read-only file to be denied")
 	}
-	if err := fs.renameEntry("/home/alice/own.txt", "/home/alice/ok.txt"); err != nil {
+	if err := fs.renameEntry("/home/alice/own.txt", "/home/alice/ok.txt", true); err != nil {
 		t.Errorf("expected rename over a writable file to succeed, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/ok.txt", "/home/alice/new.txt"); err != nil {
+	if err := fs.renameEntry("/home/alice/ok.txt", "/home/alice/new.txt", true); err != nil {
 		t.Errorf("expected rename onto a new path in a writable dir to succeed, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/new.txt", "/home/alice/new.txt"); err != nil {
+	if err := fs.renameEntry("/home/alice/new.txt", "/home/alice/new.txt", true); err != nil {
 		t.Errorf("expected a no-op rename to skip the target delete check, got %v", err)
 	}
 }
@@ -398,11 +398,11 @@ func TestRenameEntryKeepsNestedAcl(t *testing.T) {
 		},
 	}
 
-	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename that strands the /sub/ro.txt ACL to be denied, got %v", err)
 	}
 	delete(fs.user.Permissions, "/home/alice/sub/ro.txt")
-	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2"); err != nil {
+	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2", true); err != nil {
 		t.Errorf("expected rename without a nested carve-out to succeed, got %v", err)
 	}
 }
@@ -535,13 +535,13 @@ func TestRenameEntryKeepsInheritedAndDestinationAcl(t *testing.T) {
 		},
 	}
 
-	if err := fs.renameEntry("/home/alice/restricted/sub", "/home/alice/sub5"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/restricted/sub", "/home/alice/sub5", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename escaping the inherited restricted ACL to be denied, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename into a deeper destination grant to be denied, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/sub3", "/home/alice/sub4"); err != nil {
+	if err := fs.renameEntry("/home/alice/sub3", "/home/alice/sub4", true); err != nil {
 		t.Errorf("expected rename with a missing reserved ACL child to succeed, got %v", err)
 	}
 }
@@ -580,16 +580,16 @@ func TestRenameEntryNewNameNeedsNoDelete(t *testing.T) {
 		},
 	}
 
-	if err := fs.renameEntry("/home/alice/own.txt", "/home/alice/new.txt"); err != nil {
+	if err := fs.renameEntry("/home/alice/own.txt", "/home/alice/new.txt", true); err != nil {
 		t.Errorf("expected rename to a new name without delete access to succeed, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/new.txt", "/home/alice/existing.txt"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/new.txt", "/home/alice/existing.txt", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename over an existing file without delete access to be denied, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/new.txt", "/home/alice/reserved.txt"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/new.txt", "/home/alice/reserved.txt", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename onto a delete-protected configured name to be denied, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/removable.txt", "/home/alice/managed.txt"); err != nil {
+	if err := fs.renameEntry("/home/alice/removable.txt", "/home/alice/managed.txt", true); err != nil {
 		t.Errorf("expected rename onto a configured name that grants delete to succeed, got %v", err)
 	}
 }
@@ -630,12 +630,12 @@ func TestRenameEntryFailsClosedOnLookupError(t *testing.T) {
 		},
 	}
 
-	err = fs.renameEntry("/home/alice/sub", "/home/alice/sub2")
+	err = fs.renameEntry("/home/alice/sub", "/home/alice/sub2", true)
 	if err == nil || errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename to fail closed on a lookup error, got %v", err)
 	}
 	delete(filer.lookupErr, "/home/alice/sub/ro.txt")
-	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/sub", "/home/alice/sub2", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected the stranded ACL check to deny the rename once the lookup succeeds, got %v", err)
 	}
 }
@@ -671,7 +671,7 @@ func TestRenameEntryKeepsReadAndListAcl(t *testing.T) {
 		},
 	}
 
-	if err := fs.renameEntry("/home/alice/noread", "/home/alice/visible"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/noread", "/home/alice/visible", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename that grants read/list on the moved directory to be denied, got %v", err)
 	}
 }
@@ -709,11 +709,11 @@ func TestRenameEntryKeepsFileChildAcl(t *testing.T) {
 		},
 	}
 
-	if err := fs.renameEntry("/home/alice/private", "/home/alice/public"); !errors.Is(err, os.ErrPermission) {
+	if err := fs.renameEntry("/home/alice/private", "/home/alice/public", true); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("expected rename that grants read on file children to be denied, got %v", err)
 	}
 	fs.user.Permissions["/home/alice/public"] = []string{"list", "write", "delete", "rename"}
-	if err := fs.renameEntry("/home/alice/private", "/home/alice/public"); err != nil {
+	if err := fs.renameEntry("/home/alice/private", "/home/alice/public", true); err != nil {
 		t.Errorf("expected rename onto an equally restricted ACL to succeed, got %v", err)
 	}
 }
@@ -752,11 +752,59 @@ func TestRenameEntryRejectsConcurrentTarget(t *testing.T) {
 		},
 	}
 
-	if err := fs.renameEntry("/home/alice/own.txt", "/home/alice/free.txt"); err != nil {
+	if err := fs.renameEntry("/home/alice/own.txt", "/home/alice/free.txt", true); err != nil {
 		t.Errorf("expected rename to a name that stays absent to succeed, got %v", err)
 	}
-	if err := fs.renameEntry("/home/alice/free.txt", "/home/alice/taken.txt"); err == nil {
+	if err := fs.renameEntry("/home/alice/free.txt", "/home/alice/taken.txt", true); err == nil {
 		t.Error("expected rename to fail when the target appears concurrently and the user lacks delete access")
+	}
+}
+
+// SSH_FXP_RENAME must not replace an existing file; posix-rename@openssh.com does.
+func TestRenameReplacesOnlyWithPosixRename(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		rename   func(*sftp.Client, string, string) error
+		target   string
+		replaced bool
+		fails    bool
+	}{
+		{name: "rename onto a file", rename: (*sftp.Client).Rename, target: "/data/b", fails: true},
+		{name: "rename to a new name", rename: (*sftp.Client).Rename, target: "/data/c"},
+		{name: "rename onto itself", rename: (*sftp.Client).Rename, target: "/data/a"},
+		{name: "posix-rename onto a file", rename: (*sftp.Client).PosixRename, target: "/data/b", replaced: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			a := &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{}}
+			b := &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{}}
+			filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
+				"//data":  {Name: "data", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+				"/data/a": a,
+				"/data/b": b,
+			}}
+			grpcServer := grpc.NewServer()
+			filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+			go func() { _ = grpcServer.Serve(lis) }()
+			t.Cleanup(grpcServer.Stop)
+
+			_, port, _ := net.SplitHostPort(lis.Addr().String())
+			client := newTestClient(t, &SftpServer{
+				filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				user:           &user.User{Username: "root", HomeDir: "/"},
+			})
+
+			if err := c.rename(client, "/data/a", c.target); (err != nil) != c.fails {
+				t.Fatalf("rename: %v, want failure %v", err, c.fails)
+			}
+			if kept := filer.entries["/data/b"] == b; kept == c.replaced {
+				t.Errorf("target kept = %v, want %v", kept, !c.replaced)
+			}
+		})
 	}
 }
 
@@ -860,6 +908,89 @@ func TestPermissionDenialsAnswerPermissionDenied(t *testing.T) {
 			// any other status as a *sftp.StatusError.
 			if err := c.op(rw.client); !errors.Is(err, os.ErrPermission) {
 				t.Fatalf("got %#v, want PERMISSION_DENIED", err)
+			}
+		})
+	}
+}
+
+// A symlink is listed, statted and removed as itself, wherever its target
+// points, and listing reads no entry a second time.
+func TestListAndRemoveSymlinks(t *testing.T) {
+	link := func(name, target string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: target}}
+	}
+	for _, username := range []string{"root", "alice"} {
+		t.Run(username, func(t *testing.T) {
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":          {Name: "b", IsDirectory: true},
+				"/buckets/b/file":     {Name: "file"},
+				"/buckets/b/relative": link("relative", "file"),
+				"/buckets/b/dangling": link("dangling", "/nowhere"),
+			})
+			fs.user.Username = username
+			lookups := 0
+			fake.afterLookup = func(string) { lookups++ }
+			client := newTestClient(t, fs)
+
+			infos, err := client.ReadDir("/b")
+			var names []string
+			for _, info := range infos {
+				names = append(names, info.Name())
+			}
+			if err != nil || strings.Join(names, " ") != "dangling file relative" {
+				t.Fatalf("listing = %v, %v", names, err)
+			}
+			if lookups > 1 {
+				t.Errorf("listing did %d lookups", lookups)
+			}
+			for _, name := range []string{"relative", "dangling"} {
+				if info, err := client.Lstat("/b/" + name); err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Errorf("lstat %s: %v, %v", name, info, err)
+				}
+				if err := client.Remove("/b/" + name); err != nil {
+					t.Errorf("remove %s: %v", name, err)
+				}
+			}
+			var deleted []string
+			for _, req := range fake.deleteRequests() {
+				deleted = append(deleted, req.Name)
+			}
+			if strings.Join(deleted, " ") != "relative dangling" {
+				t.Errorf("deleted %v, want both links", deleted)
+			}
+		})
+	}
+}
+
+// Renaming a link moves the link, and renaming onto one replaces the link, so
+// both are decided on the link wherever it points.
+func TestRenameSymlinks(t *testing.T) {
+	link := func(name, target string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: target}}
+	}
+	for _, username := range []string{"root", "alice"} {
+		t.Run(username, func(t *testing.T) {
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":          {Name: "b", IsDirectory: true},
+				"/buckets/b/file":     {Name: "file"},
+				"/buckets/b/relative": link("relative", "file"),
+				"/buckets/b/dangling": link("dangling", "/nowhere"),
+			})
+			fs.user.Username = username
+			client := newTestClient(t, fs)
+
+			if err := client.Rename("/b/relative", "/b/moved"); err != nil {
+				t.Errorf("rename relative: %v", err)
+			}
+			if err := client.PosixRename("/b/file", "/b/dangling"); err != nil {
+				t.Errorf("rename onto dangling: %v", err)
+			}
+			var renames []string
+			for _, req := range fake.renameRequests() {
+				renames = append(renames, req.OldDirectory+"/"+req.OldName+">"+req.NewDirectory+"/"+req.NewName)
+			}
+			if want := "/buckets/b/relative>/buckets/b/moved /buckets/b/file>/buckets/b/dangling"; strings.Join(renames, " ") != want {
+				t.Errorf("renames %v, want %s", renames, want)
 			}
 		})
 	}

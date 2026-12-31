@@ -105,9 +105,13 @@ func (s *sseCSIStage) publicationSize() uint64 {
 
 func (fh *FileHandle) hasDirtySSEStage() bool {
 	fh.entryLock.RLock()
-	dirty := fh.sseStage != nil && (fh.sseStage.dirty || fh.sseStage.resize != nil)
+	dirty := fh.hasDirtySSEStageLocked()
 	fh.entryLock.RUnlock()
 	return dirty
+}
+
+func (fh *FileHandle) hasDirtySSEStageLocked() bool {
+	return fh.sseStage != nil && (fh.sseStage.dirty || fh.sseStage.resize != nil)
 }
 
 // A new open can share this handle before the failed writer's Release.
@@ -251,10 +255,10 @@ func sseCSIBaseETag(base *filer_pb.Entry, oldSize uint64) string {
 }
 
 func (wfs *WFS) validateCSIEncryptedBase(path util.FullPath, fh *FileHandle, base *filer_pb.Entry) (uint64, int64, fuse.Status) {
-	inode, crtime, linked := fh.fileIdentity()
+	inode, crtime, link := fh.fileIdentity()
 	a := base.GetAttributes()
 	if a == nil || !os.FileMode(a.GetFileMode()).IsRegular() || base.GetIsDirectory() || inode == 0 || a.GetInode() != inode || a.GetCrtime() != crtime ||
-		linked || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
+		len(link) != 0 || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
 		(a.GetFileMode()&syscall.S_IFMT != 0 && a.GetFileMode()&syscall.S_IFMT != syscall.S_IFREG) {
 		return 0, 0, fuse.ENOTSUP
 	}
@@ -418,7 +422,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	if ctx.Err() != nil {
 		return fuse.EINTR
 	}
-	if fh.isDeleted || fh.dirtyMetadata {
+	if fh.isDeleted || fh.dirtyMetadata.Load() {
 		return fuse.Status(syscall.ESTALE)
 	}
 
@@ -499,6 +503,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		fh.sseStage = stage
 	}
 	stage.mtime = ""
+	fh.changedHere()
 
 	now := time.Now()
 	fh.entry.Lock()
@@ -645,6 +650,7 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 		fh.sseCreate = &sseEmptyCreate{path: path, entry: empty}
 	}
 	fh.entryLock.Lock()
+	fh.changedHere()
 	fh.SetEntry(ack)
 	fh.setAuthoritativeBase(proto.Clone(ack).(*filer_pb.Entry))
 	fh.advanceEntryVersion(version.tsNs, version.signature)
@@ -856,6 +862,9 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		return fuse.EIO
 	}
 	defer unlock()
+	if only := flushNameFrom(ctx).path; only != "" && (fh.isDeleted || path != only) {
+		return nameLost
+	}
 	if fh.sseWriteErr != fuse.OK {
 		return fh.sseWriteErr
 	}
@@ -865,7 +874,7 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 	if fh.sseStage != nil && fh.sseStage.failedWrite[1] > 0 && size > fh.sseStage.failedWrite[0] {
 		return fuse.EIO
 	}
-	if fh.isDeleted || fh.dirtyMetadata || wfs.shuttingDown.Load() {
+	if fh.isDeleted || fh.dirtyMetadata.Load() || wfs.shuttingDown.Load() {
 		return fuse.Status(syscall.ESTALE)
 	}
 

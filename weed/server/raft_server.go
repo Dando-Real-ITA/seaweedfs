@@ -46,6 +46,7 @@ type RaftServer struct {
 	dataDir          string
 	serverAddr       pb.ServerAddress
 	topo             *topology.Topology
+	forgetsState     bool // on a restart
 	*raft.GrpcServer
 }
 
@@ -68,6 +69,7 @@ func (s StateMachine) Save() ([]byte, error) {
 		state.GrowthFrozenAt = frozenAt
 	}
 	state.FileIdCeiling = s.topo.FileIdCeiling()
+	state.BucketShards = s.topo.BucketShards.Table()
 	glog.V(1).Infof("Save raft state %+v", state)
 	return json.Marshal(state)
 }
@@ -89,6 +91,7 @@ func (s StateMachine) Recovery(data []byte) error {
 	}
 	s.topo.SetStartedAt(state.StartedAt)
 	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, "")
+	s.topo.BucketShards.Restore(state.BucketShards)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -116,6 +119,7 @@ func (s *StateMachine) Apply(l *hashicorpRaft.Log) interface{} {
 	}
 	s.topo.SetStartedAt(state.StartedAt)
 	s.topo.RaiseFileIdCeiling(state.FileIdCeiling, state.FileIdCeilingBy)
+	s.topo.BucketShards.Apply(&state)
 	if err := s.topo.PersistMaxVolumeId(state.MaxVolumeId); err != nil {
 		glog.Warningf("persist max volume id %d: %v", state.MaxVolumeId, err)
 	}
@@ -134,6 +138,7 @@ func (s *StateMachine) Snapshot() (hashicorpRaft.FSMSnapshot, error) {
 		StartedAt:      s.topo.GetStartedAt(),
 	}
 	state.FileIdCeiling = s.topo.FileIdCeiling()
+	state.BucketShards = s.topo.BucketShards.Table()
 	return state, nil
 }
 
@@ -174,13 +179,14 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	// gRPC backs off for up to two minutes between dials of a peer that is
 	// down, far longer than the election timeout the peer has once it is back
 	// up to hear from the leader. Dial raft peers every few seconds.
-	transporter := raft.NewGrpcTransporter(option.GrpcDialOption, grpc.WithConnectParams(grpc.ConnectParams{
+	transporter := &topology.RaftTransporter{Transporter: raft.NewGrpcTransporter(option.GrpcDialOption, grpc.WithConnectParams(grpc.ConnectParams{
 		Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 3 * time.Second},
 		MinConnectTimeout: 5 * time.Second,
-	}))
+	}))}
 	glog.V(0).Infof("Starting RaftServer with %v", option.ServerAddr)
 
-	if !option.RaftResumeState {
+	s.forgetsState = !option.RaftResumeState
+	if s.forgetsState {
 		// Recover the TopologyId from the snapshot before clearing state.
 		// The TopologyId is a cluster identity used for license validation
 		// and must survive raft state cleanup.
@@ -214,6 +220,12 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 		return nil, err
 	}
 
+	// Peers go in before Start: a server resuming its log campaigns early
+	// only when they include every peer of its last run.
+	if err := s.raftServer.Init(); err != nil {
+		return nil, err
+	}
+
 	// In single-master mode resuming state, the log is not empty so the
 	// normal self-join path won't promote to leader. The server will
 	// self-elect after the election timeout, so use a tiny timeout to
@@ -222,6 +234,30 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 	if fastResume {
 		s.raftServer.SetElectionTimeout(time.Millisecond)
 	}
+	for name, peer := range s.peers {
+		if err := s.raftServer.AddPeer(name, peer.ToGrpcAddress()); err != nil {
+			return nil, err
+		}
+	}
+
+	// Remove deleted peers
+	for existsPeerName := range s.raftServer.Peers() {
+		if existingPeer, found := s.peers[existsPeerName]; !found {
+			if err := s.raftServer.RemovePeer(existsPeerName); err != nil {
+				glog.V(0).Infoln(err)
+				return nil, err
+			} else {
+				glog.V(0).Infof("removing old peer: %s", existingPeer)
+			}
+		}
+	}
+
+	// From here on, peers come from the log and the snapshots of a leader.
+	s.raftServer.AddEventListener(raft.AddPeerEventType, func(e raft.Event) {
+		if name, ok := e.Value().(string); ok {
+			s.keepOneNameOfPeer(name)
+		}
+	})
 
 	if err := s.raftServer.Start(); err != nil {
 		return nil, err
@@ -245,29 +281,42 @@ func NewRaftServer(option *RaftServerOption) (*RaftServer, error) {
 		}()
 	}
 
-	for name, peer := range s.peers {
-		if err := s.raftServer.AddPeer(name, peer.ToGrpcAddress()); err != nil {
-			return nil, err
-		}
-	}
-
-	// Remove deleted peers
-	for existsPeerName := range s.raftServer.Peers() {
-		if existingPeer, found := s.peers[existsPeerName]; !found {
-			if err := s.raftServer.RemovePeer(existsPeerName); err != nil {
-				glog.V(0).Infoln(err)
-				return nil, err
-			} else {
-				glog.V(0).Infof("removing old peer: %s", existingPeer)
-			}
-		}
-	}
-
 	s.GrpcServer = raft.NewGrpcServer(s.raftServer)
 
 	glog.V(0).Infof("current cluster leader: %v", s.raftServer.Leader())
 
 	return s, nil
+}
+
+// keepOneNameOfPeer has a peer that was just added go by the name this master
+// knows it under. Masters before 4.12 call themselves host:port, later ones
+// host:port.grpcPort, and a leader's log and snapshots name the masters as they
+// called themselves. A peer that is in under both names counts twice, so the
+// others are short of a quorum when it is down, and a master that is a peer of
+// its own steps down as soon as it leads.
+//
+// It runs where raft adds the peer: raft saves its peers after each change, and
+// two changes at the same time get in each other's way there.
+func (s *RaftServer) keepOneNameOfPeer(name string) {
+	address := pb.ServerAddress(name).ToGrpcAddress()
+	for _, known := range s.peers {
+		if string(known) == name || known.ToGrpcAddress() != address {
+			continue
+		}
+		peers := s.raftServer.Peers()
+		added, kept := peers[name], peers[string(known)]
+		if added == nil || added.ConnectionString != address || kept != nil && kept.ConnectionString != address {
+			continue // one of them was admitted with another address than its name says
+		}
+		glog.V(0).Infof("raft peer %s goes by %s here", name, string(known))
+		// a snapshot replaces the peers, so the known name may be gone
+		if err := s.raftServer.AddPeer(string(known), address); err != nil {
+			glog.Warningf("add raft peer %s: %v", string(known), err)
+		}
+		if err := s.raftServer.RemovePeer(name); err != nil {
+			glog.Warningf("remove raft peer %s: %v", name, err)
+		}
+	}
 }
 
 func (s *RaftServer) Peers() (members []string) {

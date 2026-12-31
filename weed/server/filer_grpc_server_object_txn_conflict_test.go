@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -474,6 +475,16 @@ func TestWhichObjectTransactionsRunInAStoreTransaction(t *testing.T) {
 		{"DELETE of another entry", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/g", Condition: notExists, Mutations: []*filer_pb.ObjectMutation{del("f")}}, 0},
 		{"DELETE under its own condition", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Condition: notExists, Mutations: []*filer_pb.ObjectMutation{
 			func() *filer_pb.ObjectMutation { m := del("f"); m.Condition = notExists; return m }(),
+		}}, 1},
+		{"DELETE under its own condition alone", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Mutations: []*filer_pb.ObjectMutation{
+			func() *filer_pb.ObjectMutation { m := del("f"); m.Condition = notExists; return m }(),
+		}}, 0},
+		{"DELETE under its own condition on another entry", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Condition: notExists, Mutations: []*filer_pb.ObjectMutation{
+			func() *filer_pb.ObjectMutation {
+				m := del("f")
+				m.Condition, m.ConditionKey = exists, "/ckpt/run"
+				return m
+			}(),
 		}}, 0},
 		{"DELETE removing its empty parent", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Condition: notExists, Mutations: []*filer_pb.ObjectMutation{
 			func() *filer_pb.ObjectMutation { m := del("f"); m.RemoveEmptyParent = true; return m }(),
@@ -495,6 +506,13 @@ func TestWhichObjectTransactionsRunInAStoreTransaction(t *testing.T) {
 		{"PATCH of another entry", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/g", Mutations: []*filer_pb.ObjectMutation{patch("f")}}, 0},
 		{"PATCH under its own condition", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Mutations: []*filer_pb.ObjectMutation{
 			func() *filer_pb.ObjectMutation { m := patch("f"); m.Condition = notExists; return m }(),
+		}}, 1},
+		{"PATCH under its own condition on another entry", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Mutations: []*filer_pb.ObjectMutation{
+			func() *filer_pb.ObjectMutation {
+				m := patch("f")
+				m.Condition, m.ConditionKey = exists, "/ckpt/run"
+				return m
+			}(),
 		}}, 0},
 		{"PATCH and DELETE", &filer_pb.ObjectTransactionRequest{LockKey: "/ckpt/run/f", Condition: notExists, Mutations: []*filer_pb.ObjectMutation{patch("f"), del("f")}}, 0},
 	} {
@@ -731,6 +749,48 @@ func TestConditionalDeleteKeepsWhatAnotherFilerPutMeanwhile(t *testing.T) {
 	}
 }
 
+// A DELETE with a condition of its own beside the request's, as the S3 gateway
+// deletes a null version under Object Lock: what another filer commits meanwhile
+// is kept, and the answer tells which of the two conditions failed.
+func TestDeleteUnderItsOwnConditionKeepsWhatAnotherFilerPutMeanwhile(t *testing.T) {
+	notHeld := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: "hold", ExtValue: "ON"}
+	for _, stores := range conflictStores {
+		for _, held := range []bool{false, true} {
+			for nth := int32(1); nth <= 3; nth++ {
+				t.Run(fmt.Sprintf("%s/held=%v/after lookup %d", stores.name, held, nth), func(t *testing.T) {
+					a, b, store, queue := stores.filers(t)
+					base := fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+					store.entries["/ckpt/run/f"] = base
+					put := putOfF("b", ifEntryEqual(base), otherChunk)
+					if held {
+						put.Mutations[0].Entry.Extended = map[string][]byte{"hold": []byte("ON")}
+					}
+					var bResp *filer_pb.ObjectTransactionResponse
+					var bErr error
+					meanwhile(store, "/ckpt/run/f", nth, func() {
+						bResp, bErr = b.ObjectTransaction(context.Background(), put)
+					})
+					req := deleteOfF("a", notHeld)
+					req.Mutations[0].Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{ifEntryEqual(base)}}
+
+					aResp, aErr := a.ObjectTransaction(context.Background(), req)
+
+					checkApplied(t, bResp, bErr)
+					if held {
+						checkRefusedCondition(t, aResp, aErr)
+					} else if aErr != nil || aResp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || aResp.FailedMutation == nil {
+						t.Fatalf("ObjectTransaction: %v (%v), want the delete's own condition failed", aErr, aResp)
+					}
+					checkChunk(t, store.txnRenameStore, "/ckpt/run/f", otherChunk)
+					checkDeletions(t, a.filer)
+					checkEvents(t, queue, "/ckpt/run/f")
+					checkNoStampInFlight(t, a, b)
+				})
+			}
+		}
+	}
+}
+
 // Two conditional DELETEs of one object through two filers: one deletes it, the
 // other fails its condition, as it does when it comes second on one filer.
 func TestConditionalObjectDeletesThroughTwoFilersLetOneThrough(t *testing.T) {
@@ -882,6 +942,72 @@ func TestPatchesThroughTwoFilersMergeOrFailTheirCondition(t *testing.T) {
 				checkEvents(t, queue, events...)
 				checkDeletions(t, a.filer)
 				checkDeletions(t, b.filer)
+				checkNoStampInFlight(t, a, b)
+			})
+		}
+	}
+}
+
+// xattrCreateOfF sets key on /ckpt/run/f while f is inode 101 and has no such
+// attribute, as a mount sends XATTR_CREATE.
+func xattrCreateOfF(requestId, key, value string) *filer_pb.ObjectTransactionRequest {
+	req := patchOfF(requestId, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_INODE, Inode: 101}, key, value)
+	req.Mutations[0].Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EXISTS, ExtKey: key},
+	}}
+	return req
+}
+
+// An attribute created through one filer while another filer writes the file
+// keeps the chunks of that write.
+func TestAttributeCreateKeepsWhatAnotherFilerWroteMeanwhile(t *testing.T) {
+	for _, stores := range conflictStores {
+		for _, nth := range []int32{1, 2, 3} {
+			t.Run(fmt.Sprintf("%s/after lookup %d", stores.name, nth), func(t *testing.T) {
+				a, b, store, _ := stores.filers(t)
+				store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+				want := storedChunk
+				meanwhile(store, "/ckpt/run/f", nth, func() {
+					want = otherChunk
+					written := fileEntryWithChunk("/ckpt/run/f", 101, otherChunk)
+					if err := store.InsertEntry(context.Background(), written); err != nil {
+						t.Error(err)
+					}
+				})
+
+				resp, err := a.ObjectTransaction(context.Background(), xattrCreateOfF("a", "k", "a"))
+
+				checkApplied(t, resp, err)
+				checkChunk(t, store.txnRenameStore, "/ckpt/run/f", want)
+				checkExtended(t, store, "/ckpt/run/f", map[string]string{"k": "a"})
+				checkNoStampInFlight(t, a, b)
+			})
+		}
+	}
+}
+
+// Two creates of one attribute through two filers: the second fails the
+// condition of its mutation, not the one on the file.
+func TestAttributeCreatesThroughTwoFilersLetOneThrough(t *testing.T) {
+	for _, stores := range conflictStores {
+		for _, nth := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("%s/after lookup %d", stores.name, nth), func(t *testing.T) {
+				a, b, store, queue := stores.filers(t)
+				store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+				var bResp *filer_pb.ObjectTransactionResponse
+				var bErr error
+				meanwhile(store, "/ckpt/run/f", nth, func() {
+					bResp, bErr = b.ObjectTransaction(context.Background(), xattrCreateOfF("b", "k", "b"))
+				})
+
+				aResp, aErr := a.ObjectTransaction(context.Background(), xattrCreateOfF("a", "k", "a"))
+
+				checkApplied(t, bResp, bErr)
+				if aErr != nil || aResp.GetErrorCode() != filer_pb.FilerError_PRECONDITION_FAILED || aResp.FailedMutation == nil || aResp.GetFailedMutation() != 0 {
+					t.Fatalf("ObjectTransaction: %v (%v), want the condition of mutation 0 failed", aErr, aResp)
+				}
+				checkExtended(t, store, "/ckpt/run/f", map[string]string{"k": "b"})
+				checkEvents(t, queue, "/ckpt/run/f")
 				checkNoStampInFlight(t, a, b)
 			})
 		}
@@ -1187,6 +1313,147 @@ func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// keepingDeleteOf is a DELETE of entry that keeps its remote object, as one
+// ObjectTransaction that holds only while entry is still what is stored, as
+// remote.cache and remote.meta.sync send.
+func keepingDeleteOf(entry *filer.Entry) *filer_pb.ObjectTransactionRequest {
+	dir, name := entry.FullPath.DirAndName()
+	return &filer_pb.ObjectTransactionRequest{
+		LockKey:   string(entry.FullPath),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{ifEntryEqual(entry)}},
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, KeepRemoteObject: true}},
+	}
+}
+
+// statRecordingRemoteClient records its stats among the calls.
+type statRecordingRemoteClient struct {
+	*renameRemoteClient
+}
+
+func (c statRecordingRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.record("stat " + loc.Bucket + loc.Path)
+	return c.renameRemoteClient.StatFile(loc)
+}
+
+// twoFilersOnARemoteMount are two filers on one store, both with /data/m
+// mounted on r1 through client.
+func twoFilersOnARemoteMount(t *testing.T, filers func(t *testing.T) (a, b *FilerServer, store *versionedTxnStore, queue *captureQueue)) (a, b *FilerServer, store *versionedTxnStore, queue *captureQueue, client *renameRemoteClient) {
+	t.Helper()
+	a, b, store, queue = filers(t)
+	client = &renameRemoteClient{}
+	mountTestRemote(t, a.filer, store.renameTestStore, statRecordingRemoteClient{client})
+	mountTestRemote(t, b.filer, store.renameTestStore, statRecordingRemoteClient{client})
+	return a, b, store, queue, client
+}
+
+// A DELETE that keeps the remote object calls no remote, so under a remote
+// mount, or of a remote-backed file, it runs in a store transaction like any
+// other conditional DELETE, and its event still tells filer.remote.sync to
+// leave the remote object alone.
+func TestObjectDeleteKeepingTheRemoteObjectRunsInAStoreTransaction(t *testing.T) {
+	cached := func(p string) *filer.Entry {
+		entry := fileEntryWithChunk(p, 101, storedChunk)
+		entry.Remote = &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 4, RemoteMtime: 1700000000}
+		return entry
+	}
+	for _, tc := range []struct {
+		name      string
+		entry     *filer.Entry
+		deletions []string
+	}{
+		{"a cached file under a mount", cached("/data/m/f"), []string{storedChunk}},
+		{"a remote-only file under a mount", remoteOnlyRenameEntry("/data/m/f", 101), nil},
+		{"a local file under a mount", fileEntryWithChunk("/data/m/f", 101, storedChunk), []string{storedChunk}},
+		{"a remote-backed file outside a mount", cached("/ckpt/run/f"), []string{storedChunk}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, store, queue, client := twoFilersOnARemoteMount(t, twoFilersOnOneStore)
+			store.entries[string(tc.entry.FullPath)] = tc.entry
+
+			resp, err := a.ObjectTransaction(context.Background(), keepingDeleteOf(tc.entry))
+
+			checkApplied(t, resp, err)
+			if commits := store.commitCount(); commits != 1 {
+				t.Fatalf("%d store transactions committed, want 1", commits)
+			}
+			checkNotStored(t, store, string(tc.entry.FullPath))
+			checkDeletions(t, a.filer, tc.deletions...)
+			checkEvents(t, queue, string(tc.entry.FullPath))
+			if old := queue.snapshot()[0].notification.GetOldEntry(); !filer.IsMetadataOnlyDelete(old) {
+				t.Fatalf("the delete event's entry %v is not marked metadata-only", old)
+			}
+			if calls := client.recorded(); len(calls) != 0 {
+				t.Fatalf("remote calls %v, want none", calls)
+			}
+			checkNoStampInFlight(t, a)
+		})
+	}
+}
+
+// A conditional DELETE keeping the remote object of a cached file under a
+// remote mount through one filer while a plain write of the file commits
+// through another: the DELETE fails its condition instead of deleting what was
+// written, wherever the write lands between its lookups. A file the other filer
+// deletes meanwhile, keeping the remote object too, is not looked for on the
+// remote inside the transaction.
+func TestConditionalDeleteKeepingTheRemoteObjectKeepsWhatAnotherFilerWroteMeanwhile(t *testing.T) {
+	for _, stores := range conflictStores {
+		for _, tc := range []struct {
+			name      string
+			nth       int32 // the lookup of f by the deleting filer after which the other filer's write commits
+			deletes   bool  // the other filer deletes f instead of writing it
+			conflicts int32 // writes or commits the store refuses
+		}{
+			{"write after the check before the transaction", 1, false, 0},
+			{"write after the lookup in the transaction", 2, false, 1},
+			{"write after the delete's own lookup", 3, false, 1},
+			{"delete after the lookup in the transaction", 2, true, 0},
+		} {
+			t.Run(stores.name+"/"+tc.name, func(t *testing.T) {
+				a, b, store, queue, client := twoFilersOnARemoteMount(t, stores.filers)
+				cached := fileEntryWithChunk("/data/m/f", 101, storedChunk)
+				cached.Remote = &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 4, RemoteMtime: 1700000000}
+				store.entries["/data/m/f"] = cached
+				meanwhile(store, "/data/m/f", tc.nth, func() {
+					if tc.deletes {
+						resp, err := b.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/data/m", Name: "f", IsDeleteData: true, KeepRemoteObject: true})
+						if err != nil || resp.Error != "" {
+							t.Errorf("b's delete: %v %v", err, resp)
+						}
+						return
+					}
+					resp, err := b.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/data/m", Entry: &filer_pb.Entry{
+						Name:       "f",
+						Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644, FileSize: 4},
+						Chunks:     []*filer_pb.FileChunk{written(otherChunk, 2)},
+					}})
+					if err != nil || resp.Error != "" {
+						t.Errorf("b's write: %v %v", err, resp)
+					}
+				})
+
+				resp, err := a.ObjectTransaction(context.Background(), keepingDeleteOf(cached))
+
+				checkRefusedCondition(t, resp, err)
+				if conflicts := store.conflicts.Load(); conflicts != tc.conflicts {
+					t.Fatalf("the store refused %d writes or commits, want %d", conflicts, tc.conflicts)
+				}
+				if tc.deletes {
+					checkNotStored(t, store, "/data/m/f")
+				} else {
+					checkChunk(t, store.txnRenameStore, "/data/m/f", otherChunk)
+				}
+				checkDeletions(t, a.filer)
+				checkEvents(t, queue, "/data/m/f")
+				if calls := client.recorded(); len(calls) != 0 {
+					t.Fatalf("remote calls %v, want none", calls)
+				}
+				checkNoStampInFlight(t, a, b)
+			})
+		}
 	}
 }
 

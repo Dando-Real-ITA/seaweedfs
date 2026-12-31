@@ -11,6 +11,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func init() {
@@ -86,7 +88,7 @@ func (c *commandS3Policy) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 			}
 
 			// Validate JSON
-			var policy policy_engine.PolicyDocument
+			var policy policy_engine.SubmittedPolicy
 			if err := json.Unmarshal(data, &policy); err != nil {
 				return fmt.Errorf("invalid policy json: %v", err)
 			}
@@ -131,6 +133,10 @@ func (c *commandS3Policy) Do(args []string, commandEnv *CommandEnv, writer io.Wr
 		if *del {
 			if *name == "" {
 				return fmt.Errorf("-name is required")
+			}
+			// DeletePolicy succeeds for a name that has no policy
+			if _, err := client.GetPolicy(ctx, &iam_pb.GetPolicyRequest{Name: *name}); status.Code(err) == codes.NotFound {
+				return err
 			}
 			_, err := client.DeletePolicy(ctx, &iam_pb.DeletePolicyRequest{
 				Name: *name,

@@ -14,6 +14,17 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 )
 
+func listenAbove(t *testing.T, minPort int) net.Listener {
+	t.Helper()
+	for port := minPort + 20000; port < 65536; port += 97 {
+		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			return ln
+		}
+	}
+	t.Fatalf("no free port above %d", minPort)
+	return nil
+}
+
 func TestOnPeerUpdateRepeatedAdd(t *testing.T) {
 	peer := pb.ServerAddress("127.0.0.1:1")
 	ma := NewMetaAggregator(nil, pb.ServerAddress("127.0.0.1:2"), nil)
@@ -42,6 +53,43 @@ func TestOnPeerUpdateRepeatedAdd(t *testing.T) {
 	}
 }
 
+// The last peer that left may have logged what only the aggregated log has: clients
+// are not served the local one until it is forgotten. A peer that never reported
+// left nothing there.
+func TestPeerThatLeftIsKnownIfItReported(t *testing.T) {
+	peer, self := pb.ServerAddress("127.0.0.1:1"), pb.ServerAddress("127.0.0.1:2")
+	for _, reported := range []bool{false, true} {
+		ma := NewMetaAggregator(nil, self, nil)
+		defer ma.Shutdown()
+		ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, stopChan chan struct{}) { <-stopChan }
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(self), IsAdd: true}, time.Now())
+		ma.advancePeerWatermark(self, time.Now().UnixNano())
+		if ma.RemotePeerArrivedChan() == nil {
+			t.Fatal("expecting a filer on its own to wait for the first peer")
+		}
+
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
+		if ma.RemotePeerArrivedChan() != nil {
+			t.Fatal("expecting a peer that is followed to be known")
+		}
+		if reported {
+			ma.advancePeerWatermark(peer, time.Now().UnixNano())
+		}
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer)}, time.Now())
+		if known := ma.RemotePeerArrivedChan() == nil; known != reported {
+			t.Errorf("a peer that left, reported=%v: known=%v", reported, known)
+		}
+
+		ma.peerWatermarksLock.Lock()
+		ma.peerRemovedAtNs[peer] = time.Now().Add(-2 * peerResumeRetention).UnixNano()
+		ma.dropExpiredRemovedPeersLocked()
+		ma.peerWatermarksLock.Unlock()
+		if ma.RemotePeerArrivedChan() == nil {
+			t.Errorf("a peer that left long ago, reported=%v, is still known", reported)
+		}
+	}
+}
+
 // A peer the subscription loop cannot connect to starts the unreachable
 // clock, so a peer that died without a removal notice stops being followed
 // as if it were alive.
@@ -50,11 +98,9 @@ func TestPeerSubscribeLoopNotesUnreachablePeer(t *testing.T) {
 	// the gRPC dial fail fast and portably: a closed port behaves differently
 	// per OS (Linux sends RST at once, some stacks drop the SYN and make the
 	// dial wait out grpc's 20s connect timeout), which this test must not rely
-	// on. The filer HTTP address is the gRPC port minus 10000.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// on. The filer HTTP address is the gRPC port minus 10000, so the port
+	// must be above 10000 even where the ephemeral range starts lower.
+	ln := listenAbove(t, 10000)
 	defer ln.Close()
 	go func() {
 		for {
@@ -70,7 +116,7 @@ func TestPeerSubscribeLoopNotesUnreachablePeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	grpcPort, err := strconv.Atoi(portStr)
-	if err != nil || grpcPort <= 10000 {
+	if err != nil {
 		t.Fatalf("unexpected listener port %q", portStr)
 	}
 	peer := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d", grpcPort-10000))
@@ -228,5 +274,38 @@ func TestOnPeerUpdateAfterShutdownRejected(t *testing.T) {
 	ma.peerChansLock.Unlock()
 	if found {
 		t.Fatal("peer subscription started after shutdown")
+	}
+}
+
+// A stopped subscription can still be saving its position when the peer is added
+// again. The next one must not start before that is done.
+func TestReaddedPeerWaitsForItsStoppedSubscription(t *testing.T) {
+	ma := NewMetaAggregator(nil, pb.ServerAddress("127.0.0.1:2"), nil)
+	started, saved := make(chan chan struct{}, 2), make(chan struct{})
+	ma.peerSubscribeLoop = func(_ *Filer, _, _ pb.ServerAddress, _ time.Time, stopChan chan struct{}) {
+		started <- stopChan
+		<-stopChan
+		<-saved
+	}
+	peer := "127.0.0.1:1"
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: peer, IsAdd: true}, time.Now())
+	first := <-started
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: peer}, time.Now())
+	<-first
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: peer, IsAdd: true}, time.Now())
+	select {
+	case <-started:
+		t.Fatal("the next subscription started before the stopped one had ended")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(saved)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next subscription did not start")
+	}
+	ma.Shutdown()
+	if len(ma.peerEnded) != 0 {
+		t.Fatalf("%d ended subscriptions are kept", len(ma.peerEnded))
 	}
 }

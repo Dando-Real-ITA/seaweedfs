@@ -42,9 +42,8 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.ENOENT
 	}
 
-	oldFileSize := filer.FileSize(entry)
 	newFileSize := in.Offset + in.Length
-	if in.Mode&FALLOC_FL_KEEP_SIZE != 0 || newFileSize <= oldFileSize {
+	if in.Mode&FALLOC_FL_KEEP_SIZE != 0 || newFileSize <= uint64(fh.servedSize()) {
 		return fuse.OK
 	}
 
@@ -52,14 +51,21 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.Status(syscall.ENOSPC)
 	}
 
-	if wormEnforced, _ := wfs.wormEnforcedForEntry(fh.FullPath(), entry); wormEnforced {
-		return fuse.EPERM
+	if code := wfs.refuseFallocate(fh, entry); code != fuse.OK {
+		return code
 	}
 
-	if wfs.option.SSES3CSIWrite || fh.sseStage != nil || fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
-		// Plain zeros after an S3 object's ciphertext corrupt it, and a
-		// staged handle's size is its stage's, as in resizeEntry.
-		return fuse.ENOTSUP
+	if err := fh.cacheRemoteOnlyEntry(cancel); err != nil {
+		glog.Errorf("fallocate %s: %v", fh.FullPath(), err)
+		return fuse.EIO
+	}
+	entry = fh.GetEntry().GetEntry()
+	if code := wfs.refuseFallocate(fh, entry); code != fuse.OK {
+		return code
+	}
+	oldFileSize := uint64(fh.servedSize())
+	if newFileSize <= oldFileSize {
+		return fuse.OK
 	}
 
 	glog.V(4).Infof("Fallocate %s fh %d grow to %d", fh.FullPath(), fh.fh, newFileSize)
@@ -72,6 +78,7 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return writeErrorToFuseStatus(err)
 	}
 	entry.Attributes.FileSize = newFileSize
+	fh.noteGrow(newFileSize)
 	// The size it sets is not a record: the flush is the ordinary one.
 	fh.nonAppendWrite = true
 	// The writes that fill the range will not grow the file, so they charge
@@ -84,8 +91,21 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 	entry.Attributes.CtimeNs = int32(now.Nanosecond())
 	fh.GetEntry().UpdateEntry(filer.ResetResizedDigest)
 
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
+	fh.changedHere()
 	wfs.invalidateOpenMtimeCache(in.NodeId)
 
+	return fuse.OK
+}
+
+func (wfs *WFS) refuseFallocate(fh *FileHandle, entry *filer_pb.Entry) fuse.Status {
+	if wormEnforced, _ := wfs.wormEnforcedForEntry(fh.FullPath(), entry); wormEnforced {
+		return fuse.EPERM
+	}
+	if wfs.option.SSES3CSIWrite || fh.sseStage != nil || fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
+		// Plain zeros after an S3 object's ciphertext corrupt it, and a
+		// staged handle's size is its stage's, as in resizeEntry.
+		return fuse.ENOTSUP
+	}
 	return fuse.OK
 }

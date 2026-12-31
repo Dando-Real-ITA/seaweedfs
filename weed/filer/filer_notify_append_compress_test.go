@@ -43,10 +43,23 @@ func (m *assignMaster) Assign(ctx context.Context, req *master_pb.AssignRequest)
 
 type receivedPiece struct {
 	contentEncoding string
+	fsync           string
 	body            []byte
 }
 
-func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, receivedPiece, *filer_pb.FileChunk) {
+func uploadMetaLogPiece(t *testing.T, data []byte, rules ...*filer_pb.FilerConf_PathConf) (*master_pb.AssignRequest, receivedPiece, *filer_pb.FileChunk) {
+	t.Helper()
+	f, assigns, received := newMetaLogUploadFiler(t)
+	for _, rule := range rules {
+		require.NoError(t, f.FilerConf.SetLocationConf(rule))
+	}
+
+	chunk, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), data)
+	require.NoError(t, err)
+	return <-assigns, <-received, chunk
+}
+
+func newMetaLogUploadFiler(t *testing.T) (*Filer, <-chan *master_pb.AssignRequest, <-chan receivedPiece) {
 	t.Helper()
 	received := make(chan receivedPiece, 1)
 	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +69,7 @@ func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, re
 		require.NoError(t, err)
 		body, err := io.ReadAll(p)
 		require.NoError(t, err)
-		received <- receivedPiece{contentEncoding: p.Header.Get("Content-Encoding"), body: body}
+		received <- receivedPiece{contentEncoding: p.Header.Get("Content-Encoding"), fsync: r.URL.Query().Get("fsync"), body: body}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(operation.UploadResult{Size: uint32(len(body))})
 	}))
@@ -69,10 +82,7 @@ func uploadMetaLogPiece(t *testing.T, data []byte) (*master_pb.AssignRequest, re
 	}
 	f, _ := newFilerWithMaster(t, master)
 	f.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
-
-	chunk, _, err := f.assignAndUpload(context.Background(), string(appendTestLog), data)
-	require.NoError(t, err)
-	return <-master.requests, <-received, chunk
+	return f, master.requests, received
 }
 
 func metaLogRecords(t *testing.T, n int) []byte {
@@ -185,7 +195,7 @@ func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
 	}))
 
 	ctx := context.Background()
-	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("x")))
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("x"), 0))
 
 	own, shared := <-master.requests, <-master.requests
 	assert.Equal(t, "filer-meta", own.GetCollection())
@@ -206,14 +216,25 @@ func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
 		LocationPrefix: SystemLogDir + "/",
 		Ttl:            "1h",
 	}))
-	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("y")))
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("y"), 0))
 	assert.Equal(t, "2d", (<-master.requests).GetTtl())
-	require.NoError(t, f.appendToFile(ctx, SystemLogDir+"/2026-11-05/10-01.00000001", []byte("z")))
+	require.NoError(t, f.appendToFile(ctx, SystemLogDir+"/2026-11-05/10-01.00000001", []byte("z"), 0))
 	assert.Equal(t, "1h", (<-master.requests).GetTtl())
 
 	f.FilerConf.DeleteLocationConf(SystemLogDir + "/")
-	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("w")))
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("w"), 0))
 	assert.Equal(t, "2d", (<-master.requests).GetTtl(), "removing the rule must not strand a permanent chunk")
+
+	// The clock was set back after the records were stamped. A reader goes by the
+	// time of the chunk, the file expires with the chunk it was uploaded in.
+	stamped := time.Now().Add(5 * time.Minute)
+	setBack := util.FullPath(SystemLogDir + "/2026-11-05/10-06.00000001")
+	require.NoError(t, f.appendToFile(ctx, string(setBack), []byte("v"), stamped.UnixNano()))
+	<-master.requests
+	entry, err = f.FindEntry(ctx, setBack)
+	require.NoError(t, err)
+	assert.Equal(t, stamped.UnixNano(), entry.GetChunks()[0].ModifiedTsNs)
+	assert.False(t, entry.Crtime.After(time.Now()))
 }
 
 func TestMetaLogPieceFallsBackWhileMetaCollectionKeepsGrowing(t *testing.T) {
@@ -324,4 +345,14 @@ func TestMetaLogAssignWithoutOwnCollection(t *testing.T) {
 	requests, _ = f.metaLogAssignRequests(string(appendTestLog), 1)
 	require.Len(t, requests, 1)
 	assert.Equal(t, uint32(2), requests[0].WritableVolumeCount)
+}
+
+func TestMetaLogPieceUploadHonorsThePathFsyncRule(t *testing.T) {
+	data := metaLogRecords(t, 1)
+
+	_, piece, _ := uploadMetaLogPiece(t, data, &filer_pb.FilerConf_PathConf{LocationPrefix: "/topics/", Fsync: proto.Bool(true)})
+	assert.Equal(t, "true", piece.fsync)
+
+	_, piece, _ = uploadMetaLogPiece(t, data, &filer_pb.FilerConf_PathConf{LocationPrefix: "/buckets/", Fsync: proto.Bool(true)})
+	assert.Empty(t, piece.fsync, "a rule on another path must not sync the log")
 }

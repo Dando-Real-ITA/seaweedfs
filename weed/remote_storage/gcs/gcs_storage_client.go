@@ -249,14 +249,8 @@ func (gcs *gcsRemoteStorageClient) StatFile(loc *remote_pb.RemoteStorageLocation
 
 func (gcs *gcsRemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (data []byte, err error) {
 
-	key := loc.Path[1:]
-	// read the stored bytes: decompressive transcoding of gzip-encoded objects
-	// breaks range reads and returns sizes that disagree with RemoteSize
-	rangeReader, readErr := gcs.client.Bucket(loc.Bucket).Object(key).ReadCompressed(true).NewRangeReader(context.Background(), offset, size)
+	rangeReader, readErr := gcs.ReadFileAsStream(context.Background(), loc, offset, size)
 	if readErr != nil {
-		if errors.Is(readErr, storage.ErrObjectNotExist) {
-			return nil, gcs.missingObjectError(context.Background(), loc)
-		}
 		return nil, readErr
 	}
 	data, err = io.ReadAll(rangeReader)
@@ -270,10 +264,29 @@ func (gcs *gcsRemoteStorageClient) ReadFile(loc *remote_pb.RemoteStorageLocation
 
 func (gcs *gcsRemoteStorageClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (reader io.ReadCloser, err error) {
 	key := loc.Path[1:]
-	reader, err = gcs.client.Bucket(loc.Bucket).Object(key).ReadCompressed(true).NewRangeReader(ctx, offset, size)
+	object := gcs.client.Bucket(loc.Bucket).Object(key)
+	if loc.IfMatchEtag != "" {
+		// a read takes the generation as its condition, not the ETag
+		var attr *storage.ObjectAttrs
+		if attr, err = object.Attrs(ctx); err == nil {
+			if attr.Etag != loc.IfMatchEtag {
+				return nil, remote_storage.ErrRemoteObjectChanged
+			}
+			object = object.If(storage.Conditions{GenerationMatch: attr.Generation})
+		}
+	}
+	if err == nil {
+		// read the stored bytes: decompressive transcoding of gzip-encoded objects
+		// breaks range reads and returns sizes that disagree with RemoteSize
+		reader, err = object.ReadCompressed(true).NewRangeReader(ctx, offset, size)
+	}
 	if err != nil {
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return nil, gcs.missingObjectError(ctx, loc)
+		}
+		var gerr *googleapi.Error
+		if errors.As(err, &gerr) && gerr.Code == http.StatusPreconditionFailed {
+			return nil, remote_storage.ErrRemoteObjectChanged
 		}
 		return nil, fmt.Errorf("failed to open stream for %s%s: %w", loc.Bucket, loc.Path, err)
 	}
@@ -475,9 +488,32 @@ func (gcs *gcsRemoteStorageClient) CreateBucket(name string) (err error) {
 	}
 	err = gcs.client.Bucket(name).Create(context.Background(), gcs.projectID, &storage.BucketAttrs{})
 	if err != nil {
+		var gerr *googleapi.Error
+		if errors.As(err, &gerr) && gerr.Code == http.StatusConflict {
+			ours, listErr := gcs.hasBucket(name)
+			if ours {
+				return nil
+			}
+			if listErr != nil {
+				return fmt.Errorf("create bucket %s: %v, and list the buckets of the project: %v", name, err, listErr)
+			}
+			return fmt.Errorf("create bucket %s: %w: %v", name, remote_storage.ErrBucketNameTaken, err)
+		}
 		return fmt.Errorf("create bucket %s: %v", name, err)
 	}
 	return
+}
+
+// hasBucket tells whether the bucket is one of the project's. All projects share
+// the names, so a conflict can also mean that another project has it.
+func (gcs *gcsRemoteStorageClient) hasBucket(name string) (bool, error) {
+	iter := gcs.client.Buckets(context.Background(), gcs.projectID)
+	iter.Prefix = name
+	first, err := iter.Next() // in the order of the names
+	if err == iterator.Done {
+		return false, nil
+	}
+	return err == nil && first.Name == name, err
 }
 
 func (gcs *gcsRemoteStorageClient) DeleteBucket(name string) (err error) {

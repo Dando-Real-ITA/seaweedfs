@@ -74,7 +74,10 @@ type ISCSIAuth struct {
 }
 
 type MountUtil interface {
-	FormatAndMount(ctx context.Context, device, target, fsType string) error
+	// FormatAndMount mounts the fsType filesystem of device at target with
+	// mountOptions. A device that reads empty gets one first, from mkfs with
+	// mkfsOptions. Without a filesystem, data on it or a failed read is an error.
+	FormatAndMount(ctx context.Context, device, target, fsType string, mkfsOptions, mountOptions []string) error
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
 	IsMounted(ctx context.Context, target string) (bool, error)
@@ -85,6 +88,17 @@ type MountUtil interface {
 	// target (IQN or NQN) of the block device mounted at target. A device
 	// whose target is unreadable or not unique is an error.
 	MountedTarget(ctx context.Context, target string) (transport, iqnOrNQN string, err error)
+	// FilesystemUsage reads how full the filesystem holding path is; a path
+	// that does not exist is os.ErrNotExist.
+	FilesystemUsage(ctx context.Context, path string) (FilesystemUsage, error)
+}
+
+// FilesystemUsage is what statfs reports of a filesystem. The available bytes
+// are those an unprivileged user can still write, so used and available may
+// add up to less than the total.
+type FilesystemUsage struct {
+	TotalBytes, UsedBytes, AvailableBytes int64
+	TotalInodes, UsedInodes, FreeInodes   int64
 }
 
 type stagedVolumeInfo struct {
@@ -189,6 +203,10 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 	}
 	if req.GetVolumeCapability() == nil {
 		return nil, status.Error(codes.InvalidArgument, "volume capability is required")
+	}
+	// Staging formats the device, which a raw block volume must not be.
+	if req.GetVolumeCapability().GetBlock() != nil {
+		return nil, status.Error(codes.InvalidArgument, "raw block volumes are not supported")
 	}
 	if s.mountUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "node attach utilities are not configured")
@@ -390,14 +408,11 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	if err := os.MkdirAll(stagingPath, 0o750); err != nil {
 		return nil, status.Errorf(codes.Internal, "create staging dir: %v", err)
 	}
-	fsType := "ext4"
-	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
-		fsType = mnt.FsType
-	}
+	fsType, mkfsOptions, mountOptions := requestedFilesystem(req)
 	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
 		return nil, err
 	}
-	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
+	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType, mkfsOptions, mountOptions); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
 	keepPaths, err = s.commitStageRecord(ctx, nodeRecord{VolumeID: volumeID, Transport: transportISCSI, Target: iqn,
@@ -593,14 +608,11 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err := os.MkdirAll(stagingPath, 0o750); err != nil {
 		return nil, status.Errorf(codes.Internal, "create staging dir: %v", err)
 	}
-	fsType := "ext4"
-	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
-		fsType = mnt.FsType
-	}
+	fsType, mkfsOptions, mountOptions := requestedFilesystem(req)
 	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
 		return nil, err
 	}
-	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
+	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType, mkfsOptions, mountOptions); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
 	keepPaths, err = s.commitStageRecord(ctx, nodeRecord{VolumeID: volumeID, Transport: transportNVMe, Target: nqn,
@@ -1227,9 +1239,46 @@ func (s *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csipb.NodeUnp
 	return &csipb.NodeUnpublishVolumeResponse{}, nil
 }
 
+// NodeGetVolumeStats reports how full a mounted volume is. Kubelet asks for the
+// path it published and exports the answer as kubelet_volume_stats_*.
+func (s *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csipb.NodeGetVolumeStatsRequest) (*csipb.NodeGetVolumeStatsResponse, error) {
+	volumeID, path := req.GetVolumeId(), req.GetVolumePath()
+	if volumeID == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
+	}
+	if path == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume path is required")
+	}
+	if s.mountUtil == nil {
+		return nil, status.Error(codes.FailedPrecondition, "mount utility is not configured")
+	}
+	usage, err := s.mountUtil.FilesystemUsage(ctx, path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, status.Errorf(codes.NotFound, "volume %s has no path %q", volumeID, path)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "read usage of %s: %v", path, err)
+	}
+	// Asked after the read: when an unpublish came first, the figures are those
+	// of the filesystem under the mount point, and the path is not mounted now.
+	// Kubelet asks only for a path whose publish has returned.
+	mounted, err := s.mountUtil.IsMounted(ctx, path)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "check mount: %v", err)
+	}
+	if !mounted {
+		return nil, status.Errorf(codes.NotFound, "volume %s is not mounted at %q", volumeID, path)
+	}
+	return &csipb.NodeGetVolumeStatsResponse{Usage: []*csipb.VolumeUsage{
+		{Unit: csipb.VolumeUsage_BYTES, Total: usage.TotalBytes, Used: usage.UsedBytes, Available: usage.AvailableBytes},
+		{Unit: csipb.VolumeUsage_INODES, Total: usage.TotalInodes, Used: usage.UsedInodes, Available: usage.FreeInodes},
+	}}, nil
+}
+
 func (s *NodeServer) NodeGetCapabilities(context.Context, *csipb.NodeGetCapabilitiesRequest) (*csipb.NodeGetCapabilitiesResponse, error) {
 	caps := []csipb.NodeServiceCapability_RPC_Type{
 		csipb.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
+		csipb.NodeServiceCapability_RPC_GET_VOLUME_STATS,
 	}
 	out := make([]*csipb.NodeServiceCapability, 0, len(caps))
 	for _, capType := range caps {
@@ -1250,6 +1299,17 @@ func (s *NodeServer) NodeGetInfo(context.Context, *csipb.NodeGetInfoRequest) (*c
 			fmt.Sprintf("topology.%s/node", DriverName): s.nodeID,
 		}},
 	}, nil
+}
+
+// requestedFilesystem is the filesystem a stage asks for: ext4 when the claim
+// names no type, the mkfs options of its StorageClass, its mount options.
+func requestedFilesystem(req *csipb.NodeStageVolumeRequest) (fsType string, mkfsOptions, mountOptions []string) {
+	mnt := req.GetVolumeCapability().GetMount()
+	fsType = mnt.GetFsType()
+	if fsType == "" {
+		fsType = "ext4"
+	}
+	return fsType, strings.Fields(req.GetVolumeContext()[mkfsOptionsContextKey]), mnt.GetMountFlags()
 }
 
 func iscsiFromContext(ctx map[string]string) (portal, iqn string) {

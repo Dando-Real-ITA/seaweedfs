@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -66,13 +67,14 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 	var ready []restorableChunk
 	mayHold := false
 	seen := make(map[string]bool)
+	c.startRestorePass()
 	for _, chunk := range missing {
 		fileId := chunk.GetFileIdString()
 		if seen[fileId] {
 			continue
 		}
 		seen[fileId] = true
-		_, collection, err := c.readRestorableNeedle(chunk)
+		collection, err := c.checkRestorable(path, chunk)
 		if err != nil {
 			fmt.Fprintf(c.writer, "%s %s chunk %s: %v\n", w.unable, path, fileId, err)
 			mayHold = mayHold || restoreSourceMayHold(err)
@@ -120,12 +122,13 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 			return false, true
 		}
 	}
-	newFileIds := make(map[string]string)
+	newFileIds := make(map[string]restoredNeedle)
 	var uploaded []orphanedNeedle
+	c.startRestorePass()
 	for _, r := range ready {
 		// read again rather than held, so one needle at a time is in memory
 		oldFileId := r.chunk.GetFileIdString()
-		n, _, err := c.readRestorableNeedle(r.chunk)
+		n, copied, err := c.readRestoredNeedle(path, r.chunk)
 		var fileId string
 		if err == nil {
 			fileId, err = c.uploadRestored(restoreTarget{path, r.collection, ttlSec}, n.Data, n.IsCompressed(), restoreMimeType(n))
@@ -134,7 +137,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 			fmt.Fprintf(c.writer, "not %s %s chunk %s: %v\n", w.past, path, oldFileId, err)
 			continue
 		}
-		newFileIds[oldFileId] = fileId
+		newFileIds[oldFileId] = restoredNeedle{fileId: fileId, copied: copied}
 		uploaded = append(uploaded, newOrphanedNeedle(fileId))
 	}
 	if len(newFileIds) == 0 {
@@ -145,9 +148,9 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 	applied := make(map[string]string)
 	for i, chunk := range updated.Chunks {
 		oldFileId := chunk.GetFileIdString()
-		if fileId, found := newFileIds[oldFileId]; found {
-			updated.Chunks[i] = withFileId(chunk, fileId)
-			applied[oldFileId] = fileId
+		if restored, found := newFileIds[oldFileId]; found {
+			updated.Chunks[i] = restored.repoint(chunk)
+			applied[oldFileId] = restored.fileId
 		} else if chunk.IsChunkManifest {
 			rewritten, manifestUploads, err := c.rewriteRestoredManifest(restoreTarget{path, ready[0].collection, ttlSec}, chunk, newFileIds, applied)
 			if err != nil {
@@ -164,7 +167,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 	for _, oldFileId := range slices.Sorted(maps.Keys(newFileIds)) {
 		if _, found := applied[oldFileId]; !found {
 			fmt.Fprintf(c.writer, "not %s %s chunk %s: no chunk list it is in could be rewritten\n", w.past, path, oldFileId)
-			unused = append(unused, newOrphanedNeedle(newFileIds[oldFileId]))
+			unused = append(unused, newOrphanedNeedle(newFileIds[oldFileId].fileId))
 		}
 	}
 	deleteOrphanedNeedles(c.env, path, unused, true)
@@ -200,7 +203,7 @@ func (c *commandFsVerify) restoreEntry(path util.FullPath, attr *filer_pb.FuseAt
 		return false, true
 	}
 	for _, oldFileId := range slices.Sorted(maps.Keys(applied)) {
-		fmt.Fprintf(c.writer, "%s %s chunk %s -> %s\n", w.past, path, oldFileId, applied[oldFileId])
+		fmt.Fprintf(c.writer, "%s %s chunk %s -> %s%s\n", w.past, path, oldFileId, applied[oldFileId], newFileIds[oldFileId].from())
 	}
 	for _, r := range ready {
 		if _, found := applied[r.chunk.GetFileIdString()]; found && r.chunk.IsChunkManifest {
@@ -219,6 +222,37 @@ func (c *commandFsVerify) pathRuleTtlSec(path util.FullPath) (int32, error) {
 	}
 	ttl, _ := needle.ReadTTL(fc.MatchStorageRule(string(path)).GetTtl())
 	return int32(ttl.Minutes()) * 60, nil
+}
+
+// startRestorePass tells a copy source that a pass over the missing chunks
+// of an entry starts.
+func (c *commandFsVerify) startRestorePass() {
+	if copies, ok := c.restore.(copyNeedleSource); ok {
+		copies.startPass()
+	}
+}
+
+// checkRestorable tells whether a missing chunk can be restored, and to which
+// collection. A copy in another cluster is only found here: its needle comes
+// over the network, so this command reads it once, when it is restored.
+func (c *commandFsVerify) checkRestorable(path util.FullPath, chunk *filer_pb.FileChunk) (string, error) {
+	if copies, ok := c.restore.(copyNeedleSource); ok {
+		_, err := copies.findCopy(path, chunk)
+		return c.restore.collection(needle.VolumeId(chunk.Fid.GetVolumeId())), err
+	}
+	_, collection, err := c.readRestorableNeedle(chunk)
+	return collection, err
+}
+
+// readRestoredNeedle reads the needle a missing chunk is restored from: its
+// own from the restore source, or its copy's from a copy source, which also
+// names the copy.
+func (c *commandFsVerify) readRestoredNeedle(path util.FullPath, chunk *filer_pb.FileChunk) (*needle.Needle, *chunkCopy, error) {
+	if copies, ok := c.restore.(copyNeedleSource); ok {
+		return copies.readCopy(path, chunk)
+	}
+	n, _, err := c.readRestorableNeedle(chunk)
+	return n, nil, err
 }
 
 // readRestorableNeedle reads a missing chunk's needle from the restore source
@@ -277,16 +311,25 @@ func checkRestoredContent(chunk *filer_pb.FileChunk, n *needle.Needle) error {
 // against MD5 and truncated SHA-256 of data. Other ETags, like the needle CRC
 // older writers recorded, say nothing about the content and pass.
 func chunkETagMatches(etag string, data []byte) bool {
-	digest, err := base64.StdEncoding.DecodeString(etag)
-	if err != nil || len(digest) != 16 {
-		if digest, err = hex.DecodeString(etag); err != nil || len(digest) != 16 {
-			return true
-		}
+	digest := etagDigest(etag)
+	if digest == nil {
+		return true
 	}
 	if bytes.Equal(digest, util.Md5For(util.DigestSha256, data)) {
 		return true
 	}
 	return util.CheckDigest(util.DigestMd5) == nil && bytes.Equal(digest, util.Md5For(util.DigestMd5, data))
+}
+
+// etagDigest is the 16-byte digest an ETag holds, base64 or hex, or nil.
+func etagDigest(etag string) []byte {
+	digest, err := base64.StdEncoding.DecodeString(etag)
+	if err != nil || len(digest) != 16 {
+		if digest, err = hex.DecodeString(etag); err != nil || len(digest) != 16 {
+			return nil
+		}
+	}
+	return digest
 }
 
 // restoreMimeType keeps the needle's mime unless the volume server would gzip
@@ -300,6 +343,36 @@ func restoreMimeType(n *needle.Needle) string {
 		return "application/octet-stream"
 	}
 	return mimeType
+}
+
+// restoredNeedle is the new needle of a restored chunk and, for a chunk
+// restored from a copy in another cluster, the copy.
+type restoredNeedle struct {
+	fileId string
+	copied *chunkCopy
+}
+
+// from names the copy a chunk was restored from, and how it was found.
+func (r restoredNeedle) from() string {
+	if r.copied == nil {
+		return ""
+	}
+	return fmt.Sprintf(" from copy %s, found by %s", r.copied.chunk.GetFileIdString(), r.copied.foundBy)
+}
+
+// repoint points a restored chunk at its new needle. A chunk restored from a
+// copy gets the copy as its source, as filer.sync records the chunk it copies
+// from: the copy still names the lost file id, so a later loss finds it only
+// this way. A chunk that names a source keeps it: in two-way sync that is the
+// copy already, and a third cluster's chunk is what filer.sync from there
+// matches its updates and deletes by.
+func (r restoredNeedle) repoint(chunk *filer_pb.FileChunk) *filer_pb.FileChunk {
+	repointed := withFileId(chunk, r.fileId)
+	if r.copied != nil && sourceFidOf(chunk) == nil {
+		repointed.SourceFid = proto.Clone(r.copied.chunk.Fid).(*filer_pb.FileId)
+		repointed.SourceFileId = ""
+	}
+	return repointed
 }
 
 func withFileId(chunk *filer_pb.FileChunk, fileId string) *filer_pb.FileChunk {
@@ -318,7 +391,7 @@ func newOrphanedNeedle(fileId string) orphanedNeedle {
 // manifests included, and stores the result as a new manifest needle. It
 // returns nil when the manifest holds none of newFileIds, and the manifest
 // needles it uploaded otherwise.
-func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest *filer_pb.FileChunk, newFileIds, applied map[string]string) (*filer_pb.FileChunk, []orphanedNeedle, error) {
+func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest *filer_pb.FileChunk, newFileIds map[string]restoredNeedle, applied map[string]string) (*filer_pb.FileChunk, []orphanedNeedle, error) {
 	if len(manifest.CipherKey) > 0 {
 		return nil, nil, errors.New("encrypted manifest")
 	}
@@ -334,9 +407,9 @@ func (c *commandFsVerify) rewriteRestoredManifest(target restoreTarget, manifest
 	}
 	for i, chunk := range held {
 		oldFileId := chunk.GetFileIdString()
-		if fileId, found := newFileIds[oldFileId]; found {
-			held[i] = withFileId(chunk, fileId)
-			repointed[oldFileId] = fileId
+		if restored, found := newFileIds[oldFileId]; found {
+			held[i] = restored.repoint(chunk)
+			repointed[oldFileId] = restored.fileId
 		} else if chunk.IsChunkManifest {
 			nested, nestedUploads, err := c.rewriteRestoredManifest(target, chunk, newFileIds, repointed)
 			if err != nil {
@@ -394,48 +467,93 @@ func (c *commandFsVerify) uploadRestoredBytesWithAuthAvoidFlags(ctx context.Cont
 	if err != nil {
 		return "", "", fmt.Errorf("assign volume: %w", err)
 	}
-	uploader, err := operation.NewUploader()
-	if err != nil {
-		return "", "", err
-	}
-	url := fmt.Sprintf("http://%s/%s", c.env.AdjustedUrl(assign.Location), assign.FileId)
-	if volumeManifest {
-		parsed, err := neturl.Parse(url)
-		if err != nil {
-			return "", "", fmt.Errorf("parse assigned volume URL: %w", err)
-		}
-		query := parsed.Query()
-		query.Set("cm", "true")
-		parsed.RawQuery = query.Encode()
-		url = parsed.String()
-	}
-	option := &operation.UploadOption{
-		UploadUrl:         url,
-		MimeType:          mimeType,
-		IsInputCompressed: gzipped,
-		Jwt:               volumeWriteJwt(assign.Auth, assign.FileId),
-	}
-	if !gzipped {
-		// keeps the uploader from compressing; the checksum it computes
-		// on its regular path is supplied here
-		option.IsReplication = true
-		option.ContentCrc32c = needle.ContentCrc32c(data)
-	}
-	result, err := uploader.UploadData(ctx, data, option)
-	if err == nil && result.Error != "" {
-		err = errors.New(result.Error)
-	}
+	locations, err := restoredHolders(assign)
 	if err == nil {
-		err = readBackRestoredContext(ctx, url, assign.FileId, data, gzipped, volumeManifest)
-	}
-	if err == nil && volumeManifest {
-		err = verifyRestoredVolumeManifestFlag(ctx, url, assign.FileId)
+		holders := make([]string, len(locations))
+		for i, location := range locations {
+			holders[i] = c.env.AdjustedUrl(location)
+		}
+		err = writeRestoredToHolders(ctx, holders, assign, data, gzipped, mimeType, volumeManifest)
 	}
 	if err != nil {
 		deleteOrphanedNeedles(c.env, target.path, []orphanedNeedle{newOrphanedNeedle(assign.FileId)}, true)
 		return "", "", fmt.Errorf("upload %s: %w", assign.FileId, err)
 	}
 	return assign.FileId, assign.Auth, nil
+}
+
+// restoredHolders lists every server holding a copy of the assigned volume.
+// An assignment that names fewer holders than its replication keeps copies is
+// refused, as writing only those would leave the restored needle
+// under-replicated.
+func restoredHolders(assign *filer_pb.AssignVolumeResponse) ([]*filer_pb.Location, error) {
+	holders := []*filer_pb.Location{assign.Location}
+	for _, replica := range assign.Replicas {
+		if replica.GetUrl() != "" && !slices.ContainsFunc(holders, func(h *filer_pb.Location) bool { return h.Url == replica.Url }) {
+			holders = append(holders, replica)
+		}
+	}
+	if assign.Replication == "" {
+		return holders, nil
+	}
+	placement, err := super_block.NewReplicaPlacementFromString(assign.Replication)
+	if err != nil {
+		return nil, fmt.Errorf("parse assigned replication %q: %w", assign.Replication, err)
+	}
+	if copies := placement.GetCopyCount(); len(holders) < copies {
+		return nil, fmt.Errorf("assignment names %d holders, replication %s keeps %d copies", len(holders), assign.Replication, copies)
+	}
+	return holders, nil
+}
+
+// writeRestoredToHolders writes the needle to each holder itself and reads it
+// back from each: type=replicate keeps a volume server from re-deriving the
+// payload's compression and mime, but also from forwarding to its replicas.
+// The caller deletes the needle from every holder when this fails.
+func writeRestoredToHolders(ctx context.Context, holders []string, assign *filer_pb.AssignVolumeResponse, data []byte, gzipped bool, mimeType string, volumeManifest bool) error {
+	uploader, err := operation.NewUploader()
+	if err != nil {
+		return err
+	}
+	for _, holder := range holders {
+		readURL := fmt.Sprintf("http://%s/%s", holder, assign.FileId)
+		query := neturl.Values{}
+		query.Set("type", "replicate")
+		query.Set(operation.ReplicateSourceParam, operation.ReplicateSourceClient)
+		if volumeManifest {
+			query.Set("cm", "true")
+			readURL += "?cm=true"
+		}
+		if assign.Fsync {
+			query.Set("fsync", "true")
+		}
+		option := &operation.UploadOption{
+			UploadUrl:         fmt.Sprintf("http://%s/%s?%s", holder, assign.FileId, query.Encode()),
+			MimeType:          mimeType,
+			IsInputCompressed: gzipped,
+			Jwt:               volumeWriteJwt(assign.Auth, assign.FileId),
+		}
+		if !gzipped {
+			// keeps the uploader from compressing; the checksum it computes
+			// on its regular path is supplied here
+			option.IsReplication = true
+			option.ContentCrc32c = needle.ContentCrc32c(data)
+		}
+		result, err := uploader.UploadData(ctx, data, option)
+		if err == nil && result.Error != "" {
+			err = errors.New(result.Error)
+		}
+		if err == nil {
+			err = readBackRestoredContext(ctx, readURL, assign.FileId, data, gzipped, volumeManifest)
+		}
+		if err == nil && volumeManifest {
+			err = verifyRestoredVolumeManifestFlag(ctx, readURL, assign.FileId)
+		}
+		if err != nil {
+			return fmt.Errorf("holder %s: %w", holder, err)
+		}
+	}
+	return nil
 }
 
 // shadowedAssignAttempts bounds how often an assignment on a shadowed volume

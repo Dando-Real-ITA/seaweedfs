@@ -8,16 +8,28 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 )
+
+// requireTopic fails for a topic that does not exist, and with ErrNotLeaderOrFollower while no broker can tell.
+func (h *SeaweedMQHandler) requireTopic(topic string) error {
+	exists, err := h.topicExists(topic)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrNotLeaderOrFollower, err)
+	}
+	if !exists {
+		return fmt.Errorf("topic %s does not exist", topic)
+	}
+	return nil
+}
 
 // GetStoredRecords retrieves records from SeaweedMQ using the proper subscriber API
 // ctx controls the fetch timeout (should match Kafka fetch request's MaxWaitTime)
 func (h *SeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, partition int32, fromOffset int64, maxRecords int) ([]SMQRecord, error) {
 	glog.V(4).Infof("[FETCH] GetStoredRecords: topic=%s partition=%d fromOffset=%d maxRecords=%d", topic, partition, fromOffset, maxRecords)
 
-	// Verify topic exists
-	if !h.TopicExists(topic) {
-		return nil, fmt.Errorf("topic %s does not exist", topic)
+	if err := h.requireTopic(topic); err != nil {
+		return nil, err
 	}
 
 	// CRITICAL: Use per-connection BrokerClient to prevent gRPC stream interference
@@ -139,8 +151,12 @@ func (h *SeaweedMQHandler) GetStoredRecords(ctx context.Context, topic string, p
 // ALWAYS queries SMQ broker directly - no ledger involved
 func (h *SeaweedMQHandler) GetEarliestOffset(topic string, partition int32) (int64, error) {
 
-	// Check if topic exists
-	if !h.TopicExists(topic) {
+	// Check if topic exists. A broker that cannot tell is an error, not an empty topic.
+	exists, err := h.topicExists(topic)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
 		return 0, nil // Empty topic starts at offset 0
 	}
 
@@ -160,8 +176,12 @@ func (h *SeaweedMQHandler) GetEarliestOffset(topic string, partition int32) (int
 // GetLatestOffset returns the latest available offset for a topic partition
 // ALWAYS queries SMQ broker directly - no ledger involved
 func (h *SeaweedMQHandler) GetLatestOffset(topic string, partition int32) (int64, error) {
-	// Check if topic exists
-	if !h.TopicExists(topic) {
+	// Check if topic exists. A broker that cannot tell is an error, not an empty topic.
+	exists, err := h.topicExists(topic)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
 		return 0, nil // Empty topic
 	}
 
@@ -220,83 +240,30 @@ func (h *SeaweedMQHandler) GetFilerAddress() string {
 	return ""
 }
 
-// ProduceRecord publishes a record to SeaweedMQ and lets SMQ generate the offset
+// ProduceRecords publishes the records of a batch to SeaweedMQ in order and lets SMQ generate the
+// offsets. It returns the offset of the first record.
 // ctx controls the publish timeout - if client cancels, broker operation is cancelled
-func (h *SeaweedMQHandler) ProduceRecord(ctx context.Context, topic string, partition int32, key []byte, value []byte) (int64, error) {
-	if len(key) > 0 {
+func (h *SeaweedMQHandler) ProduceRecords(ctx context.Context, topic string, partition int32, records []*mq_pb.DataMessage) (int64, error) {
+	if err := h.requireTopic(topic); err != nil {
+		return 0, err
 	}
-	if len(value) > 0 {
-	} else {
-	}
-
-	// Verify topic exists
-	if !h.TopicExists(topic) {
-		return 0, fmt.Errorf("topic %s does not exist", topic)
-	}
-
-	// Get current timestamp
-	timestamp := time.Now().UnixNano()
-
-	// Publish to SeaweedMQ and let SMQ generate the offset
-	var smqOffset int64
-	var publishErr error
 	if h.brokerClient == nil {
-		publishErr = fmt.Errorf("no broker client available")
-	} else {
-		smqOffset, publishErr = h.brokerClient.PublishRecord(ctx, topic, partition, key, value, timestamp)
+		return 0, fmt.Errorf("failed to publish to SeaweedMQ: no broker client available")
 	}
+
+	baseOffset, publishErr := h.brokerClient.PublishRecords(ctx, topic, partition, records)
+
+	// Invalidate HWM cache for this partition to ensure fresh reads
+	// This is critical for read-your-own-write scenarios (e.g., Schema Registry)
+	cacheKey := fmt.Sprintf("%s:%d", topic, partition)
+	h.hwmCacheMu.Lock()
+	delete(h.hwmCache, cacheKey)
+	h.hwmCacheMu.Unlock()
 
 	if publishErr != nil {
 		return 0, fmt.Errorf("failed to publish to SeaweedMQ: %w", publishErr)
 	}
-
-	// SMQ should have generated and returned the offset - use it directly as the Kafka offset
-
-	// Invalidate HWM cache for this partition to ensure fresh reads
-	// This is critical for read-your-own-write scenarios (e.g., Schema Registry)
-	cacheKey := fmt.Sprintf("%s:%d", topic, partition)
-	h.hwmCacheMu.Lock()
-	delete(h.hwmCache, cacheKey)
-	h.hwmCacheMu.Unlock()
-
-	return smqOffset, nil
-}
-
-// ProduceRecordValue produces a record using RecordValue format to SeaweedMQ
-// ALWAYS uses broker's assigned offset - no ledger involved
-// ctx controls the publish timeout - if client cancels, broker operation is cancelled
-func (h *SeaweedMQHandler) ProduceRecordValue(ctx context.Context, topic string, partition int32, key []byte, recordValueBytes []byte) (int64, error) {
-	// Verify topic exists
-	if !h.TopicExists(topic) {
-		return 0, fmt.Errorf("topic %s does not exist", topic)
-	}
-
-	// Get current timestamp
-	timestamp := time.Now().UnixNano()
-
-	// Publish RecordValue to SeaweedMQ and get the broker-assigned offset
-	var smqOffset int64
-	var publishErr error
-	if h.brokerClient == nil {
-		publishErr = fmt.Errorf("no broker client available")
-	} else {
-		smqOffset, publishErr = h.brokerClient.PublishRecordValue(ctx, topic, partition, key, recordValueBytes, timestamp)
-	}
-
-	if publishErr != nil {
-		return 0, fmt.Errorf("failed to publish RecordValue to SeaweedMQ: %w", publishErr)
-	}
-
-	// SMQ broker has assigned the offset - use it directly as the Kafka offset
-
-	// Invalidate HWM cache for this partition to ensure fresh reads
-	// This is critical for read-your-own-write scenarios (e.g., Schema Registry)
-	cacheKey := fmt.Sprintf("%s:%d", topic, partition)
-	h.hwmCacheMu.Lock()
-	delete(h.hwmCache, cacheKey)
-	h.hwmCacheMu.Unlock()
-
-	return smqOffset, nil
+	return baseOffset, nil
 }
 
 // Ledger methods removed - SMQ broker handles all offset management directly

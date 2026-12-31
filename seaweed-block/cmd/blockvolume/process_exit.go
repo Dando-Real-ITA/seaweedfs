@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -58,11 +59,23 @@ type processExit struct {
 	startupCancel context.CancelFunc
 	observe       func(workspaceExit) <-chan struct{}
 	observed      <-chan struct{}
+	// named: this is a named volume's process (Block 1.2): its status 0 is
+	// a claim, judged in choose.
+	named bool
+	// managed: started by the manager (--wish). An outcome is only kept in chosen
+	// until the close is over, and told once, by supervise.
+	managed bool
+	chosen  workspaceExit
+	closeBy time.Time // the end of the time for the close, if a hold keeps to it
+	faults  chan *aFault
+	faulted bool                             // a disk fault ends the process; only the goroutine of supervise has it
+	worked  atomic.Bool                      // the work has returned
+	hold    atomic.Pointer[durable.HostHold] // says if the close was clean, once there is one
 }
 
 func newProcessExit(ctx context.Context) *processExit {
 	startupCtx, cancel := context.WithCancel(ctx)
-	return &processExit{parent: ctx, done: make(chan struct{}), decision: make(chan workspaceExit, 1), startupCtx: startupCtx, startupCancel: cancel}
+	return &processExit{faults: make(chan *aFault, 1), parent: ctx, done: make(chan struct{}), decision: make(chan workspaceExit, 1), startupCtx: startupCtx, startupCancel: cancel}
 }
 
 // INV-WS-STARTUP-RETRY-001: once the resource owner takes shutdown, startup
@@ -83,10 +96,25 @@ func (e *processExit) chooseChunkStartup(out workspaceExit) {
 func (e *processExit) choose(out workspaceExit) {
 	e.once.Do(func() {
 		signal.Ignore(syscall.SIGPIPE) // Cleanup output must not replace the chosen status.
-		if e.parent.Err() != nil {
+		// THE ONE DECISION POINT of the exit, written once. For a NAMED
+		// volume status 0 is a CLAIM (every acknowledged write is covered
+		// by the record): it stands only for a confirmed final cut or a
+		// confirmed seal (namedZeroClaims); any other status 0 is 75, and a
+		// nonzero decision is never rewritten, whatever the signal.
+		switch {
+		case e.named:
+			if out.code == 0 && !namedZeroClaims[out.reason] {
+				out = namedStopUndecidedExit(out.reason)
+			}
+		case e.parent.Err() != nil:
 			out = workspaceExit{reason: "signal"}
 		}
-		if e.observe != nil {
+		e.chosen = out
+		if h := e.hold.Load(); h != nil && e.managed {
+			e.closeBy = time.Now().Add(closeLimit(out)) // one time, for the close itself and for who waits for it
+			h.CloseBy(e.closeBy)
+		}
+		if e.observe != nil && !e.managed {
 			e.observed = e.observe(out)
 		}
 		e.decision <- out // exactly one send fits the buffer without blocking under a provider lock
@@ -97,9 +125,17 @@ func (e *processExit) choose(out workspaceExit) {
 // The original resource owner still drains everything. This outer process
 // owner bounds even a stuck Close or deferred cleanup; main alone calls Exit.
 func run(f flags) int {
+	return runWork(f, func(e *processExit) int { return runVolume(f, e) })
+}
+
+func runWork(f flags, work func(*processExit) int) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	return superviseProcessFor(ctx, f, func(e *processExit) int { return runVolume(f, e) })
+	e := newProcessExitFor(ctx, f)
+	code := e.superviseWork(ctx, f, work)
+	if !e.faulted { // else that would start the ordinary shutdown, whose last cut may write the record
+		stop()
+	}
+	return code
 }
 
 // INV-WS-STARTUP-RETRY-001: M2 process exit owns the cleanup bound.
@@ -108,15 +144,34 @@ func superviseProcess(ctx context.Context, work func(*processExit) int) int {
 }
 
 func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) int) int {
+	return newProcessExitFor(ctx, f).superviseWork(ctx, f, work)
+}
+
+func newProcessExitFor(ctx context.Context, f flags) *processExit {
 	e := newProcessExit(ctx)
+	e.named = f.namedVolume != ""
+	e.managed = f.wishFile != ""
 	e.observe = func(out workspaceExit) <-chan struct{} { return beginExitDiagnostics(f, out, os.Stderr) }
+	return e
+}
+
+func (e *processExit) superviseWork(ctx context.Context, f flags, work func(*processExit) int) int {
+	return e.supervise(f, func() int { return e.ordinary(ctx, f, work) })
+}
+
+// ordinary is every end that no disk fault made.
+func (e *processExit) ordinary(ctx context.Context, f flags, work func(*processExit) int) int {
 	defer func() {
 		if e.observed != nil {
 			<-e.observed
 		}
 	}()
 	finished := make(chan int, 1)
-	go func() { finished <- work(e) }()
+	go func() {
+		code := work(e)
+		e.worked.Store(true)
+		finished <- code
+	}()
 	var out workspaceExit
 	select {
 	case code := <-finished:
@@ -124,26 +179,76 @@ func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) i
 		case out = <-e.decision:
 			return reportWorkspaceExit(out)
 		default:
-			reason := "completed"
-			if code != 0 {
-				reason = "process_failed"
-			}
-			e.choose(workspaceExit{code: code, reason: reason})
-			out = <-e.decision
-			return out.code
+			return e.undecided(code)
 		}
 	case <-ctx.Done():
-		e.choose(workspaceExit{reason: "signal"})
-		out = <-e.decision
+		if f.namedVolume == "" {
+			e.choose(workspaceExit{reason: "signal"})
+			out = <-e.decision
+			break
+		}
+		// A named volume's stop decides its own exit, by its final cut
+		// (namedStopCut); a stop that does not finish ends at its limit.
+		limit := time.NewTimer(namedStopLimit + namedStopGrace)
+		defer limit.Stop()
+		select {
+		case out = <-e.decision:
+		case code := <-finished:
+			select {
+			case out = <-e.decision:
+				return reportWorkspaceExit(out)
+			default:
+				return e.undecided(code)
+			}
+		case <-limit.C:
+			e.choose(namedStopLimitExit())
+			out = <-e.decision
+		}
 	case out = <-e.decision:
 	}
-	if out.code == 0 {
+	if out.reason == "named_detached" { // the record is sealed: the close has a bound, then exit 0
+		timer := time.NewTimer(e.closeTime(out))
+		defer timer.Stop()
+		return finishWorkspaceExit(out, finished, timer.C)
+	}
+	if out.code == 0 && !e.named {
 		<-finished
 		return 0
 	}
-	timer := time.NewTimer(volume.WorkspaceDrainTimeout)
+	// A named volume's exit, 0 too (its final cut is confirmed; a close that
+	// does not return changes nothing of that), and every nonzero exit:
+	// the same bounded finish.
+	timer := time.NewTimer(e.closeTime(out))
 	defer timer.Stop()
 	return finishWorkspaceExit(out, finished, timer.C)
+}
+
+// closeTime is what is left of that time for the one who waits: less than all of it
+// if the word of the choice came late.
+func (e *processExit) closeTime(out workspaceExit) time.Duration {
+	if e.closeBy.IsZero() {
+		return closeLimit(out)
+	}
+	return time.Until(e.closeBy)
+}
+
+// closeLimit is the time that a close has after out was chosen.
+func closeLimit(out workspaceExit) time.Duration {
+	if out.reason == "named_detached" {
+		return namedDetachedCloseBound
+	}
+	return volume.WorkspaceDrainTimeout
+}
+
+// undecided is the exit of a work that returned code with no decision made
+// (for a named volume the decision point turns a status 0 into 75).
+func (e *processExit) undecided(code int) int {
+	out := workspaceExit{code: code, reason: "completed"}
+	if code != 0 {
+		out.reason = "process_failed"
+	}
+	e.choose(out)
+	return (<-e.decision).code
 }
 
 func finishWorkspaceExit(out workspaceExit, finished <-chan int, deadline <-chan time.Time) int {
@@ -235,13 +340,29 @@ type chunkRuntimeFenceProvider interface {
 // watchChunkRuntimeFence: a HEAD fence after startup, while the lease may
 // still be valid, ends the process with no restart (78 head_fenced): another
 // holder owns HEAD (INV-FE-PRIMARY-READY-OPERATIONAL-001). Workspace chunk
-// primaries only.
+// primaries, and a NAMED volume's process (Block 1.2): it has no
+// lease, and a holder that learned its record write can never land stops
+// serving and EXITS; it does not sit fenced. It learns only by its own
+// refused record write or its maintenance pass's read; this watcher polls
+// nothing in the store.
+//
+// A NAMED volume's lost binding ends the process with the restartable 75
+// binding_lost: the unit starts it again by name and its opening
+// decides from a fresh read (it serves only where the record is Live, names
+// this host and copy, and the local position is not behind; else a final
+// 78). The stop itself never decides "fenced for good".
 func watchChunkRuntimeFence(ctx context.Context, e *processExit, f flags, p chunkRuntimeFenceProvider) {
-	if !f.workspaceLease || f.durableImpl != "walstore-chunk" {
+	named := f.namedVolume != ""
+	if (!f.workspaceLease && !named) || f.durableImpl != "walstore-chunk" {
 		return
 	}
 	for {
 		if p.ChunkRuntimeFenced(f.volumeID) {
+			if named {
+				e.choose(workspaceExit{code: exitWorkspaceRetry, reason: "binding_lost", facts: holderExitFacts{HeadFenced: true},
+					detail: fmt.Sprintf("named volume %q lost its binding while running; it is started again by name and its opening decides from the record", f.namedVolume)})
+				return
+			}
 			e.choose(workspaceExit{code: exitWorkspaceSuperseded, reason: "head_fenced", facts: holderExitFacts{HeadFenced: true}})
 			return
 		}
@@ -255,11 +376,38 @@ func watchChunkRuntimeFence(ctx context.Context, e *processExit, f flags, p chun
 	}
 }
 
+// namedDetachedCloseBound bounds the close after a named detach's seal: the
+// process exits 0 within it even if a guest or the store hangs the close. It
+// sits inside a unit's stop budget (TimeoutStopSec 30 s) and under the 20 s a
+// graceful stop is allowed: a stop that arrives during this close finds the
+// exit already chosen and waits no longer than this bound. A stop that wins
+// the race BEFORE the seal is told exits as a stop; it proves nothing about
+// a seal already sent (the record may still become Detached), so its exit
+// line never says the record stayed Live.
+var namedDetachedCloseBound = 10 * time.Second // a var only so a test can shorten it
+
+// namedDetachedExit: a NAMED volume's process ends with status 0 once a
+// detach through its entry sealed the record by this holder's own write and
+// the answer was written: the stop waiter returns, the
+// frontends close the guests' connections, the provider closes, and the
+// process exits 0, so a unit restarting on failure does not start it again.
+// A detach is not a stop: it seals the record (Detached at the printed
+// generation, which a later start opens); a stop keeps the record Live.
+func namedDetachedExit(e *processExit, f flags) func(sealed string) {
+	return func(sealed string) {
+		fmt.Fprintf(os.Stderr, "blockvolume: detached: named volume %s sealed at %s; closing the guests and exiting 0\n", f.namedVolume, sealed)
+		e.stopChunkStartup()
+		e.choose(workspaceExit{code: 0, reason: "named_detached"})
+	}
+}
+
 // M2 process exit / Revoking -> Revoked; INV-WS-STARTUP-RETRY-001.
 func waitWorkspaceStop(e *processExit, f flags, h *volume.Host, requests <-chan workspaceStopRequest, done <-chan error) (*workspaceStopRequest, <-chan error) {
 	select {
 	case <-e.parent.Done():
-		e.choose(workspaceExit{reason: "signal"})
+		if f.namedVolume == "" { // a named volume's stop decides its exit by its final cut
+			e.choose(workspaceExit{reason: "signal"})
+		}
 		return nil, done
 	case <-e.done:
 		return nil, done
@@ -342,6 +490,17 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	// A HEAD written by a newer version is permanent for this binary: exit 78,
 	// never the restartable 75 (a restart reads the same HEAD again). A master
 	// final reason below (moved, deleted, revoked) still names the exit.
+	// An opening write refused or unanswered stops the process: the
+	// restartable 75 with its own reason; the next process opens by its own
+	// write.
+	if os, ok := p.(interface{ ChunkStartupOpeningStopped(string, uint64) bool }); ok && out.code == exitWorkspaceRetry && os.ChunkStartupOpeningStopped(f.volumeID, gen) {
+		out = workspaceExit{code: exitWorkspaceRetry, reason: "opening_stopped", facts: out.facts, detail: "this process's opening write was refused or its answer is unknown; the next process opens by its own write"}
+	}
+	// A named volume's final opening refusal (an old version after a pause,
+	// another copy id, the replaced disk): the units do not restart it.
+	if nr, ok := p.(interface{ ChunkStartupNamedRefused(string, uint64) bool }); ok && out.code == exitWorkspaceRetry && nr.ChunkStartupNamedRefused(f.volumeID, gen) {
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "opening_refused", facts: out.facts, detail: "the named volume's opening is refused for good; a restart reads the same record; the cure, by case, is in the logged cause"}
+	}
 	if nv, ok := p.(interface{ ChunkStartupNewerVersion(string, uint64) bool }); ok && nv.ChunkStartupNewerVersion(f.volumeID, gen) {
 		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "head_newer_version", detail: "HEAD was written by a newer version: run a newer binary"}
 	}

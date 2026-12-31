@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -236,13 +237,17 @@ type ambiguousPutFiler struct {
 	ignoreAltKey  bool
 	createErr     error
 	respError     string
+	respCode      filer_pb.FilerError
 	lookupErr     error
 	lookupFailKey string
 	updateErr     error
 	updateFailKey string
 	nextKey       uint64
+	// assignBudgets is the time each assign had left on its deadline when it
+	// reached the filer.
+	assignBudgets []time.Duration
 	// supersede, once, swaps in a concurrent write's entry as the routed
-	// transaction commits — issue 11631's client retry. txnNoApply models a
+	// transaction or a create commits — issue 11631's client retry. txnNoApply models a
 	// transaction that failed before applying (e.g. its forward was refused).
 	supersede  *filer_pb.Entry
 	txnErr     error
@@ -266,11 +271,16 @@ type ambiguousPutFiler struct {
 	stores       int
 	conds        []*filer_pb.WriteCondition
 	updateConds  []*filer_pb.WriteCondition
+	// listsShuffled lists a directory in no order, as Elasticsearch does.
+	listsShuffled bool
 }
 
-func (f *ambiguousPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+func (f *ambiguousPutFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if deadline, ok := ctx.Deadline(); ok {
+		f.assignBudgets = append(f.assignBudgets, time.Until(deadline))
+	}
 	if f.beforeAssign != nil {
 		f.beforeAssign()
 	}
@@ -302,11 +312,14 @@ func (f *ambiguousPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateE
 		filer_pb.BeforeEntrySerialization(entry.Chunks)
 		f.entries[key] = entry
 		f.stores++
+		if f.supersede != nil {
+			f.entries[key], f.supersede = f.supersede, nil
+		}
 	}
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
-	return &filer_pb.CreateEntryResponse{Error: f.respError}, nil
+	return &filer_pb.CreateEntryResponse{Error: f.respError, ErrorCode: f.respCode}, nil
 }
 
 // putConditionSatisfied mirrors the filer's clauseSatisfied for the condition
@@ -316,6 +329,10 @@ func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entr
 		switch c.Kind {
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
 			if current != nil {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_ETAG_MATCH:
+			if current == nil || !slices.Contains(c.Etags, filer.ETag(current)) {
 				return false
 			}
 		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL:
@@ -497,6 +514,9 @@ func (f *ambiguousPutFiler) objectTransaction(_ context.Context, req *filer_pb.O
 					for _, k := range m.DeleteExtended {
 						delete(e.Extended, k)
 					}
+					if m.WormEnforcedAtTsNs != 0 {
+						e.WormEnforcedAtTsNs = m.WormEnforcedAtTsNs
+					}
 				}
 			}
 		}
@@ -528,9 +548,11 @@ func txnConditionHolds(cond *filer_pb.WriteCondition, current *filer_pb.Entry) b
 			ok = current != nil && etagCandidateMatch(clause.Etags, etag)
 		case filer_pb.WriteCondition_IF_ETAG_NOT_MATCH:
 			ok = current == nil || !etagCandidateMatch(clause.Etags, etag)
-		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
-			ok = (current == nil) == (clause.ExpectedEntry == nil) && (current == nil || proto.Equal(current, clause.ExpectedEntry))
-		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
+		case filer_pb.WriteCondition_IF_UNMODIFIED_SINCE:
+			ok = current.GetAttributes().GetMtime() <= clause.UnixTime
+		case filer_pb.WriteCondition_IF_MODIFIED_SINCE:
+			ok = current == nil || current.GetAttributes().GetMtime() > clause.UnixTime
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
 			ok = putConditionSatisfied(&filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}}, current)
 		}
 		if !ok {
@@ -583,6 +605,9 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 		pointer.Extended = make(map[string][]byte)
 	}
 	priorName := string(pointer.Extended[rc.NameToKey])
+	if rc.OnlyIfCurrentName != "" && priorName != rc.OnlyIfCurrentName {
+		return
+	}
 
 	var names []string
 	for key := range f.entries {
@@ -595,7 +620,17 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 	pick := func(i int) *filer_pb.Entry {
 		return f.entries[rc.ScanDir+"/"+names[i]]
 	}
-	if rc.Descending {
+	if rc.NameToKey == s3_constants.ExtLatestVersionFileNameKey {
+		for i, name := range names {
+			if name == rc.ExcludeName {
+				continue
+			}
+			entry := pick(i)
+			if chosen == nil || compareVersionIds(versionIdFromEntry(entry), versionIdFromEntry(chosen)) < 0 {
+				chosen = entry
+			}
+		}
+	} else if rc.Descending {
 		for i := len(names) - 1; i >= 0; i-- {
 			if names[i] != rc.ExcludeName {
 				chosen = pick(i)
@@ -637,7 +672,10 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 		if rc.MtimeToKey != "" && chosen.Attributes != nil {
 			pointer.Extended[rc.MtimeToKey] = []byte(strconv.FormatInt(chosen.Attributes.Mtime, 10))
 		}
-		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name {
+		if rc.DemoteKey != "" {
+			delete(chosen.Extended, rc.DemoteKey)
+		}
+		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name && priorName != rc.OnlyIfCurrentName {
 			if prior := f.entries[rc.ScanDir+"/"+priorName]; prior != nil {
 				if prior.Extended == nil {
 					prior.Extended = make(map[string][]byte)
@@ -651,9 +689,18 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for fullPath, entry := range f.entries {
+	sent := uint32(0)
+	paths := slices.Sorted(maps.Keys(f.entries))
+	if f.listsShuffled {
+		rand.Shuffle(len(paths), func(i, j int) { paths[i], paths[j] = paths[j], paths[i] })
+	}
+	for _, fullPath := range paths {
+		entry := f.entries[fullPath]
 		if path.Dir(fullPath) != req.Directory {
 			continue
+		}
+		if req.Limit > 0 && sent == req.Limit {
+			return nil
 		}
 		if req.Prefix != "" && !strings.HasPrefix(entry.Name, req.Prefix) {
 			continue
@@ -665,6 +712,7 @@ func (f *ambiguousPutFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: proto.Clone(entry).(*filer_pb.Entry)}); err != nil {
 			return err
 		}
+		sent++
 	}
 	return nil
 }
@@ -887,6 +935,89 @@ func TestPutToFilerUnverifiableCreateKeepsChunks(t *testing.T) {
 	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
+	}
+}
+
+// Without a view of the lock ring, a PUT is a plain create. The filer may have
+// stored the entry when its answer is lost, so the create is not sent to the next
+// filer as it is: a gateway whose host hung for a while notices the loss after
+// another write has replaced the entry and reclaimed its chunks.
+func TestPutToFilerLostAnswerOffTheRing(t *testing.T) {
+	newer := &filer_pb.Entry{
+		Name:       "o",
+		Attributes: &filer_pb.FuseAttributes{FileSize: 11},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}},
+	}
+	for _, tc := range []struct {
+		name      string
+		body      string
+		applied   bool
+		supersede *filer_pb.Entry
+		want      s3err.ErrorCode
+	}{
+		{"replaced since", "hello world", true, newer, s3err.ErrServiceUnavailable},
+		{"empty object replaced since", "", true, newer, s3err.ErrServiceUnavailable},
+		{"stored", "hello world", true, nil, s3err.ErrNone},
+		{"not stored", "hello world", false, nil, s3err.ErrNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			filerImpl := &ambiguousPutFiler{
+				volume:    volume,
+				entries:   map[string]*filer_pb.Entry{},
+				apply:     tc.applied,
+				supersede: tc.supersede,
+				createErr: status.Error(codes.Unavailable, "error reading from server: EOF"),
+			}
+			creates := 0
+			filerImpl.beforeCreate = func() {
+				if creates++; creates > 1 {
+					filerImpl.apply, filerImpl.createErr = true, nil
+				}
+			}
+			// two filers on one store
+			s3a := newPutTestServer(t, startFakeFiler(t, filerImpl), startFakeFiler(t, filerImpl))
+
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader(tc.body), "b", "o", 1, 0, nil, false, "")
+			if code != tc.want {
+				t.Errorf("putToFiler returned %v, want %v", code, tc.want)
+			}
+			if filerImpl.stores != 1 {
+				t.Errorf("the entry was stored %d times, want once", filerImpl.stores)
+			}
+			got := filerImpl.entries["/buckets/b/o"]
+			if got == nil || len(got.Chunks) != 1 {
+				t.Fatalf("stored entry: %+v", got)
+			}
+			if tc.supersede != nil && got.Chunks[0].FileId != newer.Chunks[0].FileId {
+				t.Errorf("the newer write's entry was replaced by %+v", got)
+			}
+			s3a.orphanCleanups.Wait(time.Minute)
+			if deleted := volume.deleted(); len(deleted) != 0 {
+				t.Errorf("chunks were deleted: %v", deleted)
+			}
+		})
+	}
+}
+
+// The same for the entry of a completed multipart upload or a copy. The client's
+// retry finds out what was stored.
+func TestWriteMultipartObjectLostAnswerOffTheRing(t *testing.T) {
+	newer := &filer_pb.Entry{Name: "o", Chunks: []*filer_pb.FileChunk{{FileId: "3,00000000000000bb0000000b", Size: 11}}}
+	filerImpl := &ambiguousPutFiler{
+		entries:   map[string]*filer_pb.Entry{},
+		apply:     true,
+		supersede: newer,
+		createErr: status.Error(codes.Unavailable, "error reading from server: EOF"),
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl), startFakeFiler(t, filerImpl))
+	chunks := []*filer_pb.FileChunk{{FileId: "3,00000000000000aa0000000a", Size: 5}}
+	if _, err := s3a.writeMultipartObject("", "", "/buckets/b", "o", chunks, nil, nil, nil, "", nil); err == nil {
+		t.Error("a write whose answer was lost succeeded")
+	}
+	if filerImpl.stores != 1 || filerImpl.entries["/buckets/b/o"] != newer {
+		t.Errorf("stored %d times, the entry is %+v, want the newer write's", filerImpl.stores, filerImpl.entries["/buckets/b/o"])
 	}
 }
 
@@ -1651,6 +1782,7 @@ func TestMapChunkedUploadErrorOverloadIsSlowDown(t *testing.T) {
 		{"volume 503", overloadedUploadError(t, http.StatusServiceUnavailable), s3err.ErrTooManyRequest},
 		{"volume 429", overloadedUploadError(t, http.StatusTooManyRequests), s3err.ErrTooManyRequest},
 		{"exhausted stall", fmt.Errorf("upload chunk: %w", operation.ErrUploadStalled), s3err.ErrTooManyRequest},
+		{"chunk out of time", fmt.Errorf("%w: upload chunk: %w", operation.ErrChunkTimedOut, context.DeadlineExceeded), s3err.ErrTooManyRequest},
 		{"volume 500", overloadedUploadError(t, http.StatusInternalServerError), s3err.ErrInternalError},
 		{"dial failure", fmt.Errorf("upload chunk: %w", dialErr), s3err.ErrInternalError},
 		{"plain error", errors.New("upload chunk: 503 service unavailable"), s3err.ErrInternalError},

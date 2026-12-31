@@ -78,6 +78,7 @@ const (
 	ErrInvalidPartNumberMarker
 	ErrInvalidPart
 	ErrInvalidPartNumber
+	ErrInvalidRangePartNumber
 	ErrInvalidPartOrder
 	ErrInvalidRange
 	ErrInternalError
@@ -98,6 +99,7 @@ const (
 	ErrMalformedDate
 	ErrMalformedPresignedDate
 	ErrMalformedCredentialDate
+	ErrAuthorizationHeaderMalformedCredentialDate
 	ErrMalformedPolicy
 	ErrInvalidPolicyDocument
 	ErrPolicyTooLarge
@@ -131,6 +133,7 @@ const (
 	ErrTooManyRequest
 	ErrRequestBytesExceed
 	ErrServiceUnavailable
+	ErrStorageFull
 
 	OwnershipControlsNotFoundError
 	ErrNoSuchTagSet
@@ -155,6 +158,7 @@ const (
 	ErrKMSAccessDenied
 	ErrKMSDisabled
 	ErrKMSInvalidCiphertext
+	ErrEncryptionNotConfigured
 
 	// Bucket encryption errors
 	ErrNoSuchBucketEncryptionConfiguration
@@ -180,6 +184,7 @@ const (
 	ErrRenameDestinationSameAsSource
 	ErrIdempotentParameterMismatch
 	ErrAccessControlListNotSupported
+	ErrInvalidBucketAclWithObjectOwnership
 	// The request's snapshot changed during a conditional write; clients can retry.
 	ErrConditionalRequestConflict
 	ErrNoSuchPublicAccessBlockConfiguration
@@ -388,6 +393,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "The requested partnumber is not satisfiable.",
 		HTTPStatusCode: http.StatusRequestedRangeNotSatisfiable,
 	},
+	ErrInvalidRangePartNumber: {
+		Code:           "InvalidRequest",
+		Description:    "Cannot specify both Range header and partNumber query parameter",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
 	ErrInvalidPartOrder: {
 		Code:           "InvalidPartOrder",
 		Description:    "The list of parts was not in ascending order. The parts list must be specified in order by part number.",
@@ -494,6 +504,16 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrCredMalformed: {
 		Code:           "AuthorizationQueryParametersError",
 		Description:    "Error parsing the X-Amz-Credential parameter; the Credential is mal-formed; expecting \"<YOUR-AKID>/YYYYMMDD/REGION/SERVICE/aws4_request\".",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrMalformedCredentialDate: {
+		Code:           "AuthorizationQueryParametersError",
+		Description:    "Error parsing the X-Amz-Credential parameter; incorrect date format. This date in the credential must be in the format \"yyyyMMdd\".",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrAuthorizationHeaderMalformedCredentialDate: {
+		Code:           "AuthorizationHeaderMalformed",
+		Description:    "The authorization header is malformed; incorrect date format. This date in the credential must be in the format \"yyyyMMdd\".",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrMalformedDate: {
@@ -607,6 +627,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "Invalid Argument",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
+	ErrInvalidBucketAclWithObjectOwnership: {
+		Code:           "InvalidBucketAclWithObjectOwnership",
+		Description:    "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
 	ErrAccessControlListNotSupported: {
 		Code:           "AccessControlListNotSupported",
 		Description:    "The bucket does not allow ACLs",
@@ -677,6 +702,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "Service Unavailable",
 		HTTPStatusCode: http.StatusServiceUnavailable,
 	},
+	ErrStorageFull: {
+		Code:           "InsufficientStorage",
+		Description:    "The cluster has no free space left for this write. Delete objects or add storage to proceed.",
+		HTTPStatusCode: http.StatusInsufficientStorage,
+	},
 
 	OwnershipControlsNotFoundError: {
 		Code:           "OwnershipControlsNotFoundError",
@@ -746,6 +776,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "AccessDenied",
 		Description:    "Access denied to the specified KMS key.",
 		HTTPStatusCode: http.StatusForbidden,
+	},
+	ErrEncryptionNotConfigured: {
+		Code:           "NotImplemented",
+		Description:    "Server side encryption is requested but not configured on this server",
+		HTTPStatusCode: http.StatusNotImplemented,
 	},
 	ErrKMSDisabled: {
 		Code:           "KMS.DisabledException",

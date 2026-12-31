@@ -86,7 +86,7 @@ func TestReplicateMetadataChangeRetriesTransientFailure(t *testing.T) {
 	peer := pb.ServerAddress("peer-transient:1")
 	f := newReplayTestFiler(store)
 
-	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil); err != nil {
+	if err := replicateMetadataChange(f, peer, quotaChangeEvent("my-bucket", wantQuota), nil, nil); err != nil {
 		t.Fatalf("replicateMetadataChange: %v", err)
 	}
 
@@ -115,7 +115,7 @@ func TestReplicateMetadataChangeGivesUpLoudlyOnPermanentFailure(t *testing.T) {
 
 	before := replayFailureCount(t, peer)
 
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("poison-bucket", 65536<<20), nil, nil)
 	if err == nil {
 		t.Fatal("expected the exhausted replay error so the caller can pin the peer offset at the failed event")
 	}
@@ -195,6 +195,24 @@ func TestReplayAppliesEventNewerThanLocalEntry(t *testing.T) {
 	}
 }
 
+// Between a delete and an insert of the entry, a reader is told that a file does
+// not exist which was only changed.
+func TestReplayedChangeOfAFileDoesNotRemoveItInBetween(t *testing.T) {
+	store := newStubFilerStore()
+	f := newReplayTestFiler(store)
+	path := util.NewFullPath("/dir", "file")
+	store.entries[string(path)] = &Entry{FullPath: path, Content: []byte("before")}
+	store.deleteErrByPath[string(path)] = errors.New("the entry is deleted")
+
+	if err := f.Replay(overwriteEvent("/dir", "file", time.Now().UnixNano(), "after")); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	entry, err := store.FindEntry(context.Background(), path)
+	if err != nil || string(entry.Content) != "after" {
+		t.Fatalf("entry %v after the replay, %v", entry, err)
+	}
+}
+
 // A delayed peer write is delivered under its bumped stream position, which
 // sorts after a newer local commit; Replay must order on MutationTsNs so the
 // older mutation cannot overwrite the newer local entry.
@@ -251,6 +269,77 @@ func TestReplayAppliesNewerDelete(t *testing.T) {
 	}
 	if _, err := store.FindEntry(context.Background(), path); err == nil {
 		t.Fatal("newer delete must remove the local entry")
+	}
+}
+
+// beforeDeleteStore calls beforeDelete with the path of each entry it deletes.
+type beforeDeleteStore struct {
+	*stubFilerStore
+	beforeDelete func(path util.FullPath)
+}
+
+func (s *beforeDeleteStore) DeleteEntry(ctx context.Context, path util.FullPath) error {
+	s.beforeDelete(path)
+	return s.stubFilerStore.DeleteEntry(ctx, path)
+}
+
+// Writing a new file and renaming it over the old one replaces a file at once.
+// A reader must find one of the two while the events are replayed, and the
+// renamed file under one of its names.
+func TestReplayedRenameLeavesNoGap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{{"over a file", true}, {"to a free name", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &beforeDeleteStore{stubFilerStore: newStubFilerStore()}
+			f := newReplayTestFiler(store)
+			content := func(path util.FullPath) string {
+				entry, err := store.FindEntry(context.Background(), path)
+				if err != nil {
+					return err.Error()
+				}
+				return string(entry.Content)
+			}
+			source, target := util.NewFullPath("/dir", "new"), util.NewFullPath("/dir", "file")
+			store.entries[string(source)] = &Entry{FullPath: source, Content: []byte("new")}
+			store.beforeDelete = func(path util.FullPath) {
+				if path != source || content(target) != "new" {
+					t.Errorf("deletes %s while %s holds %q", path, target, content(target))
+				}
+			}
+
+			now := time.Now().UnixNano()
+			if tc.replace {
+				old := &Entry{FullPath: target, Content: []byte("old")}
+				store.entries[string(target)] = old
+				replaced := deleteEvent("/dir", "file", now)
+				replaced.EventNotification.OldEntry = MarkedForEvent(old, ExtReplacedByRenameKey).ToProtoEntry()
+				if err := f.Replay(replaced); err != nil {
+					t.Fatal(err)
+				}
+				if got := content(target); got != "old" {
+					t.Fatalf("%q at the target before the event of the rename", got)
+				}
+			}
+			if err := f.Replay(&filer_pb.SubscribeMetadataResponse{
+				Directory: "/dir",
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: "new"},
+					NewEntry:      &filer_pb.Entry{Name: "file", Content: []byte("new")},
+					NewParentPath: "/dir",
+				},
+				TsNs: now + 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := content(target); got != "new" {
+				t.Errorf("%q at the target after the rename", got)
+			}
+			if got := content(source); got != filer_pb.ErrNotFound.Error() {
+				t.Errorf("%q at the source after the rename", got)
+			}
+		})
 	}
 }
 
@@ -390,7 +479,7 @@ func TestReplicateMetadataChangeAbortsOnStop(t *testing.T) {
 
 	stopChan := make(chan struct{})
 	close(stopChan)
-	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), stopChan)
+	err := replicateMetadataChange(f, peer, quotaChangeEvent("stuck-bucket", 1<<20), nil, stopChan)
 	if !errors.Is(err, errPeerSubscriptionStopped) {
 		t.Fatalf("err = %v, want errPeerSubscriptionStopped", err)
 	}
@@ -450,7 +539,7 @@ func TestBootstrapAppliesPeerCommitNewerThanLocal(t *testing.T) {
 		Attr:     Attr{Mtime: now.Add(-time.Hour)}, // old client-set mtime
 		Content:  []byte("fresh peer write"),
 	}
-	if err := f.applyTraversedEntry(context.Background(), entry, now.UnixNano()); err != nil {
+	if err := f.applyTraversedEntry(context.Background(), "", entry, now.UnixNano()); err != nil {
 		t.Fatalf("applyTraversedEntry: %v", err)
 	}
 	got, err := store.FindEntry(context.Background(), path)
@@ -476,7 +565,7 @@ func TestBootstrapAppliedCommitBlocksStaleReplay(t *testing.T) {
 		Attr:     Attr{Mtime: now.Add(-time.Hour)},
 		Content:  []byte("fresh peer write"),
 	}
-	if err := f.applyTraversedEntry(context.Background(), entry, now.UnixNano()); err != nil {
+	if err := f.applyTraversedEntry(context.Background(), "", entry, now.UnixNano()); err != nil {
 		t.Fatalf("applyTraversedEntry: %v", err)
 	}
 	if err := f.Replay(overwriteEvent("/dir", "file", now.Add(-time.Minute).UnixNano(), "stale replay")); err != nil {
@@ -508,7 +597,7 @@ func TestBootstrapUpdatesExistingByCommitTime(t *testing.T) {
 		Attr:     Attr{Mtime: now.Add(-time.Hour)},
 		Content:  []byte("newer peer commit"),
 	}
-	if err := f.applyTraversedEntry(context.Background(), entry, now.UnixNano()); err != nil {
+	if err := f.applyTraversedEntry(context.Background(), "", entry, now.UnixNano()); err != nil {
 		t.Fatalf("applyTraversedEntry: %v", err)
 	}
 	got, _ := store.FindEntry(context.Background(), path)
@@ -538,7 +627,7 @@ func TestBootstrapCopiesMissingEntryWithoutCommitTime(t *testing.T) {
 			Attr:     Attr{Mtime: time.Unix(0, 0)},
 			Content:  []byte("epoch-dated peer entry"),
 		}
-		if err := f.applyTraversedEntry(context.Background(), entry, 0); err != nil {
+		if err := f.applyTraversedEntry(context.Background(), "", entry, 0); err != nil {
 			t.Fatalf("applyTraversedEntry %s: %v", path, err)
 		}
 	}
@@ -732,10 +821,9 @@ func TestReplayDirectoryDeleteKeepsNewerChildren(t *testing.T) {
 	}
 }
 
-// A directory kept for newer descendants records no delete — tombstones are
-// gone — so a stale create replayed later for another child resurrects
-// under it. This documents the accepted tradeoff.
-func TestReplayKeptDirectoryDeleteAllowsStaleCreates(t *testing.T) {
+// A directory kept for newer descendants was deleted all the same, so a create
+// from before that, replayed later for another child, does not land under it.
+func TestReplayKeptDirectoryDeleteBlocksStaleCreates(t *testing.T) {
 	store := newStubFilerStore()
 	f := newReplayTestFiler(store)
 	ctx := context.Background()
@@ -776,11 +864,11 @@ func TestReplayKeptDirectoryDeleteAllowsStaleCreates(t *testing.T) {
 		},
 		TsNs: eventTs - int64(time.Minute),
 	}
-	if err := f.Replay(stale); err != nil {
+	if err := f.replay("filer-b:8888", stale, nil); err != nil {
 		t.Fatalf("replay stale create: %v", err)
 	}
-	if _, err := store.FindEntry(ctx, "/d/late.txt"); err != nil {
-		t.Fatalf("no tombstone exists, so the stale create lands: %v", err)
+	if _, err := store.FindEntry(ctx, "/d/late.txt"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("the stale create landed under the kept directory: %v", err)
 	}
 }
 

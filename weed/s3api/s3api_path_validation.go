@@ -3,6 +3,7 @@ package s3api
 import (
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/mux"
@@ -47,14 +48,14 @@ func hasPathSegmentQuery(rawQuery string) bool {
 // (versionId, partNumber, prefix, ...) modify an operation instead of selecting
 // one and may accompany any of these.
 var operationSubresources = map[string]bool{
-	"accelerate": true, "acl": true, "analytics": true, "attributes": true,
+	"accelerate": true, "acl": true, "analytics": true, "annotation": true, "attributes": true,
 	"cors": true, "default-storage-class": true, "delete": true, "encryption": true, "intelligent-tiering": true,
 	"inventory": true, "legal-hold": true, "lifecycle": true, "list-type": true,
 	"location": true, "logging": true, "metrics": true, "notification": true,
 	"object-lock": true, "ownershipControls": true, "policy": true, "policyStatus": true,
 	"publicAccessBlock": true, "renameObject": true, "replication": true,
-	"requestPayment": true, "retention": true, "seaweedfs-quota": true,
-	"tagging": true, "uploadId": true,
+	"requestPayment": true, "restore": true, "retention": true, "seaweedfs-quota": true,
+	"select": true, "tagging": true, "torrent": true, "uploadId": true,
 	"uploads": true, "versioning": true, "versions": true, "website": true,
 	s3_constants.MountSSES3CollectionQuery: true,
 }
@@ -72,6 +73,15 @@ func hasAmbiguousSubresource(query url.Values) bool {
 		}
 	}
 	return false
+}
+
+const emptyVersionMessage = "Version id cannot be the empty string"
+
+// namesEmptyVersion reports whether query has a versionId that is empty. A client that
+// asks for one version and has lost its id must not get the current one instead, and
+// least of all delete it.
+func namesEmptyVersion(query url.Values) bool {
+	return slices.Contains(query["versionId"], "")
 }
 
 func hasInvalidPathSegment(values []string) bool {
@@ -117,6 +127,10 @@ func validateRequestPath(next http.Handler) http.Handler {
 			// versionId and uploadId are later used as filer entry names, and
 			// the encoded spelling of either still names one.
 			if hasPathSegmentQuery(r.URL.RawQuery) {
+				if namesEmptyVersion(query) && vars["object"] != "" {
+					s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, emptyVersionMessage)
+					return
+				}
 				if hasInvalidPathSegment(query["versionId"]) || hasInvalidPathSegment(query["uploadId"]) {
 					s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 					return

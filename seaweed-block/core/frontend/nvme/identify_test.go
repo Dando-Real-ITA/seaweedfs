@@ -10,12 +10,14 @@ package nvme_test
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
 	"github.com/seaweedfs/seaweed-block/core/frontend/nvme"
 	"github.com/seaweedfs/seaweed-block/core/frontend/testback"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // newIdentifyHarness spins up a Target + client pair ready for
@@ -72,13 +74,13 @@ func TestNVMeIdentifyController_ANAFieldsZeroWithoutProvider(t *testing.T) {
 	defer tg.Close()
 	defer cli.close()
 	_, data := cli.adminIdentify(t, 0x01, 0)
-	// D2: CMIC (76) + ANACAP (341) + ANAGRPMAX (344-347) +
+	// D2: CMIC (76) + ANATT (342) + ANACAP (343) + ANAGRPMAX (344-347) +
 	// NANAGRPID (348-351) all must be 0 in 11a/11b.
 	if data[76] != 0 {
 		t.Fatalf("CMIC=0x%02x want 0 (ANA not implemented in 11a/11b)", data[76])
 	}
-	if data[341] != 0 {
-		t.Fatalf("ANACAP=0x%02x want 0", data[341])
+	if data[342] != 0 || data[343] != 0 {
+		t.Fatalf("ANATT=%d ANACAP=0x%02x want 0", data[342], data[343])
 	}
 	if got := binary.LittleEndian.Uint32(data[344:348]); got != 0 {
 		t.Fatalf("ANAGRPMAX=%d want 0", got)
@@ -99,7 +101,14 @@ func TestNVMeIdentifyController_ANAFieldsAdvertisedWithProvider(t *testing.T) {
 	if got := data[76]; got != 0x0a {
 		t.Fatalf("CMIC=0x%02x want 0x0a (multi-controller + ANA reporting)", got)
 	}
-	if got := data[341]; got != 0x17 {
+	// ENDGIDMAX ends where ANATT begins.
+	if got := binary.LittleEndian.Uint16(data[340:342]); got != 0 {
+		t.Fatalf("ENDGIDMAX=0x%04x want 0", got)
+	}
+	if got := data[342]; got != 10 {
+		t.Fatalf("ANATT=%d want 10", got)
+	}
+	if got := data[343]; got != 0x17 {
 		t.Fatalf("ANACAP=0x%02x want 0x17 (optimized/non-optimized/inaccessible/change)", got)
 	}
 	if got := binary.LittleEndian.Uint32(data[344:348]); got != 1 {
@@ -422,8 +431,7 @@ func TestT2Batch11a_IOQueue_RejectsAdminOpcode(t *testing.T) {
 // -------- CNTLID registry lifecycle --------
 
 // IO Connect citing an unknown CNTLID must be rejected with
-// ConnectInvalidHost (SC=0x82), distinct from wrong-SubNQN
-// (SC=0x80 — ConnectInvalidParameters).
+// Connect Invalid Parameters (SC=0x82).
 func TestT2Batch11a_IOConnect_UnknownCNTLID_Rejected(t *testing.T) {
 	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
 	prov := testback.NewStaticProvider(rec)
@@ -468,9 +476,52 @@ func TestT2Batch11a_IOConnect_UnknownCNTLID_Rejected(t *testing.T) {
 	}
 	sct := (resp.Status >> 9) & 0x7
 	sc := (resp.Status >> 1) & 0xff
-	// ConnectInvalidHost = SCT 1 (CommandSpecific) / SC 0x82.
+	// Connect Invalid Parameters = SCT 1 (CommandSpecific) / SC 0x82.
 	if sct != 1 || sc != 0x82 {
-		t.Fatalf("unknown-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x82 (ConnectInvalidHost)",
+		t.Fatalf("unknown-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x82 (Connect Invalid Parameters)",
+			resp.Status, sct, sc)
+	}
+}
+
+// An I/O queue attaches to a controller only for the host that made its
+// admin Connect, as Linux nvmet checks.
+func TestIOConnectRefusesAnotherHostNQN(t *testing.T) {
+	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1"})
+	ln := waits.Listen(t)
+	tg := nvme.NewTarget(nvme.TargetConfig{
+		ListenerFactory: func(nvme.Transport, string) (net.Listener, error) { return ln, nil },
+		SubsysNQN:       "nqn.2026-04.example.v3:subsys",
+		VolumeID:        "v1",
+		Provider:        testback.NewStaticProvider(rec),
+	})
+	addr, err := tg.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer tg.Close()
+	cli := dialAndConnectOpts(t, addr, connectOptions{SkipIOQueue: true})
+	defer cli.close()
+
+	conn := dialAndHandshake(t, addr)
+	defer conn.Close()
+	r := nvme.NewReader(conn)
+	w := nvme.NewWriter(conn)
+	cmd := nvme.CapsuleCommand{OpCode: 0x7F, FCType: 0x01, CID: 1, D10: uint32(1) << 16}
+	cd := nvme.ConnectData{
+		CNTLID:  cli.cntlID,
+		SubNQN:  "nqn.2026-04.example.v3:subsys",
+		HostNQN: "nqn.2026-04.example.host:2",
+	}
+	cdBuf := make([]byte, 1024)
+	cd.Marshal(cdBuf)
+	if err := w.SendWithData(0x4, 0, &cmd, 64, cdBuf); err != nil {
+		t.Fatalf("send IO Connect: %v", err)
+	}
+	resp := recvCapsuleResp(t, r)
+	sct := (resp.Status >> 9) & 0x7
+	sc := (resp.Status >> 1) & 0xff
+	if sct != 1 || sc != 0x82 {
+		t.Fatalf("IO Connect from another host: status=0x%04x SCT=%d SC=0x%02x want 1/0x82",
 			resp.Status, sct, sc)
 	}
 }
@@ -517,8 +568,8 @@ func TestT2Batch11a_AdminConnect_PresetCNTLID_Rejected(t *testing.T) {
 	}
 	sct := (resp.Status >> 9) & 0x7
 	sc := (resp.Status >> 1) & 0xff
-	if sct != 1 || sc != 0x80 {
-		t.Fatalf("admin-preset-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x80 (ConnectInvalidParameters)",
+	if sct != 1 || sc != 0x82 {
+		t.Fatalf("admin-preset-CNTLID status=0x%04x SCT=%d SC=0x%02x want 1/0x82 (Connect Invalid Parameters)",
 			resp.Status, sct, sc)
 	}
 }

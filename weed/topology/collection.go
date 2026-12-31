@@ -52,6 +52,7 @@ func (c *Collection) GetOrCreateVolumeLayout(rp *super_block.ReplicaPlacement, t
 	defer c.dropLock.RUnlock()
 	vl := c.storageType2VolumeLayout.Get(keyString, func() interface{} {
 		layout := NewVolumeLayout(rp, ttl, diskType, c.volumeSizeLimit, c.replicationAsMin)
+		layout.owner = c
 		layout.dropped = c.dropped
 		layout.maxWritableVolumes = c.maxWritableVolumes
 		layout.writableChanges = c.writableChanges

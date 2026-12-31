@@ -1,7 +1,6 @@
 package http
 
 import (
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,15 +8,19 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/klauspost/compress/gzip"
+
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 	"github.com/seaweedfs/seaweedfs/weed/util/request_id"
 
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 
@@ -129,14 +132,14 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	defer CloseResponse(response)
 	progress.answer()
 
-	if response.StatusCode >= 400 {
-		retryable := response.StatusCode >= 500
+	if response.StatusCode >= http.StatusMultipleChoices {
+		retryable := response.StatusCode >= 500 || response.StatusCode < 400
 		if response.StatusCode == http.StatusNotFound {
 			// same text as before; errors.Is(err, ErrNotFound) now holds, as
 			// it does on the unencrypted read paths
 			return nil, retryable, notFoundError{StatusError(url, response)}
 		}
-		return nil, retryable, StatusError(url, response)
+		return nil, retryable, statusErrorOf(url, response)
 	}
 
 	var body io.Reader = response.Body
@@ -146,7 +149,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	var reader io.Reader
 	switch response.Header.Get("Content-Encoding") {
 	case "gzip":
-		gz, gzErr := gzip.NewReader(body)
+		gz, gzErr := util.NewGzipReader(body)
 		if gzErr != nil {
 			return nil, true, gzErr
 		}
@@ -161,7 +164,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, false, ctxErr
 		}
-		return nil, false, err
+		return nil, true, err
 	}
 	return b, false, nil
 }
@@ -180,7 +183,7 @@ func Head(url string) (http.Header, error) {
 
 func maybeAddAuth(req *http.Request, jwt string) {
 	if jwt != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+string(jwt))
+		req.Header.Set("Authorization", security.AuthorizationValue(security.EncodedJwt(jwt)))
 	}
 }
 
@@ -277,9 +280,25 @@ func DownloadFile(fileUrl string, jwt string, offset ...int64) (filename string,
 	return DownloadFileWithClient(GetGlobalHttpClient(), fileUrl, jwt, offset...)
 }
 
+// HTTPStatusError is a read the server answered with a non-file status (or a
+// partial answer that did not honor the requested range). It keeps the status
+// code separate from its text so callers can classify the answer without
+// matching words in the URL or the status line, such as a host name that
+// happens to contain a transient keyword.
+type HTTPStatusError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *HTTPStatusError) Error() string { return e.Err.Error() }
+
+func (e *HTTPStatusError) Unwrap() error { return e.Err }
+
 // DownloadFileWithClient is like DownloadFile but uses the provided HTTP client
 // instead of the global one. This is used by filer.sync to download from
-// remote clusters that use different TLS certificates.
+// remote clusters that use different TLS certificates. On a 404 the response
+// headers are returned as header, so a caller can tell a volume server that
+// does not hold the volume (VolumeNotLocalHeader) from a missing needle.
 func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string, jwt string, offset ...int64) (filename string, header http.Header, resp *http.Response, e error) {
 	if client == nil {
 		return "", nil, nil, fmt.Errorf("nil HTTP client in DownloadFileWithClient")
@@ -304,23 +323,31 @@ func DownloadFileWithClient(client *util_http_client.HTTPClient, fileUrl string,
 		return "", nil, nil, err
 	}
 
+	// the body of an error status, or of a redirect the client did not follow, is not the file
+	if response.StatusCode >= http.StatusMultipleChoices {
+		responseHeader := response.Header
+		CloseResponse(response)
+		if response.StatusCode == http.StatusNotFound {
+			return "", responseHeader, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, response.Status, ErrNotFound)}
+		}
+		return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("%s: %s", fileUrl, response.Status)}
+	}
+
 	if rangeOffset > 0 {
 		expected := fmt.Sprintf("bytes %d-", rangeOffset)
 		if response.StatusCode != http.StatusPartialContent ||
 			!strings.HasPrefix(response.Header.Get("Content-Range"), expected) {
 			CloseResponse(response)
-			return "", nil, nil, fmt.Errorf("range request %q to %s returned %s with Content-Range %q",
-				req.Header.Get("Range"), fileUrl, response.Status, response.Header.Get("Content-Range"))
+			return "", nil, nil, &HTTPStatusError{StatusCode: response.StatusCode, Err: fmt.Errorf("range request %q to %s returned %s with Content-Range %q",
+				req.Header.Get("Range"), fileUrl, response.Status, response.Header.Get("Content-Range"))}
 		}
 	}
 
 	header = response.Header
-	contentDisposition := response.Header["Content-Disposition"]
-	if len(contentDisposition) > 0 {
-		idx := strings.Index(contentDisposition[0], "filename=")
-		if idx != -1 {
-			filename = contentDisposition[0][idx+len("filename="):]
-			filename = strings.Trim(filename, "\"")
+	if _, params, err := mime.ParseMediaType(header.Get("Content-Disposition")); err == nil {
+		name := params["filename"]
+		if name != "." && name != ".." && utf8.ValidString(name) && !strings.ContainsAny(name, "/\\\x00\r\n") {
+			filename = name
 		}
 	}
 	resp = response
@@ -438,13 +465,19 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	progress.answer()
 	if r.StatusCode >= 400 {
 		if r.StatusCode == http.StatusNotFound {
-			return true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
+			return true, &HTTPStatusError{StatusCode: r.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)}
 		}
 		if r.StatusCode == http.StatusTooManyRequests {
-			return false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
+			return tooManyRequestsRetryable(), tooManyRequestsError(fileUrl, r)
 		}
 		retryable = r.StatusCode >= 499
-		return retryable, StatusError(fileUrl, r)
+		return retryable, statusErrorOf(fileUrl, r)
+	}
+
+	contentEncoding := r.Header.Get("Content-Encoding")
+	if isFullChunk && size > 0 && r.ContentLength > int64(size) && contentEncoding == "" {
+		r.Body.Close()
+		return readTruncatedChunk(ctx, fileUrl, jwt, offset, size, fn, progress)
 	}
 
 	var raw io.Reader = r.Body
@@ -452,10 +485,9 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		raw = progressReader{reader: r.Body, progress: progress}
 	}
 	var reader io.Reader
-	contentEncoding := r.Header.Get("Content-Encoding")
 	switch contentEncoding {
 	case "gzip":
-		gz, gzErr := gzip.NewReader(raw)
+		gz, gzErr := util.NewGzipReader(raw)
 		if gzErr != nil {
 			return true, gzErr
 		}
@@ -476,7 +508,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	buf := mem.Allocate(256 * 1024)
 	defer mem.Free(buf)
 
-	for {
+	for left := size; ; {
 		// Check for context cancellation before each read
 		select {
 		case <-ctx.Done():
@@ -485,21 +517,37 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		}
 
 		m, err = body.Read(buf)
+		left -= m
+		ended := err == io.EOF || (err == nil && size > 0 && left == 0)
+		if ended {
+			// A needle that fails its checksum aborts the response at its end, and
+			// a truncated chunk ends before that. So the last bytes wait for it.
+			_, err = io.Copy(io.Discard, reader)
+		}
+		if err != nil {
+			return true, err // and what came with it does not count
+		}
 		if m > 0 {
 			fn(buf[:m])
 		}
-		if err == io.EOF {
-			// a needle that fails its checksum aborts the response at the end
-			if _, err = io.Copy(io.Discard, reader); err != nil {
-				return true, err
-			}
+		if ended {
 			return false, nil
-		}
-		if err != nil {
-			return true, err
 		}
 	}
 
+}
+
+// readTruncatedChunk asks for a chunk as a range, once the answer to a request
+// for all of its needle turned out to be longer. Whether a needle is damaged is
+// known only at its end, but a range is checked before it is sent.
+func readTruncatedChunk(ctx context.Context, fileUrl, jwt string, offset int64, size int, fn func(data []byte), progress *chunkProgress) (retryable bool, err error) {
+	retryable, err = readUrlAsStream(ctx, fileUrl, jwt, nil, false, false, offset, size, fn, progress)
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
+		// the first request was let in, so the token has expired since
+		retryable = true
+	}
+	return retryable, err
 }
 
 func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
@@ -508,6 +556,10 @@ func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte
 		if errors.Is(err, ErrNotFound) {
 			// as on the plain read: another location may hold the needle
 			retryable = true
+		}
+		if errors.Is(err, ErrTooManyRequests) {
+			// as on the plain read: waited out only under a retry budget
+			retryable = tooManyRequestsRetryable()
 		}
 		return retryable, fmt.Errorf("fetch %s: %w", fileUrl, err)
 	}
@@ -581,7 +633,10 @@ func NotFoundEverywhere(last, other error) error {
 	if last == nil || other == nil || !errors.Is(last, ErrNotFound) {
 		return last
 	}
-	return fmt.Errorf("%v; another location: %w", last, other)
+	// Without the text of ErrNotFound: behind an SDK that keeps only the text of an
+	// error, filer.backup knows a chunk that is gone by it.
+	text := strings.ReplaceAll(last.Error(), ": "+ErrNotFound.Error(), "")
+	return fmt.Errorf("%s; another location: %w", text, other)
 }
 
 // notFoundError is a 404's StatusError that also matches ErrNotFound, keeping
@@ -604,12 +659,53 @@ type refusedError struct {
 
 func (e refusedError) Unwrap() []error { return []error{e.error, e.refusal} }
 
+// statusErrorOf is StatusError carrying the Retry-After of a 429 or 503
+// refusal for the retry loop.
+func statusErrorOf(fileUrl string, r *http.Response) error {
+	err := StatusError(fileUrl, r)
+	if r.StatusCode == http.StatusServiceUnavailable || r.StatusCode == http.StatusTooManyRequests {
+		return withRetryAfter(err, r)
+	}
+	return err
+}
+
+// tooManyRequestsError is a 429 read refusal, matching ErrTooManyRequests.
+func tooManyRequestsError(fileUrl string, r *http.Response) error {
+	return withRetryAfter(&HTTPStatusError{StatusCode: r.StatusCode, Err: fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)}, r)
+}
+
+// tooManyRequestsRetryable reports whether a read refused with 429 is retried.
+// Only under a retry time budget (a mount, see util.RetryTotalTime): there it
+// is waited out like a 503. Otherwise it fails at once, so that a gateway
+// reading on a client's behalf answers that client SlowDown instead of
+// retrying for it.
+func tooManyRequestsRetryable() bool {
+	return util.RetryTotalTime > 0
+}
+
+// retryAfterError keeps the delay a refusing server's Retry-After asked for
+// (util.RetryAfterError); errors.Is still sees through it.
+type retryAfterError struct {
+	error
+	delay time.Duration
+}
+
+func (e retryAfterError) Unwrap() error             { return e.error }
+func (e retryAfterError) RetryAfter() time.Duration { return e.delay }
+
+func withRetryAfter(err error, r *http.Response) error {
+	if delay := util.ParseRetryAfter(r.Header.Get("Retry-After")); delay > 0 {
+		return retryAfterError{err, delay}
+	}
+	return err
+}
+
 // StatusError adds the message a server writes into the body of a failed
 // request, such as a volume server CRC mismatch, to the status line. It waits
 // at most unwantedBodyTimeout for that message and otherwise returns the
 // status alone. A 429 or 503 is marked as a refusal.
 func StatusError(fileUrl string, r *http.Response) error {
-	err := statusText(fileUrl, r)
+	err := &HTTPStatusError{StatusCode: r.StatusCode, Err: statusText(fileUrl, r)}
 	switch r.StatusCode {
 	case http.StatusTooManyRequests:
 		return refusedError{err, ErrTooManyRequests}
@@ -680,6 +776,16 @@ func readUnwantedBody(resp *http.Response, read func()) bool {
 		go resp.Body.Close()
 		return false
 	}
+}
+
+// ReadErrorBody returns up to limit bytes of a failed answer's body, or nothing
+// when it does not end within unwantedBodyTimeout.
+func ReadErrorBody(resp *http.Response, limit int64) []byte {
+	var body []byte
+	if !readUnwantedBody(resp, func() { body, _ = io.ReadAll(io.LimitReader(resp.Body, limit)) }) {
+		return nil
+	}
+	return body
 }
 
 // CloseResponse reads what is left of the body, so that the connection can be
@@ -774,15 +880,11 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 	// when it is minted, and a retry backoff can outlast it. Select the token
 	// per attempt so each volume request carries a current credential instead
 	// of an expired one, which the volume server rejects as non-retryable. The
-	// proxy credential is a filer token taken once.
+	// same goes for the filer token a proxied read carries.
 	proxy := len(urlStrings) > 0 && IsProxyChunkUrl(urlStrings[0])
-	var proxyJwt security.EncodedJwt
-	if proxy {
-		proxyJwt = security.EncodedJwt(JwtForFilerServer(false))
-	}
 	selectJwt := func() security.EncodedJwt {
 		if proxy {
-			return proxyJwt
+			return security.EncodedJwt(JwtForFilerServer(false))
 		}
 		if token, ok := security.VolumeReadToken(ctx, fileId); ok {
 			return security.EncodedJwt(token)
@@ -803,7 +905,7 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 	var shouldRetry bool
 	hedging := &readHedges{}
 
-	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
 		// Check for context cancellation before starting retry loop
 		select {
 		case <-ctx.Done():
@@ -823,17 +925,30 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 						m += copy(dst[m:], data)
 					}
 				}, progress)
+				if readErr == nil && m < len(dst) {
+					return m, true, io.ErrUnexpectedEOF
+				}
 				return m, retryable, readErr
 			})
 		if err == nil && failed && refreshUrls != nil {
 			refreshUrls()
 		}
 		if err != nil && shouldRetry {
+			// a fresh list is tried at once, but still takes a backoff step
+			waitTime, waitOk := backoff.Next(err)
+			// A chunk no location has is not an overload to wait out: a
+			// time budget does not stretch its retries past the attempt count.
+			if errors.Is(err, ErrNotFound) && backoff.PastAttemptCount() {
+				waitOk = false
+			}
 			if fresh, ok := refreshedUrls(ctx, refreshUrls, urlStrings, fileId); ok {
 				urlStrings, refreshUrls = fresh, nil
 				continue
 			}
 			refreshUrls = nil
+			if !waitOk {
+				break
+			}
 			glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
 			// Sleep with proper context cancellation and timer cleanup
 			timer := time.NewTimer(waitTime)
@@ -860,7 +975,7 @@ func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings 
 	var shouldRetry bool
 	hedging := &readHedges{}
 
-	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+	for backoff := util.NewRetryBackoff(); backoff.Retrying(); {
 		select {
 		case <-ctx.Done():
 			return 0, ctx.Err()
@@ -880,11 +995,21 @@ func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings 
 		}
 
 		if err != nil && shouldRetry {
+			// a fresh list is tried at once, but still takes a backoff step
+			waitTime, waitOk := backoff.Next(err)
+			// A chunk no location has is not an overload to wait out: a
+			// time budget does not stretch its retries past the attempt count.
+			if errors.Is(err, ErrNotFound) && backoff.PastAttemptCount() {
+				waitOk = false
+			}
 			if fresh, ok := refreshedUrls(ctx, refreshUrls, urlStrings, fileId); ok {
 				urlStrings, refreshUrls = fresh, nil
 				continue
 			}
 			refreshUrls = nil
+			if !waitOk {
+				break
+			}
 			glog.V(0).InfofCtx(ctx, "retry reading in %v", waitTime)
 			timer := time.NewTimer(waitTime)
 			select {
@@ -923,10 +1048,24 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 			return 0, true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
 		}
 		if r.StatusCode == http.StatusTooManyRequests {
-			return 0, false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
+			return 0, tooManyRequestsRetryable(), tooManyRequestsError(fileUrl, r)
 		}
 		retryable = r.StatusCode >= 499
-		return 0, retryable, StatusError(fileUrl, r)
+		return 0, retryable, statusErrorOf(fileUrl, r)
+	}
+
+	readRange := func() (n int, retryable bool, err error) {
+		r.Body.Close()
+		retryable, err = readTruncatedChunk(ctx, fileUrl, jwt, 0, len(buffer), func(data []byte) {
+			n += copy(buffer[n:], data)
+		}, progress)
+		if err == nil && n < len(buffer) {
+			return n, true, io.ErrUnexpectedEOF
+		}
+		return n, retryable, err
+	}
+	if r.ContentLength > int64(len(buffer)) {
+		return readRange()
 	}
 
 	// Read directly into the buffer without intermediate copying
@@ -954,6 +1093,20 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 				return totalRead, false, nil
 			}
 			return totalRead, true, readErr
+		}
+	}
+
+	if r.ContentLength < 0 {
+		// Only the end of the body tells whether the needle goes on.
+		var endErr error
+		if !readUnwantedBody(r, func() { _, endErr = io.ReadFull(r.Body, make([]byte, 1)) }) {
+			return totalRead, true, fmt.Errorf("%s: response did not end within %v", fileUrl, unwantedBodyTimeout)
+		}
+		if endErr == nil {
+			return readRange()
+		}
+		if endErr != io.EOF {
+			return totalRead, true, endErr
 		}
 	}
 

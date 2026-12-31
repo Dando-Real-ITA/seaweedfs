@@ -2,6 +2,8 @@ package volume_replica
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -93,11 +95,11 @@ func SelectSourceIfIndexesMatch(grpcDialOption grpc.DialOption, vid needle.Volum
 		}
 	}()
 	for _, loc := range locations {
-		status := GetReplicaStatus(grpcDialOption, vid, loc)
+		status := GetReplicaStatus(context.Background(), grpcDialOption, vid, loc)
 		if status.Error != nil {
 			return wdclient.Location{}, fmt.Errorf("volume %d: replica status %s: %w", vid, loc.Url, status.Error)
 		}
-		data, err := copyReplicaIndex(grpcDialOption, vid, collection, loc.ServerAddress())
+		data, err := copyReplicaIndex(context.Background(), grpcDialOption, vid, collection, loc.ServerAddress())
 		if err != nil {
 			return wdclient.Location{}, fmt.Errorf("volume %d: read .idx from %s: %w", vid, loc.Url, err)
 		}
@@ -264,9 +266,13 @@ func subtractNeedleIds(a, b []types.NeedleId) []types.NeedleId {
 	return out
 }
 
+// ErrNoLiveNeedle is for replicas that agree, but have no needle left. The source
+// comes with it, for a caller that can use one without needles.
+var ErrNoLiveNeedle = errors.New("no data-bearing replicas")
+
 func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, prefer string, writer io.Writer) (wdclient.Location, error) {
 	if len(views) == 0 {
-		return wdclient.Location{}, fmt.Errorf("volume %d: no data-bearing replicas to encode", vid)
+		return wdclient.Location{}, fmt.Errorf("volume %d: no data-bearing replicas", vid)
 	}
 
 	reference := subtractNeedleIds(views[0].live, views[0].missed)
@@ -274,13 +280,9 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 	for _, view := range views[1:] {
 		agreed := subtractNeedleIds(view.live, view.missed)
 		if !EqualLiveNeedleSets(reference, agreed) {
-			return wdclient.Location{}, fmt.Errorf("volume %d: replica %s live NeedleId set does not match %s (%d vs %d entries); refusing encode (no union)",
-				vid, view.loc.Url, referenceUrl, len(agreed), len(reference))
+			return wdclient.Location{}, fmt.Errorf("volume %d: replica %s live NeedleId set does not match %s (%d vs %d entries); refusing to use one of them (no union), see volume.check.disk -volumeId %d -slow",
+				vid, view.loc.Url, referenceUrl, len(agreed), len(reference), vid)
 		}
-	}
-
-	if len(reference) == 0 {
-		return wdclient.Location{}, fmt.Errorf("volume %d: no data-bearing replicas to encode", vid)
 	}
 
 	var source *replicaLiveIdx
@@ -289,7 +291,7 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 		if len(views[i].missed) > 0 {
 			missedDeletes += len(views[i].missed)
 			if writer != nil {
-				fmt.Fprintf(writer, "volume %d: replica %s missed %d delete(s) that another replica applied later; not encoding from it\n",
+				fmt.Fprintf(writer, "volume %d: replica %s missed %d delete(s) that another replica applied later; not using it\n",
 					vid, views[i].loc.Url, len(views[i].missed))
 			}
 			continue
@@ -299,7 +301,10 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 		}
 	}
 	if source == nil {
-		return wdclient.Location{}, fmt.Errorf("volume %d: every replica missed a delete another replica applied; refusing encode (no union), run volume.check.disk -volumeId %d -slow -syncDeleted -apply first", vid, vid)
+		return wdclient.Location{}, fmt.Errorf("volume %d: every replica missed a delete another replica applied; refusing to use one of them (no union), run volume.check.disk -volumeId %d -slow -syncDeleted -apply first", vid, vid)
+	}
+	if len(reference) == 0 {
+		return source.loc, fmt.Errorf("volume %d: %w", vid, ErrNoLiveNeedle)
 	}
 
 	if writer != nil {
@@ -307,7 +312,7 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 			fmt.Fprintf(writer, "volume %d: all %d data replicas are consistent (matching live idx sets, %d needles)\n",
 				vid, len(views), len(reference))
 		} else {
-			fmt.Fprintf(writer, "volume %d: all %d data replicas are consistent apart from %d missed delete(s) (%d needles); encoding from %s\n",
+			fmt.Fprintf(writer, "volume %d: all %d data replicas are consistent apart from %d missed delete(s) (%d needles); using %s\n",
 				vid, len(views), missedDeletes, len(reference), source.loc.Url)
 		}
 	}
@@ -315,12 +320,12 @@ func chooseSourceFromLiveNeedles(vid needle.VolumeId, views []replicaLiveIdx, pr
 }
 
 // ReadReplicaIndex streams a replica's .idx into an in-memory compact map.
-func ReadReplicaIndex(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) (*needle_map.MemDb, error) {
+func ReadReplicaIndex(ctx context.Context, grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, server pb.ServerAddress) (*needle_map.MemDb, error) {
 	db := needle_map.NewMemDb()
 	if db == nil {
 		return nil, fmt.Errorf("failed to allocate in-memory needle DB")
 	}
-	if err := loadReplicaIndex(db, grpcDialOption, vid, collection, server); err != nil {
+	if err := loadReplicaIndex(ctx, db, grpcDialOption, vid, collection, server); err != nil {
 		db.Close()
 		return nil, err
 	}

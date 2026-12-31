@@ -16,7 +16,12 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
+// planningIndexVersion goes up when the same table can get another answer than
+// before, so that one cached by an older version is computed again.
+const planningIndexVersion = 3
+
 type planningIndex struct {
+	Version           int                            `json:"version,omitempty"`
 	SnapshotID        int64                          `json:"snapshotId"`
 	ManifestList      string                         `json:"manifestList,omitempty"`
 	UpdatedAtMs       int64                          `json:"updatedAtMs"`
@@ -34,17 +39,20 @@ type planningIndexCompaction struct {
 }
 
 type planningIndexRewriteManifests struct {
-	Threshold int64 `json:"threshold"`
-	Eligible  bool  `json:"eligible"`
+	Threshold int64  `json:"threshold"`
+	Where     string `json:"where,omitempty"`
+	Eligible  bool   `json:"eligible"`
 }
 
 type tableMetadataEnvelope struct {
 	// Format is the catalog's own record of what the table is. A native Lance
 	// table has no Iceberg metadata at all, so without this the parse below
 	// fails and the table is skipped as if it were corrupt.
-	Format           string `json:"format"`
-	MetadataVersion  int    `json:"metadataVersion"`
-	MetadataLocation string `json:"metadataLocation,omitempty"`
+	Format           string    `json:"format"`
+	MetadataVersion  int       `json:"metadataVersion"`
+	VersionToken     string    `json:"versionToken,omitempty"`
+	MetadataLocation string    `json:"metadataLocation,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
 	Metadata         *struct {
 		FullMetadata json.RawMessage `json:"fullMetadata,omitempty"`
 	} `json:"metadata,omitempty"`
@@ -56,9 +64,16 @@ type tableMetadataEnvelope struct {
 type tableState struct {
 	Metadata         table.Metadata
 	MetadataFileName string
+	// MetadataVersion and VersionToken are what the record holds, which a
+	// commit must still find there.
+	MetadataVersion int
+	VersionToken    string
 	// MetadataLocation is the record's metadata file pointer, and the only
 	// copy for a commit that outgrew the request-size limit.
 	MetadataLocation string
+	// CreatedAt identifies the registration: commits keep it, a drop and a new
+	// registration at the same path do not.
+	CreatedAt time.Time
 	// DataPath is the bucket-relative directory holding metadata/ and data/.
 	DataPath      string
 	PlanningIndex *planningIndex
@@ -121,7 +136,10 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 	return &tableState{
 		Metadata:         meta,
 		MetadataFileName: metadataFileName,
+		MetadataVersion:  envelope.MetadataVersion,
+		VersionToken:     envelope.VersionToken,
 		MetadataLocation: envelope.MetadataLocation,
+		CreatedAt:        envelope.CreatedAt,
 		DataPath:         tableDataPath(bucketName, tablePath, envelope.MetadataLocation),
 		PlanningIndex:    index,
 	}, nil
@@ -142,7 +160,7 @@ func tableDataPath(bucketName, tablePath, metadataLocation string) string {
 }
 
 func (idx *planningIndex) matchesSnapshot(meta table.Metadata) bool {
-	if idx == nil {
+	if idx == nil || idx.Version != planningIndexVersion {
 		return false
 	}
 	currentSnap := meta.CurrentSnapshot()
@@ -169,7 +187,7 @@ func (idx *planningIndex) rewriteManifestsEligible(config Config) (bool, bool) {
 	if idx == nil || idx.RewriteManifests == nil {
 		return false, false
 	}
-	if idx.RewriteManifests.Threshold != config.MinManifestsToRewrite {
+	if idx.RewriteManifests.Threshold != config.MinManifestsToRewrite || idx.RewriteManifests.Where != config.Where {
 		return false, false
 	}
 	return idx.RewriteManifests.Eligible, true
@@ -179,11 +197,21 @@ func compactionPlanningConfigHash(config Config) string {
 	// The open-partition hold and grace change which bins are eligible, and so does the spatial plan (its sort cap and
 	// file order), so a cached answer must not survive a change of any of them. A change of the table property
 	// seaweedfs.compaction.spatial-column is not seen here: the index is keyed on the snapshot, so that waits for the
-	// next write.
-	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
+	// next write. v2: older versions answered no for every table with files of several partition specs.
+	hash := fmt.Sprintf("v2|target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
 		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
 		config.RewriteStrategy, config.SortMaxInputBytes,
 		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
+	if config.CompactMaxInputBytes > 0 {
+		hash += fmt.Sprintf("|maxinput=%d", config.CompactMaxInputBytes)
+	}
+	if config.Where != "" {
+		hash += "|where=" + config.Where
+	}
+	if config.CompactFullBins {
+		hash += "|fullbins"
+	}
+	return hash
 }
 
 func operationRequested(ops []string, wanted string) bool {
@@ -199,7 +227,7 @@ func mergePlanningIndexSections(index, existing *planningIndex) *planningIndex {
 	if index == nil || existing == nil {
 		return index
 	}
-	if index.SnapshotID != existing.SnapshotID || index.ManifestList != existing.ManifestList {
+	if index.Version != existing.Version || index.SnapshotID != existing.SnapshotID || index.ManifestList != existing.ManifestList {
 		return index
 	}
 	if index.Compaction == nil && existing.Compaction != nil {
@@ -221,6 +249,7 @@ func buildPlanningIndexFromManifests(
 	config Config,
 	ops []string,
 	manifests []iceberg.ManifestFile,
+	predicate *partitionPredicate,
 ) (*planningIndex, error) {
 	currentSnap := meta.CurrentSnapshot()
 	if currentSnap == nil || currentSnap.ManifestList == "" {
@@ -228,14 +257,15 @@ func buildPlanningIndexFromManifests(
 	}
 
 	index := &planningIndex{
+		Version:           planningIndexVersion,
 		SnapshotID:        currentSnap.SnapshotID,
 		ManifestList:      currentSnap.ManifestList,
 		UpdatedAtMs:       time.Now().UnixMilli(),
-		DataManifestCount: countDataManifests(manifests),
+		DataManifestCount: countDataManifests(writableManifests(manifests, meta)),
 	}
 
 	if operationRequested(ops, "compact") {
-		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
+		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, predicate)
 		if err != nil {
 			return nil, err
 		}
@@ -249,19 +279,31 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "rewrite_manifests") {
+		eligible := index.DataManifestCount >= config.MinManifestsToRewrite
+		if eligible && predicate != nil {
+			inScope, err := countDataManifestsInScope(ctx, filerClient, bucketName, dataPath, writableManifests(manifests, meta), meta, predicate, config.MinManifestsToRewrite)
+			if err != nil {
+				return nil, err
+			}
+			eligible = inScope >= config.MinManifestsToRewrite
+		}
 		index.RewriteManifests = &planningIndexRewriteManifests{
 			Threshold: config.MinManifestsToRewrite,
-			Eligible:  index.DataManifestCount >= config.MinManifestsToRewrite,
+			Where:     config.Where,
+			Eligible:  eligible,
 		}
 	}
 
 	return index, nil
 }
 
+// persistPlanningIndex stores an index computed from the record that held
+// versionToken. A commit since then, such as a schema change, may keep the
+// snapshot but change the answer, so the index is dropped.
 func persistPlanningIndex(
 	ctx context.Context,
 	client filer_pb.SeaweedFilerClient,
-	bucketName, tablePath string,
+	bucketName, tablePath, versionToken string,
 	index *planningIndex,
 ) error {
 	if index == nil {
@@ -270,6 +312,9 @@ func persistPlanningIndex(
 
 	tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, nil, func(entry *filer_pb.Entry) error {
+		if err := requireUnclaimedRecord(entry, ""); err != nil {
+			return err
+		}
 		existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
 		if !ok || len(existingXattr) == 0 {
 			return fmt.Errorf("no metadata xattr on table entry")
@@ -284,6 +329,9 @@ func persistPlanningIndex(
 		plan := *index
 		merged := &plan
 		if existingState, err := parseTableMetadataEnvelope(existingXattr, bucketName, tablePath); err == nil {
+			if existingState.VersionToken != versionToken {
+				return s3tables.ErrConcurrentUpdate
+			}
 			merged = mergePlanningIndexSections(merged, existingState.PlanningIndex)
 		}
 

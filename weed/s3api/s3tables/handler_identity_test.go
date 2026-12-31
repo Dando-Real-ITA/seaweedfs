@@ -3,6 +3,7 @@ package s3tables
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -20,6 +21,8 @@ type testIdentity struct {
 	Account *testIdentityAccount
 	Actions []string
 	Claims  map[string]interface{}
+
+	PrincipalArn string
 }
 
 func TestGetAccountIDPrefersClaimsOverAccountID(t *testing.T) {
@@ -185,4 +188,54 @@ func TestGetAccountIDPrefersIssuerScopedUserID(t *testing.T) {
 	req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), id))
 
 	assert.Equal(t, "issuerA-hash", h.getAccountID(req), "aws:userid should win over a bare sub")
+}
+
+// A bucket policy naming the caller by ARN lets the request through.
+func TestBucketPolicyNamingTheUserArnGrants(t *testing.T) {
+	const arn = "arn:aws:iam::000000000000:user/bob"
+	fs, m := startPolicyDenyManager(t)
+	bucket := fs.Get(TablesPath, policyDenyBucket).Extended
+	fs.Put(TablesPath, policyDenyBucket, map[string][]byte{
+		ExtendedKeyTableBucket: []byte("{}"),
+		ExtendedKeyMetadata:    bucket[ExtendedKeyMetadata],
+		ExtendedKeyPolicy:      []byte(`{"Statement":[{"Effect":"Allow","Principal":{"AWS":"` + arn + `"},"Action":"s3tables:*","Resource":"*"}]}`),
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"tableBucketARN":"`+policyDenyBucketARN(t)+`"}`))
+	req.Header.Set("X-Amz-Target", "S3Tables.ListNamespaces")
+	ctx := s3_constants.SetIdentityNameInContext(req.Context(), "bob")
+	ctx = s3_constants.SetIdentityInContext(ctx, &testIdentity{Name: "bob", PrincipalArn: arn})
+	w := httptest.NewRecorder()
+	m.handler.HandleRequest(w, req.WithContext(ctx), NewManagerClient(fs.Client))
+
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// A bucket policy naming a role lets the sessions of the role through.
+func TestBucketPolicyNamingTheRoleOfASessionGrants(t *testing.T) {
+	const role = "arn:aws:iam::000000000000:role/app"
+	fs, m := startPolicyDenyManager(t)
+	bucket := fs.Get(TablesPath, policyDenyBucket).Extended
+	fs.Put(TablesPath, policyDenyBucket, map[string][]byte{
+		ExtendedKeyTableBucket: []byte("{}"),
+		ExtendedKeyMetadata:    bucket[ExtendedKeyMetadata],
+		ExtendedKeyPolicy:      []byte(`{"Statement":[{"Effect":"Allow","Principal":{"AWS":"` + role + `"},"Action":"s3tables:*","Resource":"*"}]}`),
+	})
+	for _, tc := range []struct {
+		owners interface{}
+		want   int
+	}{
+		{[]string{"arn:aws:iam:::role/app", role}, http.StatusOK},
+		{[]string{"arn:aws:iam::000000000000:user/app"}, http.StatusNotFound}, // does not tell that the bucket is there
+		{nil, http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"tableBucketARN":"`+policyDenyBucketARN(t)+`"}`))
+		req.Header.Set("X-Amz-Target", "S3Tables.ListNamespaces")
+		ctx := s3_constants.SetIdentityNameInContext(req.Context(), "session-id")
+		ctx = s3_constants.SetIdentityInContext(ctx, &testIdentity{Name: "session-id", PrincipalArn: "arn:aws:sts::000000000000:assumed-role/app/session",
+			Claims: map[string]interface{}{s3_constants.SessionOwnersClaim: tc.owners}})
+		w := httptest.NewRecorder()
+		m.handler.HandleRequest(w, req.WithContext(ctx), NewManagerClient(fs.Client))
+		assert.Equal(t, tc.want, w.Code, "%v: %s", tc.owners, w.Body.String())
+	}
 }

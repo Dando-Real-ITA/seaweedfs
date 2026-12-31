@@ -1,12 +1,18 @@
 package shell
 
 import (
+	"io"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func newTestFileFilter(include, exclude string) *FileFilter {
@@ -227,6 +233,40 @@ func TestPlanLocalToRemoteSync(t *testing.T) {
 			fileFilter:      newTestFileFilter("", ""),
 			wantFilesToCopy: []string{"/mnt/a.txt"},
 		},
+		{
+			name:      "delete keeps the markers of the directories that exist",
+			dirToCopy: "/mnt",
+			localFiles: map[string]*filer_pb.Entry{
+				"/mnt":           testDirEntry("mnt"),
+				"/mnt/dir":       testDirEntry("dir"),
+				"/mnt/dir/a.txt": testFileEntry("a.txt"),
+				"/mnt/file":      testFileEntry("file"),
+			},
+			remoteFiles: map[string]bool{
+				"/mnt/":          false, // the marker of the mounted prefix
+				"/mnt/dir/":      false,
+				"/mnt/dir/a.txt": false,
+				"/mnt/file":      false,
+				"/mnt/file/":     false, // a file has that name now
+				"/mnt/gone/":     false,
+			},
+			deleteExtraneous:  true,
+			fileFilter:        newTestFileFilter("", ""),
+			wantFilesToDelete: []string{"/mnt/file/", "/mnt/gone/"},
+		},
+		{
+			name:       "delete below a directory keeps its marker",
+			dirToCopy:  "/mnt/dir",
+			localFiles: map[string]*filer_pb.Entry{"/mnt/dir": testDirEntry("dir")},
+			remoteFiles: map[string]bool{
+				"/mnt/dir/":   false,
+				"/mnt/dir2/":  false,
+				"/mnt/dir/x/": false,
+			},
+			deleteExtraneous:  true,
+			fileFilter:        newTestFileFilter("", ""),
+			wantFilesToDelete: []string{"/mnt/dir/x/"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -240,6 +280,126 @@ func TestPlanLocalToRemoteSync(t *testing.T) {
 			}
 		})
 	}
+}
+
+type keyListRemote struct {
+	remote_storage.RemoteStorageClient
+	keys []string
+}
+
+func (r *keyListRemote) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return r, nil
+}
+
+func (r *keyListRemote) HasBucket() bool { return true }
+
+func (r *keyListRemote) Traverse(loc *remote_pb.RemoteStorageLocation, visit remote_storage.VisitFunc) error {
+	for _, key := range r.keys {
+		if strings.HasPrefix(key, loc.Path) {
+			dir, name := util.FullPath(key).DirAndName()
+			if err := visit(dir, name, false, &filer_pb.RemoteEntry{}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// The marker of the directory given with -dir goes with that directory.
+func TestRemoteCopyLocalDeletesTheMarkerOfAMissingDir(t *testing.T) {
+	remote_storage.RemoteStorageClientMakers["keylisttest"] = &keyListRemote{keys: []string{"/dir/", "/gone/", "/gone/a.txt"}}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "keylisttest") })
+	// remote.mount -dir=/mnt/ keys the mount with the slash
+	for _, mountDir := range []string{"/mnt", "/mnt/"} {
+		testRemoteCopyLocalDeletes(t, mountDir)
+	}
+}
+
+func testRemoteCopyLocalDeletes(t *testing.T, mountDir string) {
+	commandEnv := newRemoteCopyLocalTestEnv(t, "keylisttest", map[string]*remote_pb.RemoteStorageLocation{
+		mountDir: {Name: "keylisttest", Bucket: "b", Path: "/"},
+	}, "/mnt/dir")
+
+	for dir, want := range map[string][]string{
+		"/mnt":       {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+		"/mnt/":      {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+		"/mnt/dir":   nil,
+		"/mnt/dir/":  nil,
+		"/mnt/gone":  {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+		"/mnt/gone/": {"DELETE: /mnt/gone/", "DELETE: /mnt/gone/a.txt"},
+	} {
+		if deletes := remoteCopyLocalDeletes(t, commandEnv, dir); !reflect.DeepEqual(deletes, want) {
+			t.Errorf("mount %s, -dir=%s: %q, want %q", mountDir, dir, deletes, want)
+		}
+	}
+}
+
+// Only the trailing slash of -dir is dropped, so a mount keyed with a doubled
+// slash is still found under its parent mount.
+func TestRemoteCopyLocalFindsTheMountKeyedAsGiven(t *testing.T) {
+	remote_storage.RemoteStorageClientMakers["nestedmounttest"] = &keyListRemote{keys: []string{"/a/sub/x.txt", "/b/x.txt"}}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "nestedmounttest") })
+	commandEnv := newRemoteCopyLocalTestEnv(t, "nestedmounttest", map[string]*remote_pb.RemoteStorageLocation{
+		"/mnt":      {Name: "nestedmounttest", Bucket: "b", Path: "/a"},
+		"/mnt//sub": {Name: "nestedmounttest", Bucket: "b", Path: "/b"},
+	})
+	for _, dir := range []string{"/mnt//sub", "/mnt//sub/"} {
+		if deletes, want := remoteCopyLocalDeletes(t, commandEnv, dir), []string{"DELETE: /mnt//sub/x.txt"}; !reflect.DeepEqual(deletes, want) {
+			t.Errorf("-dir=%s: %q, want %q", dir, deletes, want)
+		}
+	}
+}
+
+// A mount keyed exactly as -dir wins over one keyed with more or fewer trailing slashes.
+func TestRemoteCopyLocalPrefersTheMountKeyedExactly(t *testing.T) {
+	remote_storage.RemoteStorageClientMakers["exactmounttest"] = &keyListRemote{keys: []string{"/a/x.txt", "/b/y.txt", "/c/z.txt"}}
+	t.Cleanup(func() { delete(remote_storage.RemoteStorageClientMakers, "exactmounttest") })
+	commandEnv := newRemoteCopyLocalTestEnv(t, "exactmounttest", map[string]*remote_pb.RemoteStorageLocation{
+		"/mnt":   {Name: "exactmounttest", Bucket: "b", Path: "/a"},
+		"/mnt/":  {Name: "exactmounttest", Bucket: "b", Path: "/b"},
+		"/mnt//": {Name: "exactmounttest", Bucket: "b", Path: "/c"},
+	})
+	for dir, want := range map[string]string{
+		"/mnt":   "DELETE: /mnt/x.txt",
+		"/mnt/":  "DELETE: /mnt/y.txt",
+		"/mnt//": "DELETE: /mnt/z.txt",
+	} {
+		deletes := remoteCopyLocalDeletes(t, commandEnv, dir)
+		if !reflect.DeepEqual(deletes, []string{want}) {
+			t.Errorf("-dir=%s: %q, want %q", dir, deletes, want)
+		}
+	}
+}
+
+func newRemoteCopyLocalTestEnv(t *testing.T, remoteName string, mappings map[string]*remote_pb.RemoteStorageLocation, dirs ...string) *CommandEnv {
+	filerServer := newFsDuTestFilerServer()
+	for _, dir := range dirs {
+		filerServer.addDir(dir)
+	}
+	for name, message := range map[string]proto.Message{
+		filer.REMOTE_STORAGE_MOUNT_FILE:               &remote_pb.RemoteStorageMapping{Mappings: mappings},
+		remoteName + filer.REMOTE_STORAGE_CONF_SUFFIX: &remote_pb.RemoteConf{Name: remoteName, Type: remoteName},
+	} {
+		content, err := proto.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filerServer.addEntry(filer.DirectoryEtcRemote, &filer_pb.Entry{Name: name, Content: content})
+	}
+	return newFsDuTestCommandEnv(t, filerServer)
+}
+
+func remoteCopyLocalDeletes(t *testing.T, commandEnv *CommandEnv, dir string) (deletes []string) {
+	var out strings.Builder
+	if err := (&commandRemoteCopyLocal{}).Do([]string{"-dir=" + dir, "-delete", "-dryRun"}, commandEnv, &out); err != nil {
+		t.Fatalf("-dir=%s: %v", dir, err)
+	}
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "DELETE: ") {
+			deletes = append(deletes, line)
+		}
+	}
+	return deletes
 }
 
 func TestFileFilter_matchesName(t *testing.T) {
@@ -264,4 +424,66 @@ func TestFileFilter_matchesName(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A lazy mount lists only what has been asked for, so -delete would remove the
+// remote files the filer never saw. Pulling the whole mount lists them.
+func TestRemoteCopyLocalDeleteWaitsForTheMetadataOfALazyMount(t *testing.T) {
+	fake, conf, _ := newMountFiler(t, nil, map[string]string{"/a": "v1", "/b": "v1"})
+	content, err := proto.Marshal(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.write(filer.DirectoryEtcRemote+"/"+conf.Name+filer.REMOTE_STORAGE_CONF_SUFFIX, &filer_pb.Entry{Content: content})
+	env := newFsDuTestCommandEnv(t, fake)
+
+	run := func(command interface {
+		Do([]string, *CommandEnv, io.Writer) error
+	}, args ...string) (string, error) {
+		var out strings.Builder
+		err := command.Do(args, env, &out)
+		return out.String(), err
+	}
+	must := func(out string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	mount := func(args ...string) {
+		t.Helper()
+		must(run(&commandRemoteMount{}, append([]string{"-dir=/mnt", "-remote=" + conf.Name + "/b", "-nonempty"}, args...)...))
+	}
+	wantRefused := func(step string) {
+		t.Helper()
+		if _, err := run(&commandRemoteCopyLocal{}, "-dir=/mnt", "-delete", "-dryRun"); err == nil || !strings.Contains(err.Error(), "remote.meta.sync -dir=/mnt") {
+			t.Fatalf("%s: -delete error %v, want one that names remote.meta.sync", step, err)
+		}
+	}
+	wantAllowed := func(step string) {
+		t.Helper()
+		if out := must(run(&commandRemoteCopyLocal{}, "-dir=/mnt", "-delete", "-dryRun")); !strings.Contains(out, "Files to delete from remote: 0") {
+			t.Fatalf("%s: %s", step, out)
+		}
+	}
+
+	mount("-metadataStrategy=lazy")
+	wantRefused("lazy mount")
+	must(run(&commandRemoteMetaSync{}, "-dir=/mnt/sub"))
+	wantRefused("one folder pulled")
+
+	// remounted while the metadata is pulled: the new mount is left alone
+	fake.remote.beforeListing = func() {
+		fake.remote.beforeListing = nil
+		mount("-metadataStrategy=lazy", "-listingCacheTTL=60")
+	}
+	must(run(&commandRemoteMetaSync{}, "-dir=/mnt"))
+	wantRefused("remounted during the pull")
+
+	must(run(&commandRemoteMetaSync{}, "-dir=/mnt"))
+	wantAllowed("whole mount pulled")
+
+	mount("-metadataStrategy=eager")
+	wantAllowed("eager mount")
 }

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +172,26 @@ func TestPITRDisposableCluster(t *testing.T) {
 		pitrPlanContainsPath(mixedBucketPlan.Paths, versionedObject) ||
 		!pitrHasSkippedBucket(mixedBucketPlan.SkippedBuckets, "pitr-versioned") {
 		t.Fatalf("PITR did not skip only the versioned bucket in a mixed-scope plan: %s", mixedBucketPlanOutput)
+	}
+	runPitrShellCommand(t, env, "s3.bucket.versioning", "-name", "pitr-versioned", "-suspend")
+	if _, err := runPitrShellCommandResult(env, "fs.pitr.plan", "-path", versionedObject, "-at", target); err == nil ||
+		!strings.Contains(err.Error(), "versioning is suspended") {
+		t.Fatalf("PITR planner did not refuse a versioning-suspended bucket: %v", err)
+	}
+	if _, err := runPitrShellCommandResult(env, "fs.pitr.apply", "-plan", versionedPlanFile, "-to", "/recovery/suspended"); err == nil {
+		t.Fatal("PITR apply accepted a plan whose source bucket is versioning-suspended")
+	}
+	if _, err := runPitrShellCommandResult(env, "fs.pitr.apply", "-plan", eligiblePlanFile,
+		"-to", bucketsRoot+"/pitr-versioned/suspended-recovered"); err == nil {
+		t.Fatal("PITR apply accepted a versioning-suspended destination bucket")
+	}
+	suspendedPlanOutput := runPitrShellCommand(t, env, "fs.pitr.plan", "-path", bucketsRoot, "-at", target)
+	if err := json.Unmarshal(suspendedPlanOutput, &mixedBucketPlan); err != nil {
+		t.Fatalf("decode suspended mixed-bucket PITR plan: %v\n%s", err, suspendedPlanOutput)
+	}
+	if pitrPlanContainsPath(mixedBucketPlan.Paths, versionedObject) ||
+		!pitrHasSkippedBucket(mixedBucketPlan.SkippedBuckets, "pitr-versioned") {
+		t.Fatalf("PITR did not skip the versioning-suspended bucket in a mixed-scope plan: %s", suspendedPlanOutput)
 	}
 
 	planOutput := runPitrShellCommand(t, env, "fs.pitr.plan", "-path", "/data/subtree", "-at", target)

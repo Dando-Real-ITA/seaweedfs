@@ -300,7 +300,7 @@ var listObjectsQueryParams = map[string]bool{
 	"prefix": true, "delimiter": true, "marker": true, "max-keys": true,
 	"encoding-type": true, "list-type": true, "continuation-token": true,
 	"start-after": true, "fetch-owner": true, "expected-bucket-owner": true,
-	"allow-unordered": true,
+	"allow-unordered": true, "extract": true,
 	// SigV2 presigned URLs.
 	"AWSAccessKeyId": true, "Signature": true, "Expires": true,
 }
@@ -327,4 +327,21 @@ func unroutedSubresource(r *http.Request, allowed map[string]bool) (string, bool
 		}
 	}
 	return "", false
+}
+
+// refuseObjectSubresource guards the plain object routes. A subresource that
+// reaches them has no route for this method, and must not be served as the
+// object operation: DELETE ?annotation would delete the object. PutObject and
+// CopyObject answer a stray uploadId themselves.
+func refuseObjectSubresource(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		for key := range r.URL.Query() {
+			if operationSubresources[key] && key != "uploadId" {
+				glog.V(1).Infof("unimplemented object subresource %s ?%s", r.Method, key)
+				s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+				return
+			}
+		}
+		next(w, r)
+	}
 }

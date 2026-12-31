@@ -64,7 +64,7 @@ func init() {
 	webDavStandaloneOptions.tlsCertificate = cmdWebDav.Flag.String("cert.file", "", "path to the TLS certificate file")
 	webDavStandaloneOptions.cacheDir = cmdWebDav.Flag.String("cacheDir", os.TempDir(), "local cache directory for file chunks")
 	webDavStandaloneOptions.cacheSizeMB = cmdWebDav.Flag.Int64("cacheCapacityMB", 0, "local cache capacity in MB")
-	webDavStandaloneOptions.cacheMemoryEntries = cmdWebDav.Flag.Int64("cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "maximum small file chunks kept in memory (0 disables memory caching)")
+	webDavStandaloneOptions.cacheMemoryEntries = cmdWebDav.Flag.Int64("cacheInMemoryEntries", defaultChunkCacheMemoryEntries, "memory for small file chunks, as a count of 1 MiB chunks (0 disables memory caching)")
 	webDavStandaloneOptions.maxMB = cmdWebDav.Flag.Int("maxMB", 4, "split files larger than the limit")
 	webDavStandaloneOptions.filerRootPath = cmdWebDav.Flag.String("filer.path", "/", "use this remote path from filer server")
 	webDavStandaloneOptions.idleTimeout = cmdWebDav.Flag.Int("idleTimeout", 10, "connection idle seconds")
@@ -88,7 +88,7 @@ func runWebDav(cmd *Command, args []string) bool {
 	webDavStandaloneOptions.resolvePaths()
 	util.LoadSecurityConfiguration()
 
-	listenAddress := fmt.Sprintf("%s:%d", *webDavStandaloneOptions.ipBind, *webDavStandaloneOptions.port)
+	listenAddress := util.JoinHostPort(*webDavStandaloneOptions.ipBind, *webDavStandaloneOptions.port)
 	glog.V(0).Infof("Starting Seaweed WebDav Server %s at %s", version.Version(), listenAddress)
 
 	return webDavStandaloneOptions.startWebDav()
@@ -127,7 +127,7 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	basicAuth := webDavBasicAuth()
 	if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
-		glog.Warningf("WebDAV has no authentication: anyone who can reach %s:%d can read, write and delete under %s. Set [webdav.basic_auth] in security.toml.", *wo.ipBind, *wo.port, *wo.filerRootPath)
+		glog.Warningf("WebDAV has no authentication: anyone who can reach %s can read, write and delete under %s. Set [webdav.basic_auth] in security.toml.", util.JoinHostPort(*wo.ipBind, *wo.port), *wo.filerRootPath)
 	}
 
 	// detect current user
@@ -228,13 +228,13 @@ func (wo *WebDavOption) startWebDav() bool {
 
 	idleTimeout := idleTimeoutSeconds(wo.idleTimeout)
 
-	listenAddress := fmt.Sprintf("%s:%d", *wo.ipBind, *wo.port)
+	listenAddress := util.JoinHostPort(*wo.ipBind, *wo.port)
 	webDavListener, err := util.NewListener(listenAddress, idleTimeout)
 	if err != nil {
 		glog.Fatalf("WebDav Server listener on %s error: %v", listenAddress, err)
 	}
 
-	shutdown := newGracefulShutdown(func() {}, ws.Shutdown, httpS)
+	shutdown := newGracefulShutdown(15*time.Second, func() {}, ws.Shutdown, httpS)
 	grace.OnInterrupt(shutdown)
 	if wo.shutdownCtx != nil {
 		go func() {

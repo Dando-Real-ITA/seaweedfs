@@ -99,7 +99,33 @@ func EntryAttributeToPb(entry *Entry) *filer_pb.FuseAttributes {
 		FileSize:      entry.Attr.FileSize,
 		Rdev:          entry.Attr.Rdev,
 		Inode:         entry.Attr.Inode,
+		Indexed:       entry.Attr.Indexed,
+
+		IndexedFromRoot: entry.Attr.IndexedFromRoot,
 	}
+}
+
+// noCtime is what filers stored for an entry that had no ctime, before every
+// entry was given one: the Unix time of the zero time, in year 1. It is sent as
+// it is stored: a filer that is not upgraded yet compares the entry a client
+// read with the stored one as a whole, and refuses the change for ever when the
+// two differ.
+var noCtime = time.Time{}.Unix()
+
+// CtimeOf is the ctime to show for an entry: its mtime when it has none.
+func CtimeOf(attr *filer_pb.FuseAttributes) (sec int64, nsec int32) {
+	if sec = attr.GetCtime(); sec == 0 || sec == noCtime {
+		return attr.GetMtime(), attr.GetMtimeNs()
+	}
+	return sec, attr.GetCtimeNs()
+}
+
+// CtimeOrMtime is CtimeOf for the attributes of a filer entry.
+func (attr Attr) CtimeOrMtime() time.Time {
+	if attr.Ctime.IsZero() {
+		return attr.Mtime
+	}
+	return attr.Ctime
 }
 
 func atimeSecondsForPb(attr Attr) int64 {
@@ -141,6 +167,8 @@ func EntryAttributeToExistingPb(entry *Entry, attr *filer_pb.FuseAttributes) {
 	attr.FileSize = entry.Attr.FileSize
 	attr.Rdev = entry.Attr.Rdev
 	attr.Inode = entry.Attr.Inode
+	attr.Indexed = entry.Attr.Indexed
+	attr.IndexedFromRoot = entry.Attr.IndexedFromRoot
 }
 
 func PbToEntryAttribute(attr *filer_pb.FuseAttributes) Attr {
@@ -175,6 +203,8 @@ func PbToEntryAttribute(attr *filer_pb.FuseAttributes) Attr {
 	t.FileSize = attr.FileSize
 	t.Rdev = attr.Rdev
 	t.Inode = attr.Inode
+	t.Indexed = attr.Indexed
+	t.IndexedFromRoot = attr.IndexedFromRoot
 
 	return t
 }
@@ -220,6 +250,9 @@ func EqualEntry(a, b *Entry) bool {
 		return false
 	}
 	if a.Quota != b.Quota {
+		return false
+	}
+	if a.WORMEnforcedAtTsNs != b.WORMEnforcedAtTsNs {
 		return false
 	}
 	return true

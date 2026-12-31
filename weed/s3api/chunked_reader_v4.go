@@ -21,8 +21,10 @@ package s3api
 import (
 	"bufio"
 	"bytes"
+	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -37,8 +39,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/dustin/go-humanize"
 	"github.com/minio/crc64nvme"
+	"github.com/zeebo/xxh3"
 )
 
 // calculateSeedSignature - Calculate seed signature in accordance with
@@ -71,11 +75,11 @@ func (iam *IdentityAccessManagement) calculateSeedSignature(r *http.Request) (cr
 
 const maxLineLength = 4 * humanize.KiByte // assumed <= bufio.defaultBufSize 4KiB
 
-// lineTooLong is generated as chunk header is bigger than 4KiB.
-var errLineTooLong = errors.New("header line too long")
-
 // Malformed encoding is generated when chunk header is wrongly formed.
 var errMalformedEncoding = errors.New("malformed chunked encoding")
+
+// lineTooLong is generated as chunk header is bigger than 4KiB.
+var errLineTooLong = fmt.Errorf("%w: header line too long", errMalformedEncoding)
 
 // newChunkedReader returns a new s3ChunkedReader that translates the data read from r
 // out of HTTP "chunked" format before returning it.
@@ -125,7 +129,7 @@ func (iam *IdentityAccessManagement) newChunkedReader(req *http.Request) (io.Rea
 		glog.V(3).Infof("error extracting checksum algorithm: %v", err)
 		return nil, s3err.ErrInvalidRequest
 	}
-	if checksumAlgorithm == ChecksumAlgorithmSHA1 && fips140Enforced() {
+	if checksumAlgorithm.refusedByFips140() {
 		return nil, s3err.ErrNotImplemented
 	}
 
@@ -151,22 +155,13 @@ func (iam *IdentityAccessManagement) newChunkedReader(req *http.Request) (io.Rea
 func extractChecksumAlgorithm(amzTrailerHeader string) (ChecksumAlgorithm, error) {
 	// Extract checksum algorithm from the x-amz-trailer header.
 	amzTrailerHeader = strings.ToLower(strings.TrimSpace(amzTrailerHeader))
-	switch amzTrailerHeader {
-	case "x-amz-checksum-crc32":
-		return ChecksumAlgorithmCRC32, nil
-	case "x-amz-checksum-crc32c":
-		return ChecksumAlgorithmCRC32C, nil
-	case "x-amz-checksum-crc64nvme":
-		return ChecksumAlgorithmCRC64NVMe, nil
-	case "x-amz-checksum-sha1":
-		return ChecksumAlgorithmSHA1, nil
-	case "x-amz-checksum-sha256":
-		return ChecksumAlgorithmSHA256, nil
-	case "":
+	if amzTrailerHeader == "" {
 		return ChecksumAlgorithmNone, nil
-	default:
-		return ChecksumAlgorithmNone, errors.New("unsupported checksum algorithm '" + amzTrailerHeader + "'")
 	}
+	if m, ok := trailerToChecksumAlgorithm[amzTrailerHeader]; ok {
+		return m.alg, nil
+	}
+	return ChecksumAlgorithmNone, errors.New("unsupported checksum algorithm '" + amzTrailerHeader + "'")
 }
 
 // Represents the overall state that is required for decoding a
@@ -188,6 +183,7 @@ type s3ChunkedReader struct {
 	err               error
 	iam               *IdentityAccessManagement
 	hasTrailer        bool
+	signingKey        []byte // Set on first use, the same for each chunk.
 }
 
 // Read chunk reads the chunk token signature portion.
@@ -290,7 +286,10 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 				// The error returned by peekCRLF is the same as the one by readCRLF.
 				readCRLF(cr.reader)
 				cr.err = err
-			} else if err != nil && err != errMalformedEncoding {
+				if err == errMalformedEncoding {
+					return 0, err
+				}
+			} else if err != nil && (err != errMalformedEncoding || cr.chunkSignature == "" && !cr.hasTrailer) {
 				cr.err = err
 				return 0, errMalformedEncoding
 			} else { // equivalent to isTrailingChunk && err == errMalformedEncoding
@@ -310,6 +309,8 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 				cr.state = verifyChunk
 			} else if cr.lastChunk && cr.hasTrailer {
 				cr.state = readTrailerChunk
+			} else if cr.lastChunk {
+				cr.state = eofChunk
 			} else {
 				cr.state = readChunkHeader
 			}
@@ -447,11 +448,8 @@ func (cr *s3ChunkedReader) getChunkSignature(hashedChunk string) string {
 		emptySHA256 + "\n" +
 		hashedChunk
 
-	// Get hmac signing key.
-	signingKey := getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
-
 	// Calculate and return signature.
-	return getSignature(signingKey, stringToSign)
+	return getSignature(cr.getSigningKey(), stringToSign)
 }
 
 func (cr *s3ChunkedReader) getTrailerSignature(signedTrailer []byte) string {
@@ -461,8 +459,15 @@ func (cr *s3ChunkedReader) getTrailerSignature(signedTrailer []byte) string {
 		cr.seedSignature + "\n" +
 		getSHA256Hash(signedTrailer)
 
-	signingKey := getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
-	return getSignature(signingKey, stringToSign)
+	return getSignature(cr.getSigningKey(), stringToSign)
+}
+
+// getSigningKey returns the signing key of the chunks and the trailer.
+func (cr *s3ChunkedReader) getSigningKey() []byte {
+	if cr.signingKey == nil {
+		cr.signingKey = getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
+	}
+	return cr.signingKey
 }
 
 func readCRLF(reader *bufio.Reader) error {
@@ -611,6 +616,9 @@ func parseChunkSignature(chunk []byte) []byte {
 }
 
 func parseHexUint(v []byte) (n uint64, err error) {
+	if len(v) == 0 {
+		return 0, fmt.Errorf("%w: empty chunk length", errMalformedEncoding)
+	}
 	for i, b := range v {
 		switch {
 		case '0' <= b && b <= '9':
@@ -620,10 +628,10 @@ func parseHexUint(v []byte) (n uint64, err error) {
 		case 'A' <= b && b <= 'F':
 			b = b - 'A' + 10
 		default:
-			return 0, errors.New("invalid byte in chunk length")
+			return 0, fmt.Errorf("%w: invalid byte in chunk length", errMalformedEncoding)
 		}
 		if i == 16 {
-			return 0, errors.New("http chunk length too large")
+			return 0, fmt.Errorf("%w: chunk length too large", errMalformedEncoding)
 		}
 		n <<= 4
 		n |= uint64(b)
@@ -641,7 +649,17 @@ const (
 	ChecksumAlgorithmCRC64NVMe
 	ChecksumAlgorithmSHA1
 	ChecksumAlgorithmSHA256
+	ChecksumAlgorithmSHA512
+	ChecksumAlgorithmMD5
+	ChecksumAlgorithmXXHASH64
+	ChecksumAlgorithmXXHASH3
+	ChecksumAlgorithmXXHASH128
 )
+
+// refusedByFips140 reports whether fips140=only does not allow the algorithm.
+func (ca ChecksumAlgorithm) refusedByFips140() bool {
+	return (ca == ChecksumAlgorithmSHA1 || ca == ChecksumAlgorithmMD5) && fips140Enforced()
+}
 
 func (ca ChecksumAlgorithm) String() string {
 	switch ca {
@@ -657,8 +675,28 @@ func (ca ChecksumAlgorithm) String() string {
 		return "x-amz-checksum-sha1"
 	case ChecksumAlgorithmSHA256:
 		return "x-amz-checksum-sha256"
+	case ChecksumAlgorithmSHA512:
+		return "x-amz-checksum-sha512"
+	case ChecksumAlgorithmMD5:
+		return "x-amz-checksum-md5"
+	case ChecksumAlgorithmXXHASH64:
+		return "x-amz-checksum-xxhash64"
+	case ChecksumAlgorithmXXHASH3:
+		return "x-amz-checksum-xxhash3"
+	case ChecksumAlgorithmXXHASH128:
+		return "x-amz-checksum-xxhash128"
 	}
 	return ""
+}
+
+// xxh128 is XXH3 with its result of 128 bits.
+type xxh128 struct{ *xxh3.Hasher }
+
+func (h xxh128) Size() int { return 16 }
+
+func (h xxh128) Sum(b []byte) []byte {
+	sum := h.Sum128().Bytes()
+	return append(b, sum[:]...)
 }
 
 // getCheckSumWriter - get checksum writer.
@@ -674,6 +712,16 @@ func getCheckSumWriter(checksumAlgorithm ChecksumAlgorithm) hash.Hash {
 		return sha1.New()
 	case ChecksumAlgorithmSHA256:
 		return sha256.New()
+	case ChecksumAlgorithmSHA512:
+		return sha512.New()
+	case ChecksumAlgorithmMD5:
+		return md5.New()
+	case ChecksumAlgorithmXXHASH64:
+		return xxhash.New()
+	case ChecksumAlgorithmXXHASH3:
+		return xxh3.New()
+	case ChecksumAlgorithmXXHASH128:
+		return xxh128{xxh3.New()}
 	}
 	return nil
 }

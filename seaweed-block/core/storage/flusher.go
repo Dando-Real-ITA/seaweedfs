@@ -96,6 +96,7 @@ type flushPass struct {
 type flushCycleResult struct {
 	frontier, last, gen uint64
 	more                bool
+	settled             bool // the cycle wrote its blocks and checkpointed them, or no block was left to write
 }
 
 // next is the pass position after this cycle.
@@ -190,6 +191,7 @@ func (f *flusher) BytesFlushed() uint64 { return f.bytesOut.Load() }
 // starts the next one at the oldest dirty entry.
 func (f *flusher) cycle() error {
 	r, err := f.flushCycle(false, f.pass)
+	f.instr.recordLocalWrites(r.settled, err, time.Now())
 	f.pass = flushPass{limit: math.MaxUint64}
 	if err == nil && r.more {
 		f.pass = r.next(math.MaxUint64)
@@ -304,6 +306,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	// that no recovered record or map entry accounts for. A cycle with no
 	// synced entry is idle: no extent write and no fsync.
 	synced := store.v3.wack.Load()
+	zeroHoles := store.zeroHoles
 	store.mu.RUnlock()
 	r.frontier = min(synced, p.limit)
 	dirty := len(entries)
@@ -315,6 +318,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	}
 	entries = kept
 	if len(entries) == 0 {
+		r.settled = dirty == 0
 		if dirty > 0 && after == 0 && p.limit == math.MaxUint64 {
 			f.instr.setPhase(flusherWALSync) // every dirty entry is above the synced frontier
 		} else {
@@ -364,6 +368,32 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	})
 	recordCache := &flushRecordCacheV3{recoveryGen: recoveryGen}
 
+	// Neighbouring all-zero blocks land together, as one hole.
+	var zeroRun []snapshotEntry
+	landZeros := func() error {
+		if len(zeroRun) == 0 {
+			return nil
+		}
+		admitted := store.admitExtentWrite(f.stopCh) // once for the run
+		writeStart := time.Now()
+		landed, err := store.landZeroRun(zeroRun)
+		bytes := len(landed) * int(store.sb.BlockSize)
+		if len(landed) > 0 || err != nil {
+			f.instr.recordExtentWrite(bytes, time.Since(writeStart), err)
+		}
+		admitted()
+		if err != nil {
+			return fmt.Errorf("flusher: zero run at LBA %d: %w", zeroRun[0].LBA, err)
+		}
+		f.bytesOut.Add(uint64(bytes))
+		writtenEntries = append(writtenEntries, landed...)
+		for range len(zeroRun) - len(landed) {
+			f.instr.recordSupersededEntry()
+		}
+		zeroRun = zeroRun[:0]
+		return nil
+	}
+
 	for _, e := range entries {
 		data, _, err := f.readDirtyRecordV3Cached(e, recordCache)
 		if err != nil {
@@ -371,6 +401,18 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		}
 		if f.beforeExtentWriteForTest != nil {
 			f.beforeExtentWriteForTest()
+		}
+		if e.LSN > maxLSN {
+			maxLSN = e.LSN
+		}
+		if n := len(zeroRun); n > 0 && (n == zeroRunBlocks || e.LBA != zeroRun[n-1].LBA+1) {
+			if err := landZeros(); err != nil {
+				return r, err
+			}
+		}
+		if zeroHoles && isAllZero(data) {
+			zeroRun = append(zeroRun, e)
+			continue
 		}
 		admitted := store.admitExtentWrite(f.stopCh) // a cut's last pass and pause
 		writeStart := time.Now()
@@ -388,9 +430,9 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 		} else {
 			f.instr.recordSupersededEntry()
 		}
-		if e.LSN > maxLSN {
-			maxLSN = e.LSN
-		}
+	}
+	if err := landZeros(); err != nil {
+		return r, err
 	}
 	// Step 2: one fsync covers all extent writes in this batch
 	// (and any other in-flight WAL writes since they share a file).
@@ -462,6 +504,7 @@ func (f *flusher) flushCycle(allowClosed bool, p flushPass) (r flushCycleResult,
 	store.mu.Unlock()
 
 	f.flushes.Add(1)
+	r.settled = len(writtenEntries) > 0
 
 	return r, store.refreshW() // the mode-C idle refresh (DESIGN 6.2)
 

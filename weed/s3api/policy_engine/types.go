@@ -1,11 +1,15 @@
 package policy_engine
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -58,6 +62,33 @@ var (
 		}
 		return lowered
 	}()
+
+	// existingObjectTagActions are the actions that an Allow can grant by the
+	// tags of the object: those AWS gives s3:ExistingObjectTag for, and besides
+	// them deletes and the object lock settings. s3:PutObject is not one.
+	existingObjectTagActions = map[string]bool{
+		s3const.S3_ACTION_GET_OBJECT:                    true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION:            true,
+		s3const.S3_ACTION_GET_OBJECT_ACL:                true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION_ACL:        true,
+		s3const.S3_ACTION_GET_OBJECT_ATTRIBUTES:         true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION_ATTRIBUTES: true,
+		s3const.S3_ACTION_GET_OBJECT_TAGGING:            true,
+		s3const.S3_ACTION_GET_OBJECT_VERSION_TAGGING:    true,
+		s3const.S3_ACTION_PUT_OBJECT_ACL:                true,
+		s3const.S3_ACTION_PUT_OBJECT_VERSION_ACL:        true,
+		s3const.S3_ACTION_PUT_OBJECT_TAGGING:            true,
+		s3const.S3_ACTION_PUT_OBJECT_VERSION_TAGGING:    true,
+		s3const.S3_ACTION_DELETE_OBJECT_TAGGING:         true,
+		s3const.S3_ACTION_DELETE_OBJECT_VERSION_TAGGING: true,
+		s3const.S3_ACTION_GET_INCOMPLETE_UPLOAD:         true,
+		s3const.S3_ACTION_DELETE_OBJECT:                 true,
+		s3const.S3_ACTION_DELETE_OBJECT_VERSION:         true,
+		s3const.S3_ACTION_GET_OBJECT_RETENTION:          true,
+		s3const.S3_ACTION_PUT_OBJECT_RETENTION:          true,
+		s3const.S3_ACTION_GET_OBJECT_LEGAL_HOLD:         true,
+		s3const.S3_ACTION_PUT_OBJECT_LEGAL_HOLD:         true,
+	}
 )
 
 // StringOrStringSlice represents a value that can be either a string or []string
@@ -241,9 +272,54 @@ func ClonePolicyPrincipal(p *PolicyPrincipal) *PolicyPrincipal {
 // PolicyConditions represents policy conditions with proper typing
 type PolicyConditions map[string]map[string]StringOrStringSlice
 
+// UnmarshalJSON takes numbers and booleans as condition values beside strings,
+// as AWS does, and keeps each as the text it was written as.
+func (c *PolicyConditions) UnmarshalJSON(data []byte) error {
+	var operators map[string]map[string]conditionValue
+	if err := json.Unmarshal(data, &operators); err != nil {
+		return err
+	}
+	if operators == nil {
+		*c = nil
+		return nil
+	}
+	conditions := make(PolicyConditions, len(operators))
+	for operator, keys := range operators {
+		values := make(map[string]StringOrStringSlice, len(keys))
+		for key, value := range keys {
+			values[key] = value.StringOrStringSlice
+		}
+		conditions[operator] = values
+	}
+	*c = conditions
+	return nil
+}
+
+// conditionValue is one value or a list of values of a condition key.
+type conditionValue struct{ StringOrStringSlice }
+
+func (v *conditionValue) UnmarshalJSON(data []byte) error {
+	var items []json.RawMessage
+	if err := json.Unmarshal(data, &items); err != nil {
+		items = []json.RawMessage{data}
+	}
+	for i, item := range items {
+		// true, false or a number: quote it
+		if len(item) > 0 && strings.IndexByte("tf-0123456789", item[0]) >= 0 {
+			items[i] = json.RawMessage(strconv.Quote(string(item)))
+		}
+	}
+	quoted, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	return v.StringOrStringSlice.UnmarshalJSON(quoted)
+}
+
 // PolicyDocument represents an AWS S3 bucket policy document
 type PolicyDocument struct {
 	Version   string            `json:"Version"`
+	Id        string            `json:"Id,omitempty"`
 	Statement []PolicyStatement `json:"Statement"`
 }
 
@@ -257,7 +333,7 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 		Alias: (*Alias)(p),
 	}
 
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := json.Unmarshal(data, aux); err != nil {
 		return err
 	}
 
@@ -276,6 +352,61 @@ func (p *PolicyDocument) UnmarshalJSON(data []byte) error {
 	}
 
 	return fmt.Errorf("Statement must be an array or a single object")
+}
+
+// SubmittedPolicy is a policy that a caller sends to be stored. An element that
+// no policy has is an error in it, as in AWS: dropped like in a stored policy, a
+// misspelt Condition would leave a statement that allows more than its author
+// wrote.
+type SubmittedPolicy struct{ PolicyDocument }
+
+// UnmarshalJSON implements json.Unmarshaler for SubmittedPolicy
+func (p *SubmittedPolicy) UnmarshalJSON(data []byte) error {
+	var doc PolicyDocument
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+
+	var elements struct {
+		Version, Id json.RawMessage
+		Statement   Occurrences
+	}
+	if err := UnmarshalKnownFields(data, &elements); err != nil {
+		return err
+	}
+	if len(elements.Statement) != 1 {
+		return errors.New("a policy must have one Statement element")
+	}
+	var statements []json.RawMessage
+	if err := json.Unmarshal(elements.Statement[0], &statements); err != nil {
+		statements = elements.Statement // a single one without a list
+	}
+	for i, statement := range statements {
+		if err := UnmarshalKnownFields(statement, &PolicyStatement{}); err != nil {
+			return fmt.Errorf("statement %d: %w", i, err)
+		}
+	}
+	p.PolicyDocument = doc
+	return nil
+}
+
+// Occurrences has every value of an element, of which encoding/json keeps the last.
+type Occurrences []json.RawMessage
+
+func (o *Occurrences) UnmarshalJSON(value []byte) error {
+	*o = append(*o, bytes.Clone(value))
+	return nil
+}
+
+// UnmarshalKnownFields is json.Unmarshal for data that is known to be valid, but
+// fails at a field that v does not have.
+func UnmarshalKnownFields(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return errors.New(strings.TrimPrefix(err.Error(), "json: "))
+	}
+	return nil
 }
 
 // PolicyStatement represents a single policy statement
@@ -300,15 +431,21 @@ const (
 
 // PolicyEvaluationArgs contains the arguments for policy evaluation
 type PolicyEvaluationArgs struct {
-	Action     string
-	Resource   string
-	Principal  string
-	Conditions map[string][]string
+	Action    string
+	Resource  string
+	Principal string
+	// SessionOwners are the ARNs of the role or the user whose session the
+	// principal is. A statement for one of them is for the session as well.
+	SessionOwners []string
+	Conditions    map[string][]string
 	// ObjectEntry is the object's metadata from entry.Extended.
 	// Used for evaluating conditions like s3:ExistingObjectTag/<tag-key>.
 	// Tags are stored with s3_constants.AmzObjectTaggingPrefix (X-Amz-Tagging-) prefix.
 	// Can be nil for bucket-level operations or when object doesn't exist.
 	ObjectEntry map[string][]byte
+	// ObjectUnread says that the object was not read yet. An Allow that
+	// depends on its tags does not count then.
+	ObjectUnread bool
 	// Claims are JWT claims for jwt:* policy variables (can be nil)
 	Claims map[string]interface{}
 	// InheritedSSEAlgorithm is the canonical SSE algorithm ("AES256" or "aws:kms")
@@ -318,6 +455,32 @@ type PolicyEvaluationArgs struct {
 
 	// Original complete grant values supplement only positive string conditions in explicit denies, never allows or negative conditions.
 	OriginalGrantConditions map[string][]string
+
+	// ObjectTagUse, if set, is called for a statement that applies to the
+	// request and has a condition on s3:ExistingObjectTag.
+	ObjectTagUse func()
+}
+
+// hasObjectTags reports whether the object was read and has tags.
+func (args *PolicyEvaluationArgs) hasObjectTags() bool {
+	for key := range args.ObjectEntry {
+		if strings.HasPrefix(key, s3const.AmzObjectTaggingPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutObjectTags returns the arguments of the same request for an object
+// that has no tags, in conditions and in policy variables.
+func (args *PolicyEvaluationArgs) withoutObjectTags() *PolicyEvaluationArgs {
+	untagged := *args
+	untagged.ObjectEntry = map[string][]byte{}
+	untagged.Conditions = maps.Clone(args.Conditions)
+	maps.DeleteFunc(untagged.Conditions, func(key string, _ []string) bool {
+		return strings.HasPrefix(key, ExistingObjectTagPrefix)
+	})
+	return &untagged
 }
 
 // PolicyCache for caching compiled policies
@@ -439,10 +602,27 @@ func CompilePolicy(policy *PolicyDocument) (*CompiledPolicy, error) {
 	return compiled, nil
 }
 
+// CanonicalIAMResource drops the placeholder account from the ARN of a user, group,
+// role or policy, which the IAM API returns some of them with: IAM actions are
+// authorized against the ARN without one.
+func CanonicalIAMResource(resource string) string {
+	name, found := strings.CutPrefix(resource, "arn:aws:iam::000000000000:")
+	if found && (strings.HasPrefix(name, "user/") || strings.HasPrefix(name, "group/") || strings.HasPrefix(name, "role/") || strings.HasPrefix(name, "policy/")) {
+		return "arn:aws:iam:::" + name
+	}
+	return resource
+}
+
 // compileStatement compiles a single policy statement
 func compileStatement(stmt *PolicyStatement) (*CompiledStatement, error) {
 	resStrings := slices.Clone(stmt.Resource.Strings())
 	notResStrings := slices.Clone(stmt.NotResource.Strings())
+	for i := range resStrings {
+		resStrings[i] = CanonicalIAMResource(resStrings[i])
+	}
+	for i := range notResStrings {
+		notResStrings[i] = CanonicalIAMResource(notResStrings[i])
+	}
 	compiled := &CompiledStatement{
 		Statement: &PolicyStatement{
 			Sid:    stmt.Sid,
@@ -753,17 +933,17 @@ func (cs *CompiledStatement) MatchesPrincipal(principal string) bool {
 	return false
 }
 
-// matchesPrincipalSet reports whether the request principal matches any static
+// matchesPrincipalSet reports whether a principal of the request matches any static
 // matcher or dynamic (policy-variable) pattern in the given set.
-func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, matchers []*wildcard.WildcardMatcher, dynamic []string) bool {
+func (cs *CompiledStatement) matchesPrincipalSet(args *PolicyEvaluationArgs, principal string, matchers []*wildcard.WildcardMatcher, dynamic []string) bool {
 	for _, matcher := range matchers {
-		if matcher.Match(args.Principal) {
+		if matcher.Match(principal) {
 			return true
 		}
 	}
 	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
 	for _, pattern := range dynamic {
-		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, args.Principal, false) {
+		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, principal, false) {
 			return true
 		}
 	}
@@ -784,14 +964,17 @@ func (cs *CompiledStatement) EvaluateStatement(args *PolicyEvaluationArgs) bool 
 
 	// Principal / NotPrincipal (mutually exclusive per AWS): NotPrincipal makes
 	// the statement apply to everyone EXCEPT the named principals; a plain
-	// Principal requires a match. Both static matchers and dynamic
-	// (policy-variable) patterns are honored.
+	// Principal requires a match, of the principal or of whose session it is. Both
+	// static matchers and dynamic (policy-variable) patterns are honored.
 	if len(cs.NotPrincipalMatchers) > 0 || len(cs.DynamicNotPrincipalPatterns) > 0 {
-		if cs.matchesPrincipalSet(args, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
+		if cs.matchesPrincipalSet(args, args.Principal, cs.NotPrincipalMatchers, cs.DynamicNotPrincipalPatterns) {
 			return false
 		}
 	} else if len(cs.PrincipalMatchers) > 0 || len(cs.DynamicPrincipalPatterns) > 0 {
-		if !cs.matchesPrincipalSet(args, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns) {
+		matches := func(principal string) bool {
+			return cs.matchesPrincipalSet(args, principal, cs.PrincipalMatchers, cs.DynamicPrincipalPatterns)
+		}
+		if !matches(args.Principal) && !slices.ContainsFunc(args.SessionOwners, matches) {
 			return false
 		}
 	}

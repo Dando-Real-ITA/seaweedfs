@@ -72,7 +72,7 @@ func TestDownloadCacheReaderClaimsQueuedFill(t *testing.T) {
 	vol := newCountingVolume(t, map[string][]byte{busy: []byte("busy-chunk"), queued: []byte("0123456789")},
 		map[string]chan struct{}{busy: release})
 	defer close(release)
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	dc := &DownloadCache{Cache: cache, FillConcurrency: 1, FillQueueSize: 4}
 	defer dc.Close()
@@ -115,7 +115,7 @@ func TestDownloadCacheStreamPrefetchesFollowingChunks(t *testing.T) {
 	}
 	vol := newCountingVolume(t, data, nil)
 	master := vol.lookup(fids...)
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	dc := &DownloadCache{Cache: cache, PrefetchCount: 2}
 	defer dc.Close()
@@ -168,7 +168,7 @@ func TestDownloadCacheRetainsEncryptedChunkDecrypted(t *testing.T) {
 	}
 	vol := newCountingVolume(t, map[string][]byte{fid: sealed}, nil)
 	master := vol.lookup(fid)
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	dc := &DownloadCache{Cache: cache}
 	defer dc.Close()
@@ -218,7 +218,7 @@ func TestChunkReadAtWithDownloadCacheFetchesEachChunkOnce(t *testing.T) {
 	}
 	vol := newCountingVolume(t, data, nil)
 	master := vol.lookup(fids...)
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	dc := &DownloadCache{Cache: cache}
 	defer dc.Close()
@@ -299,7 +299,7 @@ func TestChunkReadAtCipheredChunkFillWaitIsBounded(t *testing.T) {
 	defer srv.Close()
 	defer close(release) // before srv.Close, which waits for the held handler
 	master := &testMasterClient{urls: map[string][]string{fid: {srv.URL + "/" + fid}}}
-	cache := chunk_cache.NewTieredChunkCache(16, t.TempDir(), 32, 1024*1024, nil)
+	cache := chunk_cache.NewTieredChunkCache(16<<20, t.TempDir(), 32, 1024*1024, nil)
 	defer cache.Shutdown()
 	dc := &DownloadCache{Cache: cache, FillWait: 50 * time.Millisecond}
 	defer dc.Close()

@@ -122,6 +122,9 @@ type Plugin struct {
 
 	jobsMu sync.RWMutex
 	jobs   map[string]*TrackedJob
+	// dispatchingJobs holds the ids of the jobs that a call of
+	// dispatchScheduledProposals has not finished, with the context of that call.
+	dispatchingJobs map[string]context.Context
 	// serialize stale job cleanup to avoid duplicate expirations
 	staleJobsMu sync.Mutex
 
@@ -235,6 +238,7 @@ func New(options Options) (*Plugin, error) {
 		schedulerRun:              make(map[string]*schedulerRunInfo),
 		recentDedupeByType:        make(map[string]map[string]time.Time),
 		jobs:                      make(map[string]*TrackedJob),
+		dispatchingJobs:           make(map[string]context.Context),
 		activities:                make([]JobActivity, 0, 256),
 		persistTicker:             time.NewTicker(2 * time.Second),
 		schedulerWakeCh:           make(chan struct{}, 1),
@@ -1196,8 +1200,14 @@ func (r *Plugin) handleWorkerMessage(session *streamSession, message *plugin_pb.
 		}
 		r.wakeScheduler()
 	case *plugin_pb.WorkerToAdminMessage_Heartbeat:
-		if !r.updateRegistryFromSession(session, func() { r.registry.UpdateHeartbeat(workerID, body.Heartbeat) }) {
+		live := false
+		if !r.updateRegistryFromSession(session, func() {
+			live = r.registry.UpdateHeartbeat(workerID, body.Heartbeat)
+		}) {
 			return
+		}
+		if !live {
+			r.wakeScheduler()
 		}
 		r.resendUndeliveredCancels(workerID, body.Heartbeat)
 		r.failExecutionsMissingFromHeartbeat(session, body.Heartbeat)
@@ -1413,6 +1423,8 @@ func (r *Plugin) handleDetectionComplete(workerID string, message *plugin_pb.Det
 	}
 	if !message.Success {
 		glog.Warningf("Plugin detection failed job_type=%s: %s", message.JobType, message.ErrorMessage)
+	} else if message.ErrorMessage != "" {
+		glog.Warningf("Plugin detection failed in part job_type=%s: %s", message.JobType, message.ErrorMessage)
 	}
 	if message.RequestId == "" {
 		return
@@ -1582,6 +1594,7 @@ func (r *Plugin) registerSession(session *streamSession, hello *plugin_pb.Worker
 	defer r.sessionsMu.Unlock()
 	r.registry.UpsertFromHello(hello)
 	r.publishSessionLocked(session)
+	r.wakeScheduler()
 }
 
 // publishSessionLocked installs the stream and closes the one it replaces.

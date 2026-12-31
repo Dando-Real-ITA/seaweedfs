@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,14 +34,24 @@ type renameRaceFiler struct {
 
 	renameArrived, renameRelease chan struct{}
 
-	holdCreateName               string
+	holdCreateName               string // of the next create or update held
 	createArrived, createRelease chan struct{}
 	failCreate                   error
+	failLookup                   error
 
 	// failRenames refuses every rename, as a store that cannot write does.
 	failRenames bool
 	// refuseRename, when set, is the filer's refusal of every rename.
 	refuseRename error
+	// beforeCommit, when set, runs once a rename's responses are out, as an
+	// older filer sends a directory's: until it returns, the entries show as
+	// they were. Its error ends the rename, which moved nothing, or, with
+	// keepMoved, all it sent, as a store without transactions leaves it.
+	beforeCommit func() error
+	keepMoved    bool
+	// moved, when set, runs once the entries have moved and before a response
+	// is out, listing before the entries of a listing are read.
+	moved, listing func()
 
 	// capabilities is what GetFilerConfiguration advertises. A rename with
 	// fail_if_target_exists onto an existing name is refused; one that moves
@@ -99,6 +110,12 @@ func (s *renameRaceFiler) stored(p util.FullPath) *filer_pb.Entry {
 }
 
 func (s *renameRaceFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	s.mu.Lock()
+	failLookup := s.failLookup
+	s.mu.Unlock()
+	if failLookup != nil {
+		return nil, failLookup
+	}
 	if stored := s.stored(util.NewFullPath(r.Directory, r.Name)); stored != nil {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: stored}, nil
 	}
@@ -109,23 +126,29 @@ func (s *renameRaceFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 	p := util.NewFullPath(r.Directory, r.Entry.GetName())
 	s.mu.Lock()
 	s.writes = append(s.writes, renameRaceWrite{op: "create", path: p, duringRename: s.renaming > 0})
-	var arrived, release chan struct{}
-	if s.holdCreateName != "" && r.Entry.GetName() == s.holdCreateName {
-		arrived, release = s.createArrived, s.createRelease
-		s.holdCreateName = ""
-	}
-	s.mu.Unlock()
-	if arrived != nil {
-		close(arrived)
-		<-release
-	}
-	s.mu.Lock()
+	s.holdWriteLocked(r.Entry.GetName())
 	defer s.mu.Unlock()
 	if s.failCreate != nil {
 		return nil, s.failCreate
 	}
+	if r.OExcl && s.entries[p] != nil {
+		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+// holdWriteLocked lets s.mu go while the test holds a write of name.
+func (s *renameRaceFiler) holdWriteLocked(name string) {
+	if s.holdCreateName == "" || name != s.holdCreateName {
+		return
+	}
+	arrived, release := s.createArrived, s.createRelease
+	s.holdCreateName = ""
+	s.mu.Unlock()
+	close(arrived)
+	<-release
+	s.mu.Lock()
 }
 
 // UpdateEntry refuses an update of a name that holds no entry, as the filer
@@ -135,11 +158,21 @@ func (s *renameRaceFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.writes = append(s.writes, renameRaceWrite{op: "update", path: p, duringRename: s.renaming > 0})
+	s.holdWriteLocked(r.Entry.GetName())
 	if s.entries[p] == nil {
 		return nil, status.Error(codes.FailedPrecondition, "no entry to update")
 	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (s *renameRaceFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	p := util.NewFullPath(r.Directory, r.Name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writes = append(s.writes, renameRaceWrite{op: "delete", path: p, duringRename: s.renaming > 0})
+	delete(s.entries, p)
+	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
 func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
@@ -181,6 +214,7 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		// in the filer's words: a client knows a missing source by them
 		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
 	}
+	before := maps.Clone(s.entries)
 	moved = proto.Clone(moved).(*filer_pb.Entry)
 	moved.Name = r.NewName
 	s.entries[newPath] = moved
@@ -220,6 +254,9 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		}
 	}
 	s.mu.Unlock()
+	if s.moved != nil {
+		s.moved()
+	}
 
 	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory: r.OldDirectory,
@@ -238,12 +275,27 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 			return err
 		}
 	}
-	return stream.Send(&filer_pb.StreamRenameEntryResponse{
+	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory:                 r.OldDirectory,
 		EventNotification:         &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: r.OldName}},
 		TsNs:                      time.Now().UnixNano(),
 		FailIfTargetExistsChecked: checked,
-	})
+	}); err != nil || s.beforeCommit == nil {
+		return err
+	}
+	after := s.swapEntries(before)
+	err := s.beforeCommit()
+	if err == nil || s.keepMoved {
+		s.swapEntries(after)
+	}
+	return err
+}
+
+func (s *renameRaceFiler) swapEntries(entries map[util.FullPath]*filer_pb.Entry) (previous map[util.FullPath]*filer_pb.Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous, s.entries = s.entries, entries
+	return previous
 }
 
 // newRenameRaceWFS mounts /checkpoints and /final, neither listed by the
@@ -448,7 +500,7 @@ func markWritten(wfs *WFS, out *fuse.CreateOut, size uint64) {
 	lock := wfs.fhLockTable.AcquireLock("test write", fh.fh, util.ExclusiveLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.UpdateEntry(func(entry *filer_pb.Entry) { entry.Attributes.FileSize = size })
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 }
 
 // A close that publishes new content while a rename of the file is in flight

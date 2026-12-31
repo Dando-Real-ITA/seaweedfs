@@ -211,7 +211,7 @@ func (h *FileBrowserHandlers) CreateFolder(w http.ResponseWriter, r *http.Reques
 
 	// Clean and validate folder name
 	folderName := strings.TrimSpace(request.FolderName)
-	if folderName == "" || strings.Contains(folderName, "/") || strings.Contains(folderName, "\\") {
+	if folderName == "" || folderName == "." || folderName == ".." || strings.Contains(folderName, "/") || strings.Contains(folderName, "\\") {
 		writeJSONError(w, http.StatusBadRequest, "Invalid folder name")
 		return
 	}
@@ -236,9 +236,14 @@ func (h *FileBrowserHandlers) CreateFolder(w http.ResponseWriter, r *http.Reques
 					TtlSec:   0,
 				},
 			},
+			OExcl: true,
 		})
 		return err
 	})
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		writeJSONError(w, http.StatusConflict, fullPath+" already exists")
+		return
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to create folder: "+err.Error())
 		return
@@ -430,14 +435,15 @@ func (h *FileBrowserHandlers) validateAndCleanFilePath(filePath string) (string,
 }
 
 // restrictedBrowserPath reports whether a cleaned path lies inside the filer's
-// /etc tree, which holds the credential store and cluster configuration.
+// /etc tree, which holds the credential store and cluster configuration, or the
+// metadata log, which records the content of every change made there.
 func restrictedBrowserPath(cleanPath string) bool {
-	return cleanPath == strings.TrimSuffix(filer.DirectoryEtcRoot, "/") ||
-		strings.HasPrefix(cleanPath, filer.DirectoryEtcRoot)
+	return util.IsEqualOrUnder(cleanPath, filer.DirectoryEtcRoot) ||
+		util.IsEqualOrUnder(cleanPath, filer.SystemLogDir)
 }
 
 // cleanReadPath validates the request's path parameter; read-only sessions are
-// denied the /etc tree so the file browser cannot serve stored credentials.
+// denied the restricted trees so the file browser cannot serve stored credentials.
 func (h *FileBrowserHandlers) cleanReadPath(w http.ResponseWriter, r *http.Request) (string, bool) {
 	cleanPath, err := h.validateAndCleanFilePath(r.URL.Query().Get("path"))
 	if err != nil {

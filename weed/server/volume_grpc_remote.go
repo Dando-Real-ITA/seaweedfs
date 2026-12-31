@@ -317,8 +317,7 @@ func newGuardedHTTPClientPolicy(endpoint string, policy netguard.Policy) *http.C
 func newGuardedPeerHTTPClient(endpoint string) *http.Client {
 	globalClient := util_http.GetGlobalHttpClient()
 	client := newGuardedHTTPClientPolicy(endpoint, netguard.Private)
-	client.Transport.(*http.Transport).TLSClientConfig =
-		globalClient.GetClientTransport().TLSClientConfig
+	client.Transport.(*http.Transport).TLSClientConfig = globalClient.TLSConfig()
 	client.CheckRedirect = globalClient.Client.CheckRedirect
 	return client
 }
@@ -660,10 +659,12 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 
 	wg.Wait()
 
-	// local write error wins; otherwise surface the first replica failure
+	// local write error wins, unless a replica said another needle has the
+	// file id: the filer must then leave the id. Otherwise surface the first
+	// replica failure.
 	err = localErr
 	for _, replicaErr := range replicaErrs {
-		if err == nil {
+		if err == nil || operation.IsFileIdTaken(replicaErr) && !operation.IsFileIdTaken(err) {
 			err = replicaErr
 		}
 	}
@@ -692,13 +693,16 @@ func fetchAndWriteReplica(ctx context.Context, uploader *operation.Uploader, dat
 	return err
 }
 
-// volumeRemoteReadError keeps a confirmed missing object distinguishable across
-// gRPC, where a wrapped sentinel would arrive as codes.Unknown text. The
-// sentinel's text in the message is what the filer matches, so a NotFound for
-// any other reason cannot pass for it.
+// volumeRemoteReadError keeps a confirmed missing or changed object
+// distinguishable across gRPC, where a wrapped sentinel would arrive as
+// codes.Unknown text. The sentinel's text in the message is what the filer
+// matches, so a NotFound for any other reason cannot pass for it.
 func volumeRemoteReadError(loc *remote_pb.RemoteStorageLocation, err error) error {
 	if errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
 		return status.Errorf(codes.NotFound, "read from remote %+v: %v", loc, remote_storage.ErrRemoteObjectNotFound)
+	}
+	if errors.Is(err, remote_storage.ErrRemoteObjectChanged) {
+		return status.Errorf(codes.FailedPrecondition, "read from remote %+v: %v", loc, remote_storage.ErrRemoteObjectChanged)
 	}
 	return fmt.Errorf("read from remote %+v: %w", loc, err)
 }

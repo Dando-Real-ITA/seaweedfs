@@ -506,6 +506,91 @@ func TestLifecycleDelete_CurrentExpirationRequiresLatestVersion(t *testing.T) {
 	}
 }
 
+// While the pointer names no version, reads return the null object: it is the
+// current one, and a noncurrent expiry must leave it.
+func TestLifecycleDelete_NoncurrentExpiryKeepsCurrentNullVersion(t *testing.T) {
+	null := &filer_pb.Entry{
+		Name:       "obj",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 7},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,03637037d6", Size: 7}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+	}
+	for _, tc := range []struct {
+		name    string
+		pointer map[string][]byte
+		outcome s3_lifecycle_pb.LifecycleDeleteOutcome
+	}{
+		{"null marked latest", map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")}, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"nothing recorded", nil, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"a version id without its file", map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte("v1")}, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"a version named latest", map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		}, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/obj":          proto.Clone(null).(*filer_pb.Entry),
+				"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: tc.pointer},
+			}}
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "obj",
+				VersionId:        "null",
+				ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+				ExpectedIdentity: computeEntryIdentity(null),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			_, kept := fake.entries["/buckets/b/obj"]
+			require.Equal(t, tc.outcome == s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, kept)
+		})
+	}
+}
+
+// The guard reads the pointer on the write owner: a newer version the owner
+// recorded but the gateway's filer has not seen yet makes the null noncurrent.
+func TestLifecycleDelete_NoncurrentNullGuardReadsOwnerPointer(t *testing.T) {
+	null := &filer_pb.Entry{
+		Name:       "obj",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 7},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,03637037d6", Size: 7}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+	}
+	local := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/obj":          proto.Clone(null).(*filer_pb.Entry),
+		"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	}}
+	owner := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/b/obj": proto.Clone(null).(*filer_pb.Entry),
+		"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+			s3_constants.ExtLatestVersionIdKey:       []byte("v1"),
+			s3_constants.ExtLatestVersionFileNameKey: []byte("v_v1"),
+		}},
+	}}
+	ownerAddr := startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, startFakeFiler(t, local))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+
+	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+		Bucket:           "b",
+		ObjectPath:       "obj",
+		VersionId:        "null",
+		ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+		ExpectedIdentity: computeEntryIdentity(null),
+	})
+	require.NoError(t, err)
+	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+	require.NotContains(t, owner.entries, "/buckets/b/obj")
+}
+
 func TestLifecycleDelete_ExpiredAttemptWritesNoMarker(t *testing.T) {
 	latest := &filer_pb.Entry{
 		Name:       "v_old",
@@ -759,6 +844,89 @@ func TestLifecycleDelete_SuspendedNullRewrittenBeforeDeleteSurvives(t *testing.T
 	}
 }
 
+// A noncurrent expiry of the null version deletes only the null object it
+// validated: one a suspended PUT wrote since is current and stays. An attempt
+// canceled before the delete deletes nothing.
+func TestLifecycleDelete_NoncurrentNullRewrittenBeforeDeleteSurvives(t *testing.T) {
+	for _, tc := range []struct{ routed, rewritten, canceled bool }{
+		{routed: true}, {routed: true, rewritten: true}, {}, {rewritten: true}, {canceled: true},
+	} {
+		routed, rewritten := tc.routed, tc.rewritten
+		t.Run(fmt.Sprintf("routed=%v/rewritten=%v/canceled=%v", routed, rewritten, tc.canceled), func(t *testing.T) {
+			null := &filer_pb.Entry{
+				Name:       "obj",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_600_000_000, FileSize: 3},
+				Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 3}},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+			}
+			newerId := generateVersionId(true)
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/obj": proto.Clone(null).(*filer_pb.Entry),
+				"/buckets/b/obj.versions": {Name: "obj" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte(newerId),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + newerId),
+				}},
+				"/buckets/b/obj.versions/v_" + newerId: {Name: "v_" + newerId, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 4},
+					Chunks: []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 4}}, Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte(newerId)}},
+			}}
+			addr := startFakeFiler(t, fake)
+			s3a := newPutTestServer(t, addr)
+			publisher := withNotifications(t, s3a, &BucketConfig{Versioning: s3_constants.VersioningSuspended})
+			if routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+			fresh := proto.Clone(null).(*filer_pb.Entry)
+			fresh.Attributes.Mtime = 1_800_000_000
+			fresh.Chunks = []*filer_pb.FileChunk{{FileId: "3,03637037d6", Size: 3}}
+			rewrite := func() {
+				if rewritten {
+					fake.entries["/buckets/b/obj"] = proto.Clone(fresh).(*filer_pb.Entry)
+				}
+			}
+			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { rewrite() }
+			ctx, cancel := context.WithCancel(s3LocalPeerCtx())
+			defer cancel()
+			s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
+				rewrite()
+				if tc.canceled {
+					cancel()
+				}
+				return noopObjectWriteLock{}, nil
+			}
+
+			resp, err := s3a.LifecycleDelete(ctx, &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "obj",
+				VersionId:        "null",
+				ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+				ExpectedIdentity: computeEntryIdentity(null),
+			})
+			require.NoError(t, err)
+			if tc.canceled {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+				require.Equal(t, "3,01637037d6", fake.entries["/buckets/b/obj"].Chunks[0].GetFileIdString())
+				require.Empty(t, publisher.published())
+				return
+			}
+			if !rewritten {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+				require.NotContains(t, fake.entries, "/buckets/b/obj")
+				expired := publishedRecords(t, publisher)["expired"]
+				require.Equal(t, "LifecycleExpiration:Delete", expired.Name)
+				require.Equal(t, "obj", expired.Key)
+				require.Equal(t, "null", expired.VersionID)
+				return
+			}
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+			require.Equal(t, "STALE_IDENTITY", resp.Reason)
+			require.Empty(t, publisher.published())
+			require.Contains(t, fake.entries, "/buckets/b/obj")
+			require.Equal(t, "3,03637037d6", fake.entries["/buckets/b/obj"].Chunks[0].GetFileIdString())
+		})
+	}
+}
+
 // A null PUT that lands after a suspended expiration validated a named version
 // is neither hidden nor deleted, whether it lands before the null read or
 // before the routed marker commit.
@@ -834,6 +1002,201 @@ func TestLifecycleDelete_SuspendedPutOverNamedVersionSurvives(t *testing.T) {
 			for key, e := range fake.entries {
 				require.NotEqual(t, "true", string(e.Extended[s3_constants.ExtDeleteMarkerKey]), key)
 			}
+		})
+	}
+}
+
+// The object "dir/" is not versioned: expiring it removes it, as DeleteObject
+// does, also over a history an earlier delete marker left. A plain directory
+// is left alone, and so is an object "dir/.versions" beside it.
+func TestLifecycleDelete_ExpiresFolderObject(t *testing.T) {
+	folder := s3_constants.FolderMimeType
+	for _, tc := range []struct {
+		name, mime                                string
+		history, dataVersion, rewrite, lookupFail bool
+		versionsObject                            bool // "dir/.versions" is an object of an unversioned bucket
+		versionsKeys                              bool // keys under "dir/.versions/" of an unversioned bucket
+		writtenUnder                              bool // a key is written under the history while it is dropped
+		writtenMeanwhile                          bool // "dir/" is written again while the history is dropped, the lock lapsed
+		versionsPut                               bool // "dir/.versions/" is written as a folder object while the history is dropped
+		noTransactions                            bool // the filer predates ObjectTransaction
+		outcome                                   s3_lifecycle_pb.LifecycleDeleteOutcome
+		reason                                    string
+		object                                    bool // "dir/" is still an object afterwards
+	}{
+		{name: "folder object", mime: folder, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object under a delete marker", mime: folder, history: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object over a version with data", mime: folder, history: true, dataVersion: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "HOLDS_VERSIONS", object: true},
+		{name: "folder object written again while its history is dropped", mime: folder, history: true, writtenMeanwhile: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "STALE_IDENTITY", object: true},
+		{name: "folder object on a filer without transactions", mime: folder, noTransactions: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "NO_OBJECT_TRANSACTION", object: true},
+		{name: "folder object under a delete marker, with dir/.versions/ written meanwhile", mime: folder, history: true, versionsPut: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object under a delete marker, with a key written under the history meanwhile", mime: folder, history: true, writtenUnder: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
+		{name: "folder object written again before the lock", mime: folder, rewrite: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, object: true},
+		{name: "folder object written again, then unreadable under the lock", mime: folder, rewrite: true, lookupFail: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, object: true},
+		{name: "folder object beside the object dir/.versions", mime: folder, versionsObject: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "folder object over keys under dir/.versions/", mime: folder, versionsKeys: true, outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{name: "plain directory", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: tc.mime}}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{"/buckets/b/dir": proto.Clone(entry).(*filer_pb.Entry)}}
+			if tc.history {
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
+				}}
+				fake.entries["/buckets/b/dir/.versions/v_m1"] = &filer_pb.Entry{Name: "v_m1", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("m1"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				}}
+				if tc.dataVersion {
+					delete(fake.entries["/buckets/b/dir/.versions/v_m1"].Extended, s3_constants.ExtDeleteMarkerKey)
+				}
+			}
+			if tc.noTransactions {
+				fake.txnNoApply, fake.txnErr = true, status.Error(codes.Unimplemented, "ObjectTransaction")
+			}
+			fake.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				if req.ConditionKey != "/buckets/b/dir/.versions" {
+					return
+				}
+				if tc.writtenMeanwhile {
+					fake.entries["/buckets/b/dir"].Attributes.Mtime++
+				}
+				if tc.versionsPut {
+					fake.entries["/buckets/b/dir/.versions"].Attributes.Mime = folder
+				}
+				if tc.writtenUnder {
+					fake.entries["/buckets/b/dir/.versions/young"] = &filer_pb.Entry{Name: "young", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+				}
+			}
+			versioning := s3_constants.VersioningEnabled
+			if tc.versionsObject {
+				versioning = ""
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+			}
+			if tc.versionsKeys {
+				versioning = ""
+				fake.entries["/buckets/b/dir/.versions"] = &filer_pb.Entry{Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}
+				fake.entries["/buckets/b/dir/.versions/photo"] = &filer_pb.Entry{Name: "photo", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: versioning})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+				if tc.rewrite {
+					fake.entries["/buckets/b/dir"].Attributes.Mtime++
+				}
+				if tc.lookupFail {
+					// only the first read under the lock fails
+					fake.lookupErr, fake.lookupFailKey = status.Error(codes.Unavailable, "filer unavailable"), "/buckets/b/dir"
+					failed := false
+					fake.beforeLookup = func(key string) {
+						if key == fake.lookupFailKey {
+							if failed {
+								fake.lookupErr = nil
+							}
+							failed = true
+						}
+					}
+				}
+				return nil, nil
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "dir/",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(entry),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			if tc.reason != "" {
+				require.Equal(t, tc.reason, resp.Reason)
+			}
+			left := fake.entries["/buckets/b/dir"]
+			require.Equal(t, tc.object, left != nil && left.IsDirectoryKeyObject())
+			if tc.mime == "" {
+				require.Len(t, fake.entries, 1, "no delete marker is written")
+			}
+			if tc.dataVersion {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/v_m1", "a version with data is kept")
+			}
+			if tc.versionsObject {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions", "the object dir/.versions is kept")
+			}
+			if tc.versionsKeys {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/photo", "a key under dir/.versions/ is kept")
+			}
+			if tc.writtenUnder {
+				require.Contains(t, fake.entries, "/buckets/b/dir/.versions/young", "a key written meanwhile is kept")
+			}
+			if tc.versionsPut {
+				require.True(t, fake.entries["/buckets/b/dir/.versions"].IsDirectoryKeyObject(), "the folder object dir/.versions/ written meanwhile is kept")
+			}
+		})
+	}
+}
+
+// filerWithoutTransactions answers as a filer from before ObjectTransaction.
+type filerWithoutTransactions struct{ *ambiguousPutFiler }
+
+func (*filerWithoutTransactions) ObjectTransaction(context.Context, *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "unknown method ObjectTransaction")
+}
+
+// The object "a" stays on the directory entry "a" once "a/b" is written. Expiring
+// it takes the data off the entry and leaves the directory to "a/b".
+func TestLifecycleDelete_ExpiresObjectWithKeysUnderIt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rewrite bool
+		old     bool // a filer without transactions
+		outcome s3_lifecycle_pb.LifecycleDeleteOutcome
+	}{
+		{"expired", false, false, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+		{"written again before the delete", true, false, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"written again, filer without transactions", true, true, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{
+				Name:        "a",
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+				Content:     []byte("abc"),
+				Extended:    map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+			}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/a":   proto.Clone(entry).(*filer_pb.Entry),
+				"/buckets/b/a/b": {Name: "b", Attributes: &filer_pb.FuseAttributes{}},
+			}}
+			var filer filer_pb.SeaweedFilerServer = fake
+			if tc.old {
+				filer = &filerWithoutTransactions{fake}
+			}
+			s3a := newPutTestServer(t, startFakeFiler(t, filer))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) {
+				if tc.rewrite {
+					fake.entries["/buckets/b/a"].Attributes.Mtime++
+				}
+				return nil, nil
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "a",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(entry),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+			require.Contains(t, fake.entries, "/buckets/b/a/b")
+			left := fake.entries["/buckets/b/a"]
+			require.NotNil(t, left)
+			require.Equal(t, tc.rewrite, left.IsPrefixObject())
+			require.Equal(t, tc.rewrite, len(left.Content) > 0)
 		})
 	}
 }
@@ -1240,6 +1603,120 @@ func TestLifecycleDelete_LockedExpiredDeleteMarkerSkipsWormGuard(t *testing.T) {
 	require.Nil(t, conditions[0], "marker delete must not carry WORM guards")
 }
 
+// A transient filer error during the object-lock check must remain retryable.
+// It is not a lock, so the version must not be skipped as if lock-protected.
+func TestLifecycleDelete_ObjectLockCheckTransportErrorRetries(t *testing.T) {
+	oldVersion := &filer_pb.Entry{
+		Name:       "v_1",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 3}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
+	}
+	newVersion := &filer_pb.Entry{
+		Name:       "v_2",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100, FileSize: 3},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 3}},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("2")},
+	}
+	entries := map[string]*filer_pb.Entry{
+		"/buckets/b/obj.versions": {
+			Name:        "obj.versions",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("2"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_2"),
+			},
+		},
+		"/buckets/b/obj.versions/v_1": oldVersion,
+		"/buckets/b/obj.versions/v_2": newVersion,
+	}
+	fake := &ambiguousPutFiler{entries: entries, apply: true}
+	versionKey := "/buckets/b/obj.versions/v_1"
+	lookups := 0
+	fake.beforeLookup = func(key string) {
+		if key != versionKey {
+			return
+		}
+		if lookups++; lookups == 2 {
+			fake.lookupErr = status.Error(codes.Unavailable, "filer unavailable")
+			fake.lookupFailKey = key
+		}
+	}
+	addr := startFakeFiler(t, fake)
+	s3a := newPutTestServer(t, addr)
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{
+		Name:             "b",
+		Versioning:       s3_constants.VersioningEnabled,
+		ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+	})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+
+	resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+		Bucket:           "b",
+		ObjectPath:       "obj",
+		VersionId:        "1",
+		ActionKind:       s3_lifecycle_pb.ActionKind_NONCURRENT_DAYS,
+		ExpectedIdentity: computeEntryIdentity(oldVersion),
+	})
+	require.NoError(t, err)
+	require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+	require.Contains(t, resp.Reason, "TRANSPORT_ERROR: lock check:")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Equal(t, 2, lookups)
+	require.Contains(t, fake.entries, versionKey)
+}
+
+// The history of a folder object is checked the same way.
+func TestLifecycleDelete_FolderHistoryLockCheckErrorRetries(t *testing.T) {
+	marker := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, Mime: s3_constants.FolderMimeType}}
+	versionKey := "/buckets/b/dir/.versions/v_m1"
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		outcome   s3_lifecycle_pb.LifecycleDeleteOutcome
+	}{
+		{name: "failed check", lookupErr: status.Error(codes.Unavailable, "filer unavailable"), outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER},
+		{name: "no lock", outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/dir": marker,
+				"/buckets/b/dir/.versions": {Name: s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtLatestVersionIdKey:       []byte("m1"),
+					s3_constants.ExtLatestVersionFileNameKey: []byte("v_m1"),
+				}},
+				versionKey: {Name: "v_m1", Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("m1"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				}},
+			}}
+			fake.lookupFailKey = versionKey
+			fake.lookupErr = tc.lookupErr
+			s3a := newPutTestServer(t, startFakeFiler(t, fake))
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{
+				Name:             "b",
+				Versioning:       s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+			})
+			s3a.newObjectWriteLock = func(string, string) (objectWriteLock, error) { return nil, nil }
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "dir/",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS,
+				ExpectedIdentity: computeEntryIdentity(marker),
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+		})
+	}
+}
+
 // A worker retries a request whose reply it lost; the replay must resolve
 // against what the first attempt already did.
 func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
@@ -1273,6 +1750,7 @@ func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
 	oldVersion := version("1", 1_700_000_000, nil)
 	newVersion := version("2", 1_700_000_100, nil)
 	lockedVersion := version("1", 1_700_000_000, locked)
+	heldVersion := version("1", 1_700_000_000, map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)})
 
 	cases := []struct {
 		name       string
@@ -1297,6 +1775,14 @@ func TestLifecycleDelete_ReplayAfterLostReply(t *testing.T) {
 			"/buckets/b/obj.versions/v_1": lockedVersion,
 			"/buckets/b/obj.versions/v_2": newVersion,
 		}, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK, s3_lifecycle_pb.LifecycleDeleteOutcome_SKIPPED_OBJECT_LOCK},
+		{"current expiration of a retained version", true, s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, lockedVersion, map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions":     versionsDir("1"),
+			"/buckets/b/obj.versions/v_1": lockedVersion,
+		}, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
+		{"current expiration of a held version", true, s3_lifecycle_pb.ActionKind_EXPIRATION_DAYS, heldVersion, map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions":     versionsDir("1"),
+			"/buckets/b/obj.versions/v_1": heldVersion,
+		}, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1381,4 +1867,325 @@ func TestLifecycleDelete_UploadsKeyIsResolvedNotDeleted(t *testing.T) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	require.Contains(t, fake.entries, partPath)
+}
+
+// A suspended delete's null marker is a .versions file, not the bare object
+// the null version id names otherwise.
+func TestLifecycleDelete_ExpiredNullDeleteMarkerIsRemoved(t *testing.T) {
+	for _, tc := range []struct{ routed, replaced, unsettled bool }{{false, false, false}, {true, false, false}, {false, true, false}, {true, true, false}, {true, false, true}} {
+		routed := tc.routed
+		t.Run(fmt.Sprintf("routed=%v,replaced=%v,unsettled=%v", tc.routed, tc.replaced, tc.unsettled), func(t *testing.T) {
+			marker := &filer_pb.Entry{
+				Name:       "v_null",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000},
+				Extended: map[string][]byte{
+					s3_constants.ExtVersionIdKey:    []byte("null"),
+					s3_constants.ExtDeleteMarkerKey: []byte("true"),
+				},
+			}
+			fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+				"/buckets/b/obj.versions": {
+					Name:        "obj" + s3_constants.VersionsFolder,
+					IsDirectory: true,
+					Attributes:  &filer_pb.FuseAttributes{},
+					Extended: map[string][]byte{
+						s3_constants.ExtLatestVersionIdKey:       []byte("null"),
+						s3_constants.ExtLatestVersionFileNameKey: []byte("v_null"),
+					},
+				},
+				"/buckets/b/obj.versions/v_null": proto.Clone(marker).(*filer_pb.Entry),
+			}}
+			var txns int
+			fake.txnCheck = func(*filer_pb.ObjectTransactionRequest) { txns++ }
+			newer := proto.Clone(marker).(*filer_pb.Entry)
+			newer.Attributes.Mtime += 100
+			if tc.replaced {
+				// A suspended delete rewrites v_null after the marker was validated.
+				fake.beforeLookup = func(key string) {
+					if key == "/buckets/b/obj.versions" {
+						fake.entries["/buckets/b/obj.versions/v_null"] = proto.Clone(newer).(*filer_pb.Entry)
+					}
+				}
+			}
+			addr := startFakeFiler(t, fake)
+			s3a := newPutTestServer(t, addr)
+			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+			if routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+			if tc.unsettled {
+				s3a.markOwnerUnreachable(addr)
+			}
+
+			resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+				Bucket:           "b",
+				ObjectPath:       "obj",
+				VersionId:        "null",
+				ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
+				ExpectedIdentity: computeEntryIdentity(marker),
+			})
+			require.NoError(t, err)
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if tc.replaced {
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+				require.True(t, proto.Equal(newer, fake.entries["/buckets/b/obj.versions/v_null"]), "the newer marker stays")
+				return
+			}
+			if tc.unsettled {
+				// Off the owner's lock the gateway lock would not exclude a routed suspended delete.
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.Outcome, resp.Reason)
+				require.Contains(t, fake.entries, "/buckets/b/obj.versions/v_null")
+				return
+			}
+			require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, resp.Outcome, resp.Reason)
+			require.NotContains(t, fake.entries, "/buckets/b/obj.versions/v_null")
+			require.Equal(t, routed, txns > 0, "routed delete commits on the owner")
+		})
+	}
+}
+
+// The walk of a bucket stops at a delete that is to be retried and starts there
+// again, so a marker whose latest pointer never comes must not be retried.
+func TestLifecycleDelete_ExpiredDeleteMarkerWithoutLatestPointer(t *testing.T) {
+	null := &filer_pb.Entry{
+		Name:       "obj",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100, FileSize: 3},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+	}
+	for _, tc := range []struct {
+		name    string
+		age     time.Duration
+		null    *filer_pb.Entry
+		outcome s3_lifecycle_pb.LifecycleDeleteOutcome
+		gone    bool
+	}{
+		{"new marker", 0, nil, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, false},
+		{"old marker", time.Hour, nil, s3_lifecycle_pb.LifecycleDeleteOutcome_DONE, true},
+		{"old marker under a null version", time.Hour, null, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, false},
+	} {
+		for _, routed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s,routed=%v", tc.name, routed), func(t *testing.T) {
+				marker := &filer_pb.Entry{
+					Name:       "v_m1",
+					Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Add(-tc.age).Unix()},
+					Extended: map[string][]byte{
+						s3_constants.ExtVersionIdKey:    []byte("m1"),
+						s3_constants.ExtDeleteMarkerKey: []byte("true"),
+					},
+				}
+				fake := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+					"/buckets/b/obj.versions": {
+						Name:        "obj" + s3_constants.VersionsFolder,
+						IsDirectory: true,
+						Attributes:  &filer_pb.FuseAttributes{},
+						Extended:    map[string][]byte{"other": []byte("x")},
+					},
+					"/buckets/b/obj.versions/v_m1": proto.Clone(marker).(*filer_pb.Entry),
+				}}
+				if tc.null != nil {
+					fake.entries["/buckets/b/obj"] = proto.Clone(tc.null).(*filer_pb.Entry)
+				}
+				addr := startFakeFiler(t, fake)
+				s3a := newPutTestServer(t, addr)
+				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningSuspended})
+				if routed {
+					s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+					s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+				}
+
+				resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+					Bucket:           "b",
+					ObjectPath:       "obj",
+					VersionId:        "m1",
+					ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
+					ExpectedIdentity: computeEntryIdentity(marker),
+				})
+				require.NoError(t, err)
+				require.Equal(t, tc.outcome, resp.Outcome, resp.Reason)
+				fake.mu.Lock()
+				defer fake.mu.Unlock()
+				_, there := fake.entries["/buckets/b/obj.versions/v_m1"]
+				require.Equal(t, tc.gone, !there)
+			})
+		}
+	}
+}
+
+// The gateway's filer lags: it has the delete marker, the owner also has the
+// version under it, which would be the latest again without the marker. A failed
+// read of the owner a moment ago does not send the check to the gateway's filer,
+// since the delete goes to the owner anyway.
+func TestLifecycleDelete_ExpiredDeleteMarkerCountsTheOwnersVersions(t *testing.T) {
+	marker := &filer_pb.Entry{
+		Name:       "v_m1",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100},
+		Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey:    []byte("m1"),
+			s3_constants.ExtDeleteMarkerKey: []byte("true"),
+		},
+	}
+	entries := func(pointer bool) map[string]*filer_pb.Entry {
+		stored := map[string]*filer_pb.Entry{
+			"/buckets/b/obj.versions": {
+				Name:        "obj" + s3_constants.VersionsFolder,
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{},
+				Extended:    map[string][]byte{"other": []byte("x")},
+			},
+			"/buckets/b/obj.versions/v_m1": proto.Clone(marker).(*filer_pb.Entry),
+		}
+		if pointer {
+			extended := stored["/buckets/b/obj.versions"].Extended
+			extended[s3_constants.ExtLatestVersionIdKey] = []byte("m1")
+			extended[s3_constants.ExtLatestVersionFileNameKey] = []byte("v_m1")
+		}
+		return stored
+	}
+	version := &filer_pb.Entry{
+		Name:       "v_1",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+		Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
+	}
+	null := &filer_pb.Entry{
+		Name:       "obj",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+	}
+	for _, tc := range []struct {
+		path    string
+		entry   *filer_pb.Entry
+		pointer bool
+		reason  string
+	}{
+		{"/buckets/b/obj.versions/v_1", version, true, "NOT_SOLE_SURVIVOR"},
+		{"/buckets/b/obj", null, true, "NULL_VERSION_PRESENT"},
+		{"/buckets/b/obj.versions/v_1", version, false, "NOT_SOLE_SURVIVOR"},
+		{"/buckets/b/obj", null, false, "NULL_VERSION_PRESENT"},
+	} {
+		for _, unreachable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s,pointer=%v,unreachable=%v", tc.reason, tc.pointer, unreachable), func(t *testing.T) {
+				owner := &ambiguousPutFiler{apply: true, entries: entries(tc.pointer)}
+				owner.entries[tc.path] = proto.Clone(tc.entry).(*filer_pb.Entry)
+				ownerAddr := startFakeFiler(t, owner)
+				s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{
+					apply:   true,
+					entries: entries(tc.pointer),
+					// a filer forwards the transaction to the owner of its route key
+					afterTxn: func(req *filer_pb.ObjectTransactionRequest) { owner.ObjectTransaction(context.Background(), req) },
+				}))
+				s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled})
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+				if unreachable {
+					s3a.unreachableOwners.Store(ownerAddr, time.Now().Add(time.Hour))
+				}
+
+				resp, err := s3a.LifecycleDelete(s3LocalPeerCtx(), &s3_lifecycle_pb.LifecycleDeleteRequest{
+					Bucket:           "b",
+					ObjectPath:       "obj",
+					VersionId:        "m1",
+					ActionKind:       s3_lifecycle_pb.ActionKind_EXPIRED_DELETE_MARKER,
+					ExpectedIdentity: computeEntryIdentity(marker),
+				})
+				require.NoError(t, err)
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, resp.Outcome, resp.Reason)
+				require.Equal(t, tc.reason, resp.Reason)
+				owner.mu.Lock()
+				defer owner.mu.Unlock()
+				require.True(t, proto.Equal(entries(tc.pointer)["/buckets/b/obj.versions"], owner.entries["/buckets/b/obj.versions"]),
+					"a pointer to the marker would hide the null version")
+			})
+		}
+	}
+}
+
+type stalledListFiler struct {
+	ambiguousPutFiler
+	listing chan struct{}
+}
+
+func (f *stalledListFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	select {
+	case f.listing <- struct{}{}:
+	default:
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// The worker resends a delete past its deadline, so the listing must end with it.
+func TestSoleSurvivorCheckEndsWithItsRequest(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("routed=%v", routed), func(t *testing.T) {
+			filer := &stalledListFiler{listing: make(chan struct{}, 1)}
+			addr := startFakeFiler(t, filer)
+			s3a := newPutTestServer(t, addr)
+			if routed {
+				s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, addr)
+				s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{addr}, 1)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			answer := make(chan *s3_lifecycle_pb.LifecycleDeleteResponse, 1)
+			go func() {
+				resp, _ := s3a.checkSoleSurvivorMarker(ctx, "b", "obj", "m1")
+				answer <- resp
+			}()
+			select {
+			case resp := <-answer:
+				select {
+				case <-filer.listing:
+				default:
+					t.Fatalf("ended before the listing: %s", resp.GetReason())
+				}
+				require.Equal(t, s3_lifecycle_pb.LifecycleDeleteOutcome_RETRY_LATER, resp.GetOutcome(), resp.GetReason())
+				require.Contains(t, resp.GetReason(), codes.DeadlineExceeded.String())
+			case <-time.After(10 * time.Second):
+				t.Fatal("the listing outlived its request")
+			}
+		})
+	}
+}
+
+// A null object that cannot be read may still be there. A pointer set to an older
+// version would hide it from then on.
+func TestLatestPointerIsNotRepairedWhileTheNullObjectCannotBeRead(t *testing.T) {
+	fake := &ambiguousPutFiler{
+		apply: true,
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/b/obj": {
+				Name:       "obj",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_100, FileSize: 3},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")},
+			},
+			"/buckets/b/obj.versions": {
+				Name:        "obj" + s3_constants.VersionsFolder,
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{},
+				Extended:    map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+			},
+			"/buckets/b/obj.versions/v_1": {
+				Name:       "v_1",
+				Attributes: &filer_pb.FuseAttributes{Mtime: 1_700_000_000, FileSize: 3},
+				Extended:   map[string][]byte{s3_constants.ExtVersionIdKey: []byte("1")},
+			},
+		},
+		lookupFailKey: "/buckets/b/obj",
+		lookupErr:     status.Error(codes.Internal, "store timeout"),
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, fake))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+
+	_, err := s3a.getLatestObjectVersion("b", "obj")
+	require.Error(t, err)
+	fake.mu.Lock()
+	fake.lookupErr = nil
+	fake.mu.Unlock()
+	latest, err := s3a.getLatestObjectVersion("b", "obj")
+	require.NoError(t, err)
+	require.Equal(t, "null", string(latest.Extended[s3_constants.ExtVersionIdKey]))
 }

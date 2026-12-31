@@ -42,7 +42,7 @@ func (wfs *WFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr str
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	_, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
+	_, fh, entry, status := wfs.readNode(ctx, header.NodeId)
 	if status != fuse.OK {
 		return 0, status
 	}
@@ -132,6 +132,8 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	if status := wfs.flushOpenCSIHandle(ctx, input.NodeId); status != fuse.OK {
 		return status
 	}
+	wfs.awaitMove(cancel, input.NodeId)
+	defer wfs.lockNode(input.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK {
 		return status
@@ -181,12 +183,13 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 
 	if fh != nil {
 		fh.pendingAttrs |= pendingXattr
-		fh.dirtyMetadata = true
+		fh.attrChanges++
+		fh.dirtyMetadata.Store(true)
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was
 	// saved above. The remembered entry is all there is to update.
-	wfs.rememberRemovedDir(input.NodeId, entry)
+	wfs.updateRemovedDir(input.NodeId, entry)
 	return fuse.OK
 
 }
@@ -202,7 +205,7 @@ func (wfs *WFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, dest []
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
-	_, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
+	_, fh, entry, status := wfs.readNode(ctx, header.NodeId)
 	if status != fuse.OK {
 		return 0, status
 	}
@@ -244,6 +247,8 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	if status := wfs.flushOpenCSIHandle(ctx, header.NodeId); status != fuse.OK {
 		return status
 	}
+	wfs.awaitMove(cancel, header.NodeId)
+	defer wfs.lockNode(header.NodeId)()
 	path, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
 	if status != fuse.OK {
 		return status
@@ -290,12 +295,13 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 
 	if fh != nil {
 		fh.pendingAttrs |= pendingXattr
-		fh.dirtyMetadata = true
+		fh.attrChanges++
+		fh.dirtyMetadata.Store(true)
 		return fuse.OK
 	}
 	// A directory removed while open: an entry with a name and no handle was
 	// saved above. The remembered entry is all there is to update.
-	wfs.rememberRemovedDir(header.NodeId, entry)
+	wfs.updateRemovedDir(header.NodeId, entry)
 	return fuse.OK
 }
 

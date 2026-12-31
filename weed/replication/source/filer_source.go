@@ -26,8 +26,10 @@ import (
 // still get past.
 var ErrVolumeNotFound = errors.New("volume not found")
 
-// ErrChunkNotFound reports that every located volume replica answered 404 for
-// the chunk. A failed request or a filer-proxied 404 cannot establish this.
+// ErrChunkNotFound reports that the chunk itself is missing: every located
+// volume replica answered 404, or a filer-proxied 404 carried no
+// X-Volume-Not-Local marker (volume-level 404s carry one). A failed request or
+// an ambiguous proxied 404 cannot establish this.
 var ErrChunkNotFound = errors.New("chunk not found on any volume replica")
 
 type FilerSource struct {
@@ -78,6 +80,10 @@ func (fs *FilerSource) SetHttpClient(client *util_http_client.HTTPClient) {
 	fs.httpClient = client
 }
 
+func (fs *FilerSource) HttpClient() *util_http_client.HTTPClient {
+	return fs.httpClient
+}
+
 func (fs *FilerSource) SetFilerJwtProvider(provider security.FilerJwtProvider) {
 	fs.jwtForFiler = provider
 }
@@ -92,8 +98,8 @@ func (fs *FilerSource) SetFilerTokenSource(source security.FilerTokenSource) {
 // FilerJwt returns the side-specific filer API credential, or nil when the
 // process-wide jwt.filer_signing configuration applies.
 // ProxyByFiler reports whether chunk reads are proxied through the source
-// filer. A proxied 404 can also mean the filer found no volume locations, so it
-// does not isolate a missing needle the way a direct volume read's 404 does.
+// filer. A proxied 404 without X-Volume-Not-Local is the needle lookup's
+// answer, like a direct volume read's 404; volume-level 404s carry the marker.
 // GrpcAddress names the source filer.
 func (fs *FilerSource) GrpcAddress() string {
 	return fs.grpcAddress
@@ -104,6 +110,9 @@ func (fs *FilerSource) ProxyByFiler() bool {
 }
 
 func (fs *FilerSource) FilerJwt() security.FilerJwtProvider {
+	if fs == nil {
+		return nil
+	}
 	return fs.jwtForFiler
 }
 
@@ -169,10 +178,10 @@ func (fs *FilerSource) LookupFileId(ctx context.Context, part string) (fileUrls 
 
 	if err != nil {
 		glog.V(1).InfofCtx(ctx, "LookupFileId volume id %s: %v", vid, err)
-		if isVolumeNotFoundAnswer(err, vid) {
+		if IsVolumeNotFoundAnswer(err, vid) {
 			return nil, fmt.Errorf("LookupFileId volume id %s: %w: %v", vid, ErrVolumeNotFound, err)
 		}
-		return nil, fmt.Errorf("LookupFileId volume id %s: %v", vid, err)
+		return nil, fmt.Errorf("LookupFileId volume id %s: %w", vid, err)
 	}
 
 	locations := vid2Locations[vid]
@@ -199,12 +208,12 @@ func (fs *FilerSource) LookupFileId(ctx context.Context, part string) (fileUrls 
 	return
 }
 
-// isVolumeNotFoundAnswer reports whether a failed lookup carries the master's
+// IsVolumeNotFoundAnswer reports whether a failed lookup carries the master's
 // answer that it has no location for the volume. The filer returns that as an
 // error, which reaches this side only as gRPC status text. A filer that got no
 // answer from the master says "volume N not found", without "id": that is not
 // an answer about the volume.
-func isVolumeNotFoundAnswer(err error, vid string) bool {
+func IsVolumeNotFoundAnswer(err error, vid string) bool {
 	return strings.Contains(err.Error(), fmt.Sprintf("volume id %s not found", vid))
 }
 
@@ -223,11 +232,21 @@ func (fs *FilerSource) ReadPart(fileId string, offset int64) (filename string, h
 			jwt = string(fs.jwtForFiler(false))
 		}
 		filename, header, resp, err = downloadFn(fileUrl, jwt, offset)
-		if err == nil {
-			err = readPartStatusError(fileUrl, resp)
-		}
 		if err != nil {
 			glog.V(0).Infof("read part %s via filer proxy %s offset %d: %v", fileId, fs.address, offset, err)
+			if errors.Is(err, util_http.ErrNotFound) {
+				switch header.Get(util_http.VolumeNotLocalHeader) {
+				case util_http.VolumeNoLocationValue:
+					err = fmt.Errorf("%w: %w", ErrVolumeNotFound, err)
+				case "":
+					// A volume-level 404 carries X-Volume-Not-Local; without it
+					// the 404 is the needle lookup's answer.
+					err = fmt.Errorf("%w: %w", ErrChunkNotFound, err)
+				default:
+					// VolumeNotLocalValue: this server lacks the volume and
+					// another may hold it. Keep the 404 ambiguous.
+				}
+			}
 			return "", nil, nil, err
 		}
 		glog.V(4).Infof("read part %s via filer proxy %s offset %d content-length:%s", fileId, fs.address, offset, header.Get("Content-Length"))
@@ -242,9 +261,6 @@ func (fs *FilerSource) ReadPart(fileId string, offset int64) (filename string, h
 	var replicaErr error
 	for _, fileUrl := range fileUrls {
 		filename, header, resp, err = downloadFn(fileUrl, "", offset)
-		if err == nil {
-			err = readPartStatusError(fileUrl, resp)
-		}
 		if err != nil {
 			resp = nil
 			if !errors.Is(err, util_http.ErrNotFound) {
@@ -267,21 +283,6 @@ func (fs *FilerSource) ReadPart(fileId string, offset int64) (filename string, h
 	}
 
 	return filename, header, resp, err
-}
-
-// readPartStatusError turns a failure status into an error and closes the
-// response. Otherwise the caller copies the error page as chunk content and
-// reports it as a short read; a needle vacuum has removed answers 404, which
-// is the source having lost the data rather than corruption.
-func readPartStatusError(fileUrl string, resp *http.Response) error {
-	if resp == nil || resp.StatusCode < http.StatusBadRequest {
-		return nil
-	}
-	defer util_http.CloseResponse(resp)
-	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("%s: %s: %w", fileUrl, resp.Status, util_http.ErrNotFound)
-	}
-	return fmt.Errorf("%s: %s", fileUrl, resp.Status)
 }
 
 var _ = filer_pb.FilerClient(&FilerSource{})

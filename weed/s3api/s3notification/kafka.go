@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/Shopify/sarama"
+	"github.com/IBM/sarama"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/notification/kafka"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -40,6 +40,7 @@ func newKafka(t *Target) *kafkaDestination {
 			config := sarama.NewConfig()
 			config.ClientID = "seaweedfs-s3-notification"
 			config.Producer.RequiredAcks = sarama.WaitForAll
+			config.Producer.MaxMessageBytes = kafka.MaxMessageBytes
 			config.Producer.Partitioner = sarama.NewHashPartitioner
 			config.Producer.Return.Successes = true
 			config.Producer.Return.Errors = true
@@ -54,24 +55,18 @@ func newKafka(t *Target) *kafkaDestination {
 }
 
 func (k *kafkaDestination) Send(ctx context.Context, records []*schema_pb.RecordValue) error {
-	messages := make([]*sarama.ProducerMessage, 0, len(records))
-	unrenderable := &unrenderableError{}
+	bodies, err := renderEach(k.render, records)
+	if err != nil {
+		return err
+	}
+	messages := make([]*sarama.ProducerMessage, len(records))
 	for i, r := range records {
-		body, err := k.render(r)
-		if err != nil {
-			unrenderable.indexes = append(unrenderable.indexes, i)
-			unrenderable.err = err
-			continue
-		}
-		messages = append(messages, &sarama.ProducerMessage{
+		messages[i] = &sarama.ProducerMessage{
 			Topic: k.topic,
 			// the key the record was published to its MQ topic with; a test event has no object key
 			Key:   sarama.ByteEncoder(MessageKey(stringField(r, ColumnBucketName), stringField(r, ColumnObjectKey))),
-			Value: sarama.ByteEncoder(body),
-		})
-	}
-	if len(unrenderable.indexes) > 0 {
-		return unrenderable
+			Value: sarama.ByteEncoder(bodies[i]),
+		}
 	}
 
 	select {

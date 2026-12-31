@@ -24,6 +24,15 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
 )
 
+// corsAllowOrigin returns the Access-Control-Allow-Origin value for a request
+// from origin, and false if cors.allowed_origins does not list it.
+func (fs *FilerServer) corsAllowOrigin(origin string) (string, bool) {
+	if len(fs.option.AllowedOrigins) == 0 || fs.option.AllowedOrigins[0] == "*" {
+		return "*", true
+	}
+	return origin, slices.Contains(fs.option.AllowedOrigins, origin)
+}
+
 func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
@@ -35,19 +44,10 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	w = statusRecorder
 	origin := r.Header.Get("Origin")
 	if origin != "" {
-		if fs.option.AllowedOrigins == nil || len(fs.option.AllowedOrigins) == 0 || fs.option.AllowedOrigins[0] == "*" {
-			origin = "*"
-		} else {
-			originFound := false
-			for _, allowedOrigin := range fs.option.AllowedOrigins {
-				if origin == allowedOrigin {
-					originFound = true
-				}
-			}
-			if !originFound {
-				writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
-				return
-			}
+		var allowed bool
+		if origin, allowed = fs.corsAllowOrigin(origin); !allowed {
+			writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
+			return
 		}
 
 		w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -78,6 +78,10 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 	// expose, and the branch reaches any needle in the cluster by file id.
 	if r.URL.Path == "/" {
 		if fileId := r.URL.Query().Get(util_http.ProxyChunkIdParam); fileId != "" {
+			// A proxied chunk upload carries data like any other upload.
+			if (r.Method == http.MethodPost || r.Method == http.MethodPut) && fs.refuseUploadForMemoryPressure(w, r) {
+				return
+			}
 			fs.proxyToVolumeServer(w, r, fileId)
 			stats.FilerHandlerCounter.WithLabelValues(stats.ChunkProxy).Inc()
 			// Name the deferred observation after the proxy rather than
@@ -87,6 +91,12 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	fs.proxyToBucketOwner(w, r, func(w http.ResponseWriter, r *http.Request) {
+		fs.serveFilerRequest(w, r, &requestMethod)
+	})
+}
+
+func (fs *FilerServer) serveFilerRequest(w http.ResponseWriter, r *http.Request, requestMethod *string) {
 	w.Header().Set("Server", "SeaweedFS "+version.Version())
 
 	switch r.Method {
@@ -99,6 +109,13 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 			fs.DeleteHandler(w, r)
 		}
 	case http.MethodPost, http.MethodPut:
+		// A tagging change keeps its tags in headers: a body does not make it
+		// an upload.
+		_, tagging := r.URL.Query()["tagging"]
+		tagging = tagging && r.Method == http.MethodPut
+		if !tagging && fs.refuseUploadForMemoryPressure(w, r) {
+			return
+		}
 		// wait until in flight data is less than the limit
 		contentLength := getContentLength(r)
 		charged := fs.uploadCharge(r)
@@ -118,17 +135,13 @@ func (fs *FilerServer) filerHandler(w http.ResponseWriter, r *http.Request) {
 		}()
 		r = fs.withUploadCharge(r, charged)
 
-		if r.Method == http.MethodPut {
-			if _, ok := r.URL.Query()["tagging"]; ok {
-				fs.PutTaggingHandler(w, r)
-			} else {
-				fs.PostHandler(w, r, contentLength)
-			}
-		} else { // method == "POST"
+		if tagging {
+			fs.PutTaggingHandler(w, r)
+		} else {
 			fs.PostHandler(w, r, contentLength)
 		}
 	default:
-		requestMethod = "INVALID"
+		*requestMethod = "INVALID"
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
@@ -239,19 +252,10 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 
 	origin := r.Header.Get("Origin")
 	if origin != "" {
-		if fs.option.AllowedOrigins == nil || len(fs.option.AllowedOrigins) == 0 || fs.option.AllowedOrigins[0] == "*" {
-			origin = "*"
-		} else {
-			originFound := false
-			for _, allowedOrigin := range fs.option.AllowedOrigins {
-				if origin == allowedOrigin {
-					originFound = true
-				}
-			}
-			if !originFound {
-				writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
-				return
-			}
+		var allowed bool
+		if origin, allowed = fs.corsAllowOrigin(origin); !allowed {
+			writeJsonError(w, r, http.StatusForbidden, errors.New("origin not allowed"))
+			return
 		}
 
 		w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -274,12 +278,14 @@ func (fs *FilerServer) readonlyFilerHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	w.Header().Set("Server", "SeaweedFS "+version.Version())
-
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		fs.GetOrHeadHandler(w, r.WithContext(context.WithValue(r.Context(), readOnlyListingKey{}, true)))
+		fs.proxyToBucketOwner(w, r, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Server", "SeaweedFS "+version.Version())
+			fs.GetOrHeadHandler(w, r.WithContext(context.WithValue(r.Context(), readOnlyListingKey{}, true)))
+		})
 	default:
+		w.Header().Set("Server", "SeaweedFS "+version.Version())
 		requestMethod = "INVALID"
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/iam/providers"
 	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 )
@@ -333,6 +334,12 @@ type SessionInfo struct {
 	BoundAccessKeyFingerprint string `json:"boundAccessKeyFingerprint,omitempty"`
 }
 
+// IsClaimBased reports whether the session comes from claim-based policy mode. A session
+// of a real role that has the name in the ARN of that mode carries the ID of the role.
+func (s *SessionInfo) IsClaimBased() bool {
+	return IsClaimBasedPolicyRoleArn(s.RoleArn) && s.RoleId == ""
+}
+
 // NewSTSService creates a new STS service
 func NewSTSService() *STSService {
 	return &STSService{
@@ -562,6 +569,12 @@ func (s *STSService) lookupOIDCProviderForAccount(issuer, accountID string) (pro
 	return p, ok
 }
 
+// WebIdentityProvider returns the provider that validates the tokens of an issuer
+// for a role in the account, as lookupOIDCProviderForAccount selects it.
+func (s *STSService) WebIdentityProvider(issuer, accountID string) (providers.IdentityProvider, bool) {
+	return s.lookupOIDCProviderForAccount(issuer, accountID)
+}
+
 // SetTrustPolicyValidator sets the trust policy validator for role assumption validation
 func (s *STSService) SetTrustPolicyValidator(validator TrustPolicyValidator) {
 	s.trustPolicyValidator = validator
@@ -628,7 +641,8 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		if roleMappingRefuses(provider, request.RoleArn, externalIdentity) {
 			return nil, fmt.Errorf("role assumption denied: the provider's role mapping does not assign %s to this token", request.RoleArn)
 		}
-		if err := s.validateRoleAssumptionForWebIdentity(ctx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
+		trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+		if err := s.validateRoleAssumptionForWebIdentity(trustCtx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
 			return nil, fmt.Errorf("role assumption denied: %w", err)
 		}
 	}
@@ -788,7 +802,8 @@ func (s *STSService) AssumeRoleWithCredentials(ctx context.Context, request *Ass
 	}
 
 	// 3. Check if the role exists and can be assumed (includes trust policy validation)
-	if err := s.validateRoleAssumptionForCredentials(ctx, request.RoleArn, externalIdentity); err != nil {
+	trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+	if err := s.validateRoleAssumptionForCredentials(trustCtx, request.RoleArn, externalIdentity); err != nil {
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 
@@ -970,7 +985,8 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		DisplayName: request.Principal,
 		Provider:    request.ProviderName,
 	}
-	if err := s.validateRoleAssumptionForCredentials(ctx, request.RoleArn, identity); err != nil {
+	trustCtx := WithRequestedSession(ctx, request.RoleSessionName, request.DurationSeconds)
+	if err := s.validateRoleAssumptionForCredentials(trustCtx, request.RoleArn, identity); err != nil {
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 
@@ -1004,6 +1020,37 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 	// Convert JWT claims back to SessionInfo
 	// All session information is embedded in the JWT token itself
 	return claims.ToSessionInfo(s.credGenerator), nil
+}
+
+// SessionOwners returns the ARNs of the role or the user that a session was issued for.
+// A policy that names one of them as its principal is for the session as well, as in AWS.
+// The principal of the session does not tell whose it is: that of the session which a user
+// assumes for itself is like that of a role with the name of the user. A claim-based
+// session has no owner: nobody assumed the role that its ARN looks like.
+func (s *STSService) SessionOwners(session *SessionInfo) []string {
+	if session == nil || session.IsClaimBased() {
+		return nil
+	}
+	if utils.ExtractUserNameFromPrincipal(session.RoleArn) != "" {
+		return []string{session.RoleArn}
+	}
+	return s.RoleARNs(session.RoleArn)
+}
+
+// RoleARNs returns the ARNs that a policy can have for the role in roleArn: without an
+// account, as the IAM API returns it, in the legacy format, and with the account of this
+// server or the placeholder for it. The account in roleArn does not matter, as it is what
+// a caller of AssumeRole wrote.
+func (s *STSService) RoleARNs(roleArn string) []string {
+	roleName := utils.ExtractRoleNameFromArn(roleArn)
+	if roleName == "" {
+		return nil
+	}
+	arns := []string{"arn:aws:iam:::role/" + roleName, "arn:aws:iam::role/" + roleName, "arn:aws:iam::" + iam.DefaultAccountID + ":role/" + roleName}
+	if s != nil && s.Config != nil && s.Config.AccountId != "" && s.Config.AccountId != iam.DefaultAccountID {
+		arns = append(arns, "arn:aws:iam::"+s.Config.AccountId+":role/"+roleName)
+	}
+	return arns
 }
 
 // NOTE: Session revocation is not supported in the stateless JWT design.

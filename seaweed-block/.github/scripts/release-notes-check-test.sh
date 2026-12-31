@@ -21,8 +21,10 @@ notes() { # notes VERSION TEXT...: a module in $t/m<n> whose notes for VERSION h
   # shellcheck disable=SC2059
   printf "$@" > "$m/docs/releases/$v.md"
 }
+chart() { mkdir -p "$1/charts/seaweed-block"; printf 'apiVersion: v2\nversion: 1.0.0\nappVersion: "%s"\n' "$2" > "$1/charts/seaweed-block/Chart.yaml"; }
 expect() { # expect pass|fail NAME VERSION [TEXT]: the script's verdict on the current module; a refusal names TEXT
   local want=$1 name=$2 version=$3 text=${4:-} rc=0 out
+  chart "$m" "${chart_version-${version#v}}"
   out=$(bash "$check" "$version" "$m" 2>&1) || rc=$?
   if [ "$want" = pass ] && [ $rc -ne 0 ]; then echo "FAIL: $name: refused: $out"; exit 1; fi
   if [ "$want" = fail ] && [ $rc -eq 0 ]; then echo "FAIL: $name: passed: $out"; exit 1; fi
@@ -51,6 +53,12 @@ notes v9.9.9 '# v9.9.9 - UNRELEASED\n'; expect fail "placeholder without bracket
 notes v9.9.9 '\n\n# v9.9.9 (unreleased)\n'; expect fail "placeholder after blank lines" v9.9.9 "unreleased placeholder"
 notes v9.9.9 '\xEF\xBB\xBF# v9.9.9 (unreleased)\r\n'; expect fail "placeholder behind a byte order mark, CRLF" v9.9.9 "unreleased placeholder"
 notes v9.9.9 '# v9.9.9\n\nChanges since v9.9.8 (unreleased work is not listed).\n'; expect pass "the word below the first line, final version" v9.9.9
+# The chart names the images of its release by its appVersion, which is the whole tag, with the suffix of a candidate.
+notes v9.9.9 "$real"; chart_version=9.9.8 expect fail "a chart of another version, final version" v9.9.9 "appVersion"
+notes v9.9.9 "$real"; chart_version=9.9.9-rc1 expect fail "a candidate's chart, final version" v9.9.9 "appVersion"
+notes v9.9.9 "$real"; chart_version=9.9.9 expect fail "the final version's chart, release candidate" v9.9.9-rc1 "appVersion"
+notes v9.9.9 "$real"; chart_version=9.9.9-rc2 expect fail "another candidate's chart, release candidate" v9.9.9-rc1 "appVersion"
+notes v9.9.9 "$real"; chart_version= expect fail "a chart without a version" v9.9.9 "appVersion"
 # The verdict does not rest on a tool's exit status: with a grep that fails
 # (exit 2, as on a bad option or a broken install) the placeholder is still refused.
 mkdir -p "$t/badgrep"; printf '#!/bin/sh\nexit 2\n' > "$t/badgrep/grep"; chmod +x "$t/badgrep/grep"
@@ -97,6 +105,7 @@ run_step() { # run_step FILE TAG TEXT...: run a tag step for TAG over notes hold
   cp "$check" "$r/seaweed-block/.github/scripts/release-notes-check.sh"
   # shellcheck disable=SC2059
   printf "$@" > "$r/seaweed-block/docs/releases/v9.9.9.md"
+  chart "$r/seaweed-block" "${tag#v}"
   (cd "$r" && PATH="$t/tools:$PATH" GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_NAME="seaweed-block/$tag" \
     GITHUB_OUTPUT="$r/output" BLOCK_IMAGE=example.invalid/block CSI_IMAGE=example.invalid/csi \
     bash --noprofile --norc ${shell_flags--eo pipefail} "$file") > "$r/log" 2>&1 || rc=$?
@@ -122,6 +131,35 @@ step fail "empty notes, final version" v9.9.9 ''
 step fail "empty notes, release candidate" v9.9.9-rc1 ''
 step pass "placeholder notes, release candidate" v9.9.9-rc1 "$placeholder"
 step fail "placeholder notes, final version" v9.9.9 "$placeholder"
+
+# Which tag moves :alpha: the same step, over a list of tags. :alpha stays on
+# the v1.1 line, so only a final v1.1.N that is the highest of that line
+# moves it, whatever stands above it on another line.
+alpha() { # alpha yes|no NAME TAG TAGS...: publish TAG in a repository whose tags are TAGS
+  local want=$1 name=$2 tag=$3 line; shift 3
+  n=$((n+1)); r="$t/r$n"; rc=0
+  mkdir -p "$r/seaweed-block/.github/scripts" "$r/seaweed-block/docs/releases" "$r/tools"
+  cp "$check" "$r/seaweed-block/.github/scripts/release-notes-check.sh"
+  printf '%s\n' "$real" > "$r/seaweed-block/docs/releases/${tag%%-*}.md"
+  chart "$r/seaweed-block" "${tag#v}"
+  { echo '#!/bin/sh'; for line in "$@"; do echo "echo seaweed-block/$line"; done; } > "$r/tools/git"; chmod +x "$r/tools/git"
+  (cd "$r" && PATH="$r/tools:$PATH" GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_NAME="seaweed-block/$tag" \
+    GITHUB_OUTPUT="$r/output" BLOCK_IMAGE=example.invalid/block CSI_IMAGE=example.invalid/csi \
+    bash --noprofile --norc -eo pipefail "$t/step.sh") > "$r/log" 2>&1 || rc=$?
+  [ $rc -eq 0 ] || { echo "FAIL: :alpha, $name: the step failed"; cat "$r/log"; exit 1; }
+  grep -q "^example.invalid/block:$tag\$" "$r/output" || { echo "FAIL: :alpha, $name: no image tag for $tag"; cat "$r/output"; exit 1; }
+  local moved=no
+  if grep -qx 'example.invalid/block:alpha' "$r/output" && grep -qx 'example.invalid/csi:alpha' "$r/output"; then moved=yes
+  elif grep -q ':alpha$' "$r/output"; then echo "FAIL: :alpha, $name: one image moves and the other does not"; cat "$r/output"; exit 1; fi
+  [ "$moved" = "$want" ] || { echo "FAIL: :alpha, $name: moved=$moved, want $want"; cat "$r/output"; exit 1; }
+  echo "ok: :alpha moves=$moved: $name"
+}
+alpha no  "v1.2.0, the highest tag of all" v1.2.0 v1.1.3 v1.1.4 v1.2.0-rc.1 v1.2.0
+alpha yes "v1.1.5, the highest of the v1.1 line, under a v1.2.0" v1.1.5 v1.1.4 v1.1.5-rc.1 v1.1.5 v1.2.0
+alpha yes "v1.1.5, the highest of the v1.1 line, no other line yet" v1.1.5 v1.1.4 v1.1.5-rc.1 v1.1.5
+alpha no  "v1.1.3, below the highest of its line" v1.1.3 v1.1.3 v1.1.4
+alpha no  "a candidate of the v1.1 line" v1.1.5-rc.1 v1.1.4 v1.1.5-rc.1
+alpha no  "a candidate of v1.2.0" v1.2.0-rc.1 v1.1.4 v1.2.0-rc.1
 
 # Part 3: the step control above has teeth. Each rewrite of the call hides the
 # script's refusal from the shell; the step then passes over placeholder notes

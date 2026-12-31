@@ -58,17 +58,19 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 		}
 	}
 
+	// Lazy listing is opt-in: disabled when TTL is 0
+	if remoteLoc.ListingCacheTtlSeconds <= 0 {
+		return
+	}
+
+	// Only a listing that reads the remote waits for the startup tombstone
+	// replay: it can last minutes (a log piece that is gone is retried).
 	if done := f.remoteTombstonesDone.Load(); done != nil {
 		select {
 		case <-*done:
 		case <-ctx.Done():
 			return
 		}
-	}
-
-	// Lazy listing is opt-in: disabled when TTL is 0
-	if remoteLoc.ListingCacheTtlSeconds <= 0 {
-		return
 	}
 	cacheTTL := time.Duration(remoteLoc.ListingCacheTtlSeconds) * time.Second
 
@@ -102,7 +104,8 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 
 		// Decouple from the caller's cancellation/deadline while preserving
 		// trace/span values for distributed tracing.
-		persistCtx := context.WithValue(context.WithoutCancel(ctx), lazyListContextKey{}, true)
+		// What it writes is decided on these reads, so none goes to a replica.
+		persistCtx := context.WithValue(WithPrimaryRead(context.WithoutCancel(ctx)), lazyListContextKey{}, true)
 		persistCtx = context.WithValue(persistCtx, lazyFetchContextKey{}, true)
 
 		// Entries listed under p must stay reachable by a walk from the mount
@@ -118,8 +121,10 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 				return nil // skip this entry on transient store error
 			}
 
-			// Skip entries that exist locally without a RemoteEntry (local-only uploads)
-			if existingEntry != nil && existingEntry.Remote == nil {
+			// Skip entries that exist locally without a RemoteEntry (local-only uploads).
+			// A directory is listed without one, and so has nothing to merge: the entry
+			// can be an object of the same name, which reads as zeros without its own.
+			if existingEntry != nil && (existingEntry.Remote == nil || isDirectory) {
 				return nil
 			}
 
@@ -130,10 +135,10 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 			if existingEntry != nil {
 				var staleCopy *Entry
 				if !isDirectory && remoteEntry != nil {
-					if hasLocalChangeToSync(existingEntry) {
+					if HasLocalChangeToSync(existingEntry) {
 						return nil
 					}
-					if sameRemoteObject(existingEntry.Remote, remoteEntry) {
+					if SameRemoteObject(existingEntry.Remote, remoteEntry) {
 						listed, stored := remoteEntry.RemoteContentEncoding, existingEntry.Remote.RemoteContentEncoding
 						if listed == nil || (stored != nil && *stored == *listed) {
 							return nil
@@ -273,12 +278,17 @@ func (f *Filer) updateDirectoryListingSyncedAt(ctx context.Context, p util.FullP
 	f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
 }
 
-// hasLocalChangeToSync reports a remote-backed file holding a local write,
+// HasLocalChangeToSync reports a remote-backed file holding a local write,
 // or a truncate, that filer.remote.sync has not uploaded yet.
-func hasLocalChangeToSync(entry *Entry) bool {
+func HasLocalChangeToSync(entry *Entry) bool {
 	if len(entry.GetChunks()) == 0 && len(entry.Content) == 0 {
 		return entry.FileSize != uint64(entry.Remote.RemoteSize)
 	}
 	syncedTsNs := entry.Remote.LastLocalSyncTsNs
-	return syncedTsNs <= 0 || syncedTsNs < entry.Mtime.UnixNano()
+	if syncedTsNs <= 0 {
+		return true
+	}
+	// A cached copy has the whole-second mtime of the remote, whose clock can
+	// be ahead; a local write keeps its nanoseconds.
+	return syncedTsNs < entry.Mtime.UnixNano() && !entry.Mtime.Equal(time.Unix(entry.Remote.RemoteMtime, 0))
 }

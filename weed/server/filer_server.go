@@ -133,6 +133,10 @@ type FilerServer struct {
 	lockRingUnhealthySince atomic.Int64
 	lockRingResets         atomic.Int64
 
+	bucketShards bucketShardTable
+	bucketCopies bucketCopies
+	isLeaving    atomic.Bool // hands its buckets over and takes none
+
 	dlmHandoffMu      sync.Mutex
 	dlmHandoffRetries map[string]bool
 	dlmHandoffCtx     context.Context
@@ -235,6 +239,11 @@ type FilerServer struct {
 	// the table stays bounded.
 	entryLockTable *util.LockTable[util.FullPath]
 
+	// linkLockTable serializes the writes that go through the names of one
+	// hard-linked file, by its link id. See lockLinkWrite.
+	linkLockTable *util.LockTable[string]
+	linkLockOnce  sync.Once
+
 	// posixLocks is the in-memory authority for cross-mount POSIX advisory locks
 	// on inodes this filer owns (per the route-by-key ring). Lock state is kept
 	// here rather than in replicated metadata: it is transient coordination, so
@@ -245,7 +254,7 @@ type FilerServer struct {
 
 	// subscriptionsStopped is cancelled by StopSubscriptions when the filer
 	// starts shutting down; every metadata subscription derives its context
-	// from it as well as from its stream.
+	// from it as well as from its stream, and mounts' write streams end with it.
 	subscriptionsStopped context.Context
 	stopSubscriptions    context.CancelFunc
 	// posixLockReadyAt is the unix-nanos when this filer began serving POSIX
@@ -349,6 +358,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		Master: fs.masterGrpcDialOption(),
 		Volume: fs.volumeGrpcDialOption(),
 	}, option.Host, option.FilerGroup, option.Collection, option.DefaultReplication, option.DataCenter, maxFilenameLength, nil)
+	fs.filer.MasterClient.SetRack(option.Rack)
 	// Peer metadata replay takes the same per-path locks, so a replayed change
 	// cannot split a local mutation's read-modify-write.
 	fs.entryLockTable = fs.filer.EntryLockTable
@@ -360,6 +370,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs.filer.BuildGuardedRemoteClient = BuildGuardedRemoteStorageClient
 	fs.filer.AllowUntrustedRemoteEndpoints = option.AllowUntrustedRemoteEndpoints
 	fs.filer.DisableRemoteLazyFetch = option.DisableRemoteLazyFetch
+	fs.filer.SkipEmptyMembershipConfirm = option.SkipEmptyMembershipConfirm
 	fs.filer.RemoteStorage.SetConfValidator(func(ctx context.Context, conf *remote_pb.RemoteConf) error {
 		return ValidateRemoteConfForLoad(ctx, conf, option.AllowUntrustedRemoteEndpoints)
 	})
@@ -370,6 +381,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	}
 	fs.filerGuard = security.NewGuard([]string{}, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, v.GetString("jwt.filer_signing.previous_key"), v.GetString("jwt.filer_signing.read.previous_key"))
 	fs.filer.PeerContext = fs.peerContext
+	fs.filer.PeerPingContext = fs.peerPingContext
 	fs.filer.PeerSubscriptionContext = fs.peerSubscriptionContext
 	basicAuth, basicAuthFile := loadBasicAuth(nil, "")
 	fs.basicAuth.Store(basicAuth)
@@ -403,6 +415,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	// replaced by https://github.com/seaweedfs/seaweedfs/wiki/Path-Specific-Configuration
 	// fs.filer.FsyncBuckets = v.GetStringSlice("filer.options.buckets_fsync")
 	isFresh := fs.filer.LoadConfiguration(v)
+	fs.filer.SetLinkLock(fs.lockLinkOnRing)
 
 	notification.LoadConfiguration(v, "notification.")
 
@@ -460,7 +473,8 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	if err := fs.filer.CheckPeerDigests(context.Background(), option.Host, existingNodes); err != nil {
 		glog.Fatalf("%s: %v", option.Host, err)
 	}
-	startFromTime := time.Now().Add(-filer.LogFlushInterval)
+	fs.filer.StartClock(option.Host, existingNodes)
+	startFromTime := fs.filer.Now().Add(-filer.LogFlushInterval)
 	if isFresh {
 		glog.V(0).Infof("%s bootstrap from peers %+v", option.Host, existingNodes)
 		if err := fs.filer.MaybeBootstrapFromOnePeer(context.Background(), option.Host, existingNodes, startFromTime); err != nil {
@@ -474,7 +488,23 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	if d, err := time.ParseDuration(v.GetString("filer.options.s3.empty_folder_cleanup_delay")); err == nil {
 		fs.filer.EmptyFolderCleanupDelay = d
 	}
+	fs.filer.FindBucketOwner = func(path util.FullPath) (pb.ServerAddress, bool) {
+		shard, leased, _ := fs.bucketShards.get(fs.filer.DetectBucket(path))
+		return pb.ServerAddress(shard.GetOwner()), leased
+	}
+	fs.filer.HoldDeletions = fs.holdDeletions
+	fs.startBucketLease(fs.masterCtx)
+	go fs.followBucketOwners(fs.masterCtx)
+	go fs.keepBucketCopies(fs.masterCtx)
+	go fs.keepBucketDeletions(fs.masterCtx)
+	go fs.returnBuckets(fs.masterCtx)
+	go fs.takeOverBuckets(fs.masterCtx)
+	go fs.startBuckets(fs.masterCtx)
+	go fs.repeatBucketEvents(fs.masterCtx)
+	go fs.keepBucketLoads(fs.masterCtx)
+	go fs.watchStore(fs.masterCtx)
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
+	go fs.filer.LoopCheckClock(fs.masterCtx)
 
 	// A peer replaying its backlog applies the old owner's events over this
 	// filer's fresh writes if it takes lock-ring ownership before the replay
@@ -600,8 +630,8 @@ func (fs *FilerServer) Shutdown() {
 // window after this filer, since each times it from its own ring update.
 const priorOwnerWindowSkew = time.Second
 
-// leaveLockRingBudget bounds the leave: installing the ring update runs lock
-// transfers under the ring lock, which can outlast the removal timeout.
+// leaveLockRingBudget bounds the leave: it waits for the lock transfers that
+// the ring update starts, which can outlast the removal timeout.
 const leaveLockRingBudget = 10 * time.Second
 
 // LeaveLockRing hands this filer's lock-ring keys to its peers while its own
@@ -639,12 +669,13 @@ const announceCatchUpCap = time.Minute
 // idle heartbeat, so a watermark past waitStart means nothing older can still
 // land on top of this filer's fresh writes. Called once gRPC is serving, so
 // routed traffic is answerable the moment the filer is listed.
-func (fs *FilerServer) AnnounceOnceCaughtUp(announce chan struct{}, waitStart time.Time) {
+func (fs *FilerServer) AnnounceOnceCaughtUp(announce chan struct{}) {
 	defer close(announce)
 	ma := fs.filer.MetaAggregator
 	if ma == nil {
 		return
 	}
+	waitStart := fs.filer.Now()
 	// The bootstrap re-check and the catch-up wait share one deadline so a
 	// late peer cannot stretch the registration hold past the cap.
 	deadline := time.Now().Add(announceCatchUpCap)
@@ -735,7 +766,7 @@ func (fs *FilerServer) awaitPeerBootstrap(deadline time.Time) (peers []pb.Server
 			continue
 		}
 		peerSeen = true
-		bootstrapFrom := time.Now().Add(-filer.LogFlushInterval)
+		bootstrapFrom := fs.filer.Now().Add(-filer.LogFlushInterval)
 		ctx, cancel = context.WithDeadline(context.Background(), deadline)
 		err := fs.filer.MaybeBootstrapFromOnePeer(ctx, fs.option.Host, remotes, bootstrapFrom)
 		cancel()
@@ -817,6 +848,11 @@ func (fs *FilerServer) leaveLockRing(removalTimeout time.Duration) {
 		return
 	}
 	ring := fs.filer.Dlm.LockRing
+	// The update that drops this filer is applied only after a ring change in
+	// progress, whose lock transfers must not use up the removal timeout.
+	ring.WaitForCallback()
+	// However the leave ends, a ring change in progress first hands over its locks.
+	defer ring.WaitForCallback()
 	self := fs.option.Host
 	members := ring.GetSnapshot()
 	// A lone filer has no peer to take its keys: leaving would strand lock

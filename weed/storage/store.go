@@ -364,10 +364,10 @@ func (s *Store) FindFreeLocation(filterFn func(location *DiskLocation) bool, rep
 		if filterFn != nil && !filterFn(location) {
 			continue
 		}
-		if location.isDiskSpaceLow.Load() || location.readOnlyMount {
+		if location.isDiskSpaceLow.Load() || location.isReadOnly() {
 			continue
 		}
-		currentFreeCount := location.MaxVolumeCount - int32(location.VolumesLen())
+		currentFreeCount := atomic.LoadInt32(&location.MaxVolumeCount) - int32(location.VolumesLen())
 		if replace != 0 {
 			if _, found := location.FindVolume(replace); found {
 				currentFreeCount++
@@ -431,7 +431,7 @@ func (s *Store) ReserveReplacedLocation(vid needle.VolumeId, diskType DiskType, 
 	s.volumeCreateLock.Lock()
 	defer s.volumeCreateLock.Unlock()
 	for _, location := range s.Locations {
-		if location.DiskType != diskType || location.readOnlyMount || location.isDiskUnavailable.Load() {
+		if location.DiskType != diskType || location.isReadOnly() || location.isDiskUnavailable.Load() {
 			continue
 		}
 		if _, found := location.FindVolume(vid); !found {
@@ -472,20 +472,21 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 
 	// Find the location with the fewest writable volumes of this collection, so
 	// they do not share one disk's write bandwidth, then the lowest local
-	// volume count (load balancing)
+	// volume count (load balancing). A stalled disk is the last choice.
 	var location *DiskLocation
 	var diskId uint32
-	var minWritable, minVolCount int
+	var lowest [3]int
 	volumeSizeLimit := s.GetVolumeSizeLimit()
 	for i, loc := range s.Locations {
 		if loc.DiskType == diskType && s.hasFreeDiskLocation(loc) && hasRoomForNewVolume(loc, preallocate) {
-			writable := loc.WritableCollectionVolumesLen(collection, volumeSizeLimit)
-			volCount := loc.LocalVolumesLen()
-			if location == nil || writable < minWritable || (writable == minWritable && volCount < minVolCount) {
-				location = loc
-				diskId = uint32(i)
-				minWritable = writable
-				minVolCount = volCount
+			load := [3]int{2: loc.LocalVolumesLen()}
+			if loc.writeStalled.Load() {
+				load[0] = 1 // and counting its writable volumes could wait for the disk
+			} else {
+				load[1] = loc.WritableCollectionVolumesLen(collection, volumeSizeLimit)
+			}
+			if location == nil || slices.Compare(load[:], lowest[:]) < 0 {
+				location, diskId, lowest = loc, uint32(i), load
 			}
 		}
 	}
@@ -511,6 +512,7 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 			}
 			return nil
 		} else {
+			location.checkReadOnly(true)
 			return err
 		}
 	}
@@ -552,7 +554,7 @@ func hasRoomForNewVolume(location *DiskLocation, preallocate int64) bool {
 // hasFreeDiskLocation checks if a disk location has free space
 func (s *Store) hasFreeDiskLocation(location *DiskLocation) bool {
 	// Check if disk space is low first
-	if location.isDiskSpaceLow.Load() || location.readOnlyMount {
+	if location.isDiskSpaceLow.Load() || location.isReadOnly() {
 		return false
 	}
 
@@ -562,12 +564,13 @@ func (s *Store) hasFreeDiskLocation(location *DiskLocation) bool {
 	}
 
 	// If MaxVolumeCount is 0, it means unlimited volumes are allowed
-	if location.MaxVolumeCount == 0 {
+	maxVolumeCount := atomic.LoadInt32(&location.MaxVolumeCount)
+	if maxVolumeCount == 0 {
 		return true
 	}
 
 	// Check if current volume count is below the maximum
-	return int64(location.VolumesLen()) < int64(location.MaxVolumeCount)
+	return int64(location.VolumesLen()) < int64(maxVolumeCount)
 }
 
 func (s *Store) VolumeInfos() (allStats []*VolumeInfo) {
@@ -658,6 +661,12 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 	diskFreeBytesByID := make(map[int]uint64)
 	diskTotalBytes := make(map[string]uint64)
 	diskFreeBytes := make(map[string]uint64)
+	for _, location := range s.Locations {
+		// The master keeps what it knows of a type it is not told, so one whose
+		// disks are all unavailable is reported too.
+		diskType := string(location.DiskType)
+		maxVolumeCounts[diskType], diskTotalBytes[diskType], diskFreeBytes[diskType] = 0, 0, 0
+	}
 	var maxFileKey NeedleId
 	collectionVolumeSize := make(map[string]int64)
 	collectionVolumeDeletedBytes := make(map[string]int64)
@@ -671,7 +680,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		}
 		var deleteVids []needle.VolumeId
 		effectiveMaxCount := atomic.LoadInt32(&location.MaxVolumeCount)
-		if location.isDiskSpaceLow.Load() || location.readOnlyMount {
+		if location.isDiskSpaceLow.Load() || location.isReadOnly() {
 			usedSlots := int32(location.LocalVolumesLen())
 			usedSlots += int32(erasure_coding.VolumeSlots(int64(location.EcShardCount())))
 			effectiveMaxCount = usedSlots
@@ -689,14 +698,16 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		// gate relies on stays correct, but absolute capacity is over-reported.
 		diskTotalBytes[string(location.DiskType)] += location.diskTotalBytes.Load()
 		diskFreeBytes[string(location.DiskType)] += location.diskFreeBytes.Load()
+		writeStalled := false
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
+			writeStalled = writeStalled || v.writeStalled()
 			curMaxFileKey, volumeMessage := v.ToVolumeInformationMessage(scratchMessage)
-			if volumeMessage == nil {
-				continue
-			}
 			if maxFileKey < curMaxFileKey {
 				maxFileKey = curMaxFileKey
+			}
+			if volumeMessage == nil {
+				continue
 			}
 
 			ioErr, ioCount, quarantined := v.getIoErrorState()
@@ -776,6 +787,9 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			}
 		}
 		location.volumesLock.RUnlock()
+		if location.writeStalled.Swap(writeStalled) != writeStalled {
+			glog.Warningf("disk %s stalled (a write running for over %v): %t", location.Directory, stalledWriteTime, writeStalled)
+		}
 
 		if len(deleteVids) > 0 {
 			// delete expired volumes.
@@ -810,6 +824,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			TotalBytes:     diskTotalBytesByID[diskID],
 			FreeBytes:      diskFreeBytesByID[diskID],
 			MaxVolumeCount: int64(diskMaxByID[diskID]),
+			WriteStalled:   loc.writeStalled.Load(),
 		})
 	}
 
@@ -926,6 +941,8 @@ func (s *Store) ResetVolumeReporting() {
 		location.volumesLock.RLock()
 		for _, v := range location.volumes {
 			v.forgetStatus()
+			// so that a volume that hangs is the only one waited for
+			v.refreshSnapshot()
 		}
 		location.volumesLock.RUnlock()
 	}
@@ -966,7 +983,9 @@ func (s *Store) deleteExpiredEcVolumes() (ecShards, deleted []*master_pb.VolumeE
 
 		// Delete expired volumes
 		for _, ev := range toDeleteEvs {
+			location.ecVolumesLock.RLock()
 			messages := ev.ToVolumeEcShardInformationMessage(uint32(diskId))
+			location.ecVolumesLock.RUnlock()
 			// deleteEcVolumeById has its own lock
 			err := location.deleteEcVolumeById(ev.VolumeId)
 			if err != nil {
@@ -991,7 +1010,9 @@ func (s *Store) deleteExpiredEcVolumes() (ecShards, deleted []*master_pb.VolumeE
 				ev.MarkIoQuarantined()
 				glog.Warningf("ec volume %d quarantined after %d consecutive IO errors: %v",
 					ev.VolumeId, ioCount, ioErr)
+				location.ecVolumesLock.RLock()
 				deleted = append(deleted, ev.ToVolumeEcShardInformationMessage(uint32(diskId))...)
+				location.ecVolumesLock.RUnlock()
 			}
 		}
 	}
@@ -1035,8 +1056,8 @@ func (s *Store) HasIoQuarantine() bool {
 }
 
 func (s *Store) LoadNewVolumes() {
-	for _, location := range s.Locations {
-		location.loadExistingVolumes(s.NeedleMapKind, 0)
+	for diskId, location := range s.Locations {
+		location.loadExistingVolumesWithId(s.NeedleMapKind, 0, uint32(diskId))
 	}
 }
 
@@ -1142,6 +1163,8 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		v.noWriteLock.Unlock()
 		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
 	}
+	prevReadOnlyByCheck := v.readOnlyByCheck
+	v.readOnlyByCheck = false
 	if canDelete && !persist && v.noWriteOrDelete {
 		// a transient canDelete mark (the master's quarantine) must not
 		// relax a strict freeze, such as an encode's, that it raced
@@ -1166,6 +1189,7 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 			if !errors.As(err, &ndErr) {
 				v.noWriteOrDelete = prevNoWriteOrDelete
 				v.noWriteCanDelete = prevNoWriteCanDelete
+				v.readOnlyByCheck = prevReadOnlyByCheck
 			}
 			v.noWriteLock.Unlock()
 			return fmt.Errorf("volume %d persist read-only: %w", i, err)
@@ -1231,6 +1255,7 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 		// survive a crash.
 		persistErr = fmt.Errorf("volume %d persist writable: %w", i, persistErr)
 	}
+	v.readOnlyByCheck = false
 	v.noWriteLock.Unlock()
 	// Clear the EIO streak and the sticky quarantine flag so the next
 	// CollectHeartbeat can announce the volume again. If the disk is
@@ -1270,7 +1295,6 @@ func (s *Store) mountVolume(locations []*DiskLocation, i needle.VolumeId, collec
 			if !mounted {
 				return fmt.Errorf("volume %d was deleted while it was being mounted", i)
 			}
-			v.diskId = uint32(diskId) // Set disk ID when mounting
 			for _, validator := range validators {
 				if validator == nil {
 					continue
@@ -1498,6 +1522,15 @@ func (s *Store) DeleteVolume(i needle.VolumeId, onlyEmpty bool, onlyGarbage bool
 	if len(errs) > 0 {
 		return fmt.Errorf("DeleteVolume %d failed on some disks: %w", i, errors.Join(errs...))
 	}
+	// Also with a loaded copy deleted: another disk can have the source of EC
+	// shards beside them.
+	for _, location := range s.Locations {
+		deleted, err := location.deleteSourceOfEcShards(i)
+		if err != nil {
+			return fmt.Errorf("DeleteVolume %d: %w", i, err)
+		}
+		deletedAny = deletedAny || deleted
+	}
 	if !deletedAny {
 		return fmt.Errorf("delete volume %d not found on disk: %w", i, ErrVolumeNotFound)
 	}
@@ -1535,6 +1568,8 @@ func (s *Store) deleteVolumeGuarded(i needle.VolumeId, onlyEmpty bool, onlyGarba
 		}
 	}
 
+	// Every copy's locks stay held from this check through the delete loop, so
+	// no write or index mutation can invalidate a result before removal.
 	for _, v := range lockedVolumes {
 		if onlyGarbage {
 			retained, err := v.hasRetainedDeletions(retainCutoff)
@@ -1547,22 +1582,6 @@ func (s *Store) deleteVolumeGuarded(i needle.VolumeId, onlyEmpty bool, onlyGarba
 		}
 		if err := v.checkDeletableLocked(onlyEmpty, onlyGarbage); err != nil {
 			return fmt.Errorf("DeleteVolume %d: %w", i, err)
-		}
-	}
-
-	// Recheck every copy immediately before starting destructive work. All
-	// volume locks remain held through the delete loop, so no index mutation
-	// can invalidate these results between validation and removal.
-	for _, v := range lockedVolumes {
-		if !onlyGarbage {
-			continue
-		}
-		retained, err := v.hasRetainedDeletions(retainCutoff)
-		if err != nil {
-			return fmt.Errorf("DeleteVolume %d cannot establish recovery retention state for volume on disk %d: %w", i, v.diskId, err)
-		}
-		if retained {
-			return fmt.Errorf("DeleteVolume %d: %w", i, ErrVolumeHasRetainedDeletions)
 		}
 	}
 

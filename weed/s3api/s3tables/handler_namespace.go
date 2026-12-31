@@ -157,6 +157,7 @@ func (h *S3TablesHandler) handleCreateNamespace(w http.ResponseWriter, r *http.R
 	if !CheckPermissionWithContext("CreateNamespace", principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
@@ -359,7 +360,7 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
+			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
 		bucketTags, err = tagsFromEntry(bucket)
@@ -381,6 +382,7 @@ func (h *S3TablesHandler) handleGetNamespace(w http.ResponseWriter, r *http.Requ
 	if !CheckPermissionWithContext("GetNamespace", principal, metadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
@@ -451,7 +453,7 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 
 		bucket, err := h.lookupEntry(r.Context(), client, bucketPath)
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
+			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
 		bucketTags, err = tagsFromEntry(bucket)
@@ -473,6 +475,7 @@ func (h *S3TablesHandler) handleUpdateNamespace(w http.ResponseWriter, r *http.R
 	if !CheckPermissionWithContext("UpdateNamespace", principal, metadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,
@@ -643,6 +646,7 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 	if !CheckPermissionWithContext("ListNamespaces", principal, bucketMetadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		TableBucketTags:  bucketTags,
@@ -658,11 +662,22 @@ func (h *S3TablesHandler) handleListNamespaces(w http.ResponseWriter, r *http.Re
 
 	var namespaces []NamespaceSummary
 
+	// Stores refuse some bytes in a listing prefix, such as NUL, so only a
+	// prefix of namespace-name characters narrows the filer listing. The loop
+	// below matches any prefix itself.
+	filerPrefix := req.Prefix
+	if strings.ContainsFunc(filerPrefix, func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.')
+	}) {
+		filerPrefix = ""
+	}
+
 	lastFileName := req.ContinuationToken
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		for len(namespaces) < maxNamespaces {
 			resp, err := client.ListEntries(r.Context(), &filer_pb.ListEntriesRequest{
 				Directory:          bucketPath,
+				Prefix:             filerPrefix,
 				Limit:              uint32(maxNamespaces * 2),
 				StartFromFileName:  lastFileName,
 				InclusiveStartFrom: lastFileName == "" || lastFileName == req.ContinuationToken,
@@ -815,7 +830,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("failed to fetch bucket policy: %v", err)
+			return fmt.Errorf("failed to fetch bucket policy: %w", err)
 		}
 		bucketPolicy = policyFromEntry(bucket)
 		bucketTags, err = tagsFromEntry(bucket)
@@ -837,6 +852,7 @@ func (h *S3TablesHandler) handleDeleteNamespace(w http.ResponseWriter, r *http.R
 	if !CheckPermissionWithContext("DeleteNamespace", principal, metadata.OwnerAccountID, bucketPolicy, bucketARN, &PolicyContext{
 		TrustedIssuers:   h.trustedIssuers(r),
 		Subject:          callerSubject(r),
+		CallerArns:       callerArns(r),
 		IsLocalAccountID: h.localAccountIDs,
 		TableBucketName:  bucketName,
 		Namespace:        namespaceName,

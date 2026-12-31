@@ -209,6 +209,14 @@ type ProviderConfig struct {
 	// mounted NVMe/TCP profile gate passes.
 	WALMultiBlockRecords bool
 
+	// SpaceBack: the guest can give back the space of deleted files. A chunk
+	// volume then takes a discard as zeros written to whole chunks, and zeros
+	// take no room on the local disk. Off by default. Other volumes ignore it.
+	// A hole that the local disk refuses, also for want of room, is a failed
+	// write: with a guard (HostHold) no process of this host opens the volume
+	// again before a reboot, although it served and closed without an error.
+	SpaceBack bool
+
 	// WALRecoveryTestDisableFlusher stops walstore's background checkpoint
 	// flusher before test writes are issued. It exists only for recovery gates
 	// that need synced-but-uncheckpointed WAL records to survive a process
@@ -230,6 +238,8 @@ type ProviderConfig struct {
 	// ChunkHolder names this node in HEAD; blockvolume sets
 	// <server-id>/<replica-id>. Zero: the replica ID (tests).
 	ChunkHolder string
+	// ChunkEndpoint is the addresses this holder serves; its opening write (claim, restart) publishes them in a named record.
+	ChunkEndpoint layout.Endpoint
 	// HostVolumeLock makes the provider hold an exclusive, nonblocking lock
 	// on HostVolumeLockDir/<volume id>.lock from before the volume's store
 	// opens until Close: one host runs at most one live process per volume
@@ -238,10 +248,21 @@ type ProviderConfig struct {
 	// entry in deploy/systemd creates it for the unit's user. blockvolume
 	// sets this.
 	HostVolumeLock bool
+	// CheckRoot, if set, runs under that lock and before any file of the
+	// volume is opened or created. Its error refuses the open.
+	CheckRoot func() error
 	// VolumeLockDirTestOnly replaces HostVolumeLockDir for tests and test
 	// harnesses (blockvolume --volume-lock-dir-test-only); the one-process-
 	// per-host guarantee then holds only among processes sharing it.
 	VolumeLockDirTestOnly string
+	// HostHold is the volume's hold on this host if the process took it before
+	// the provider: used as it is, never taken a second time.
+	HostHold *HostHold
+	// OnDiskFault is told once of the first fault that stops a local store, before
+	// anybody else learns of it (storage.WALStoreOptions.OnFault), but not of one
+	// while a new copy is made (newCopy). With it a failed sync of another local
+	// file of the copy is such a fault too.
+	OnDiskFault func(error)
 	// Zero uses immediate HEAD confirmation for the supported single-filer
 	// topology. Nonzero cooling is reserved for explicit topology experiments.
 	ChunkHeadCoolingWindow time.Duration
@@ -253,8 +274,22 @@ type ProviderConfig struct {
 	ChunkHydrationQueueDepth int
 	// ChunkCaptureInterval: an automatic cut is due once this long has
 	// passed since the volume's last successful cut (of any kind). Zero
-	// disables the timer.
+	// disables the timer. A named (born) volume's timer defaults to
+	// NamedCutTimerDefault unless the interval is set (non-zero, or
+	// ChunkCaptureIntervalSet): see cutTimerFor.
 	ChunkCaptureInterval time.Duration
+	// ChunkCaptureIntervalSet: ChunkCaptureInterval was given explicitly
+	// (the flag), so it holds for every volume, 0 included (off).
+	ChunkCaptureIntervalSet bool
+	// ChunkUnsavedLimit: the longest that writes may stay unsaved before the
+	// status rings; the timer follows from it (cutTimerFor). Zero: not given.
+	// At least MinUnsavedLimit, and never with ChunkCaptureInterval.
+	ChunkUnsavedLimit time.Duration
+	// ChunkCutDistanceBytes: an automatic cut (reason "level") is due once
+	// this many bytes were written after the barrier of the last committed cut
+	// (the log distance HeadLSN - RemoteLSN, in blocks). Zero (the default)
+	// disables it. A guest write never waits for a cut.
+	ChunkCutDistanceBytes int64
 	// ChunkCutTimeout is the inactivity window between completed payload
 	// uploads, not a total cut deadline; zero uses five minutes.
 	ChunkCutTimeout time.Duration
@@ -264,6 +299,10 @@ type ProviderConfig struct {
 	// ChunkMaintenanceTimeout is the no-progress window, not a total pass bound.
 	ChunkMaintenanceTimeout time.Duration
 	ChunkMaintenance        func(context.Context, string) error
+	// ChunkRequireStoreSync: the volume's store client refuses an upload
+	// whose rule does not fsync (a named volume's); status reports it as
+	// ChunkStatus.StoreSync.
+	ChunkRequireStoreSync bool
 	// ChunkSnapshotPeriod schedules a named snapshot of each attached
 	// healthy volume on its stable per-volume grid after HEAD's latest snapshot
 	// (zero disables it; no history means due now). ChunkScheduledSnapshot
@@ -309,17 +348,29 @@ type ProviderConfig struct {
 	// ChunkBudget optionally admits cuts and accounts COW bytes through the host limiter.
 	ChunkBudget        storage.Budget
 	ChunkCOWSpillLimit int64
+	// ChunkCOWSpillLimitSet: ChunkCOWSpillLimit was given explicitly (the
+	// flag), so it holds for every volume; otherwise a named (born) volume
+	// has no spill ceiling (cowSpillFor).
+	ChunkCOWSpillLimitSet bool
 	// ChunkStagger spreads automatic cuts by the stable volume-ID phase.
 	ChunkStagger bool
 }
 
 // DurableProvider is the production frontend.Provider implementation.
 type DurableProvider struct {
-	cfg  ProviderConfig
-	view frontend.ProjectionView
+	cfg    ProviderConfig
+	view   frontend.ProjectionView
+	record *recordView // the record-bound line (Block 1.2), behind view
 
-	mu             sync.Mutex
-	volumes        map[string]*volHandle  // keyed by volumeID
+	mu      sync.Mutex
+	volumes map[string]*volHandle // keyed by volumeID
+	// sendHold is each volume's 'not before' for its automatic cuts: set
+	// by any loop's failed attempt that sent objects, read by the cut loop
+	// and the snapshot schedule alike (process memory only).
+	sendHold map[string]sendHold
+	// sendLock serializes a volume's automatic attempts (the cut loop's and
+	// the snapshot schedule's) from the hold's check to its update.
+	sendLock       map[string]*sync.Mutex
 	opening        map[string]*sync.Mutex // keyed by volumeID; serializes open/create
 	closed         bool
 	startupUpdates chan struct{} // wake only; the generation-bound result stays on the handle
@@ -362,13 +413,16 @@ type DurableProvider struct {
 }
 
 type volHandle struct {
+	// born: the volume's record carries a birth (born by the create); set
+	// at the layer's attach, read by cutTimerFor.
+	born    bool
 	storage storage.LogicalStorage
 	backend *StorageBackend
 	path    string
 	impl    ImplName // the resolved implementation, never ImplAuto
 
 	// hostLock is the volume's host lock (HostVolumeLock), held while open.
-	hostLock *os.File
+	hostLock *HostHold
 	// startupCure is the operator's cure of a stale-root startup end.
 	startupCure string
 
@@ -377,17 +431,24 @@ type volHandle struct {
 	startupIdentityRefused bool
 	// startupNewerVersion: startupEnded's refusal was a HEAD written by a
 	// newer version (layout.ErrHeadNewerVersion). endChunkStartup writes it.
-	startupNewerVersion bool
+	startupNewerVersion   bool
+	startupOpeningStopped bool // the ended startup stopped on this process's opening write
+	startupNamedRefused   bool // the ended startup met a named volume's final opening refusal
 
 	// ImplWALStoreChunk. fresh: the local volume is new and starts from
 	// the remote HEAD. It mirrors the durable fresh marker beside the
 	// volume file, written before the file is created and removed only
 	// after the first attach succeeded, so an interrupted initialization
 	// is still fresh after a restart.
-	fresh bool
+	fresh  bool
+	openAt *layout.At // OpenAt's exact Detached version: no master; nil otherwise
+	// restore: RecoverAt's restore: what the operator was shown of a
+	// Live record and typed back; openAt then holds its id and generation.
+	restore *layout.Restore
 	// createdThisStart: this process start created the store (in memory,
 	// never persisted); RULE-FRESH-KNOWN-ZERO needs it with fresh.
 	createdThisStart bool
+	making           *newCopy   // of OnDiskFault; nil without it and for a copy that was there
 	attachMu         sync.Mutex // serializes recovery and attach of this volume
 	// recoverGen numbers this volume's RecoverVolume calls (written under
 	// attachMu and p.mu). waitGen is the generation of the live authority
@@ -429,6 +490,8 @@ type volHandle struct {
 	// buffered token: kicks coalesce); nil when the loop is off.
 	maintKick   chan struct{}
 	maintenance *maintenanceSlot
+	unbindHead  func() <-chan struct{} // releases this process's binding to the record (Block 1.2 rule 1); closes when its settlement has ended
+	bindingLost func() error           // that binding's own loss (nil: none bound); read, never looked up
 }
 
 // VolumeStatus is a read-only diagnostic snapshot of one durable volume
@@ -457,6 +520,8 @@ type VolumeStatus struct {
 	WriteProfile          WriteProfileStatus                   // write-path counters since start
 	DataSync              *storage.DataSyncStatus              `json:",omitempty"` // data-file sync state, where the store has one
 	CheckpointPersistence *storage.CheckpointPersistenceStatus `json:",omitempty"` // checkpoint persistence state, where the store has one
+	// LocalWrites is whether the store can write its local files.
+	LocalWrites *storage.LocalWriteStatus `json:",omitempty"`
 	// Chunk is the chunk layer's state and cut counters; walstore-chunk
 	// volumes only.
 	Chunk *ChunkStatus
@@ -482,6 +547,17 @@ type ChunkStatus struct {
 	HostBudget        any                       `json:",omitempty"` // the host background-cut budget state, with --host-limit-dir
 	ScheduledSnapshot *ScheduledSnapshotStatus  `json:",omitempty"` // the scheduled-snapshot state; absent when the schedule is off or its loop has not started
 	CutSchedule       *CutScheduleStatus        `json:",omitempty"` // the automatic-cut timer's state; absent when the timer is off or its loop has not started
+	CutTimerNs        int64                     // the effective cut timer T (0: off); set once attached
+	CutTimerSource    string                    `json:",omitempty"` // where T came from: flag, named-default or default; set once attached
+	SpillCeiling      int64                     // the cut side file's configured ceiling in bytes; -1: none (the free-space probe alone); 0: the storage default (1 GiB); set once attached
+	SpillCeilingFrom  string                    `json:",omitempty"` // where the ceiling came from: flag, named-default or default; set once attached
+	// StoreSync is a named volume's store sync POLICY: "fsync-required"
+	// from the start (its uploads refuse a rule that does not fsync), or
+	// "fsync-required-REFUSED" from a cut refused for it until a cut commits
+	// an upload. Absent for a legacy volume. Not a proof of bytes on disk.
+	StoreSync string `json:"storeSync,omitempty"`
+	// Unsaved: how long writes have been unsaved; absent until attached.
+	Unsaved *UnsavedStatus `json:"unsaved,omitempty"`
 }
 
 // CutScheduleStatus is the automatic-cut timer's view of host slot waits.
@@ -523,6 +599,17 @@ func NewDurableProvider(cfg ProviderConfig, view frontend.ProjectionView) (*Dura
 	if cfg.ChunkCaptureInterval < 0 || cfg.ChunkCutTimeout < 0 || cfg.ChunkMaintenanceInterval < 0 || cfg.ChunkMaintenanceTimeout < 0 {
 		return nil, fmt.Errorf("durable: chunk schedule durations must not be negative")
 	}
+	if cfg.ChunkUnsavedLimit != 0 {
+		if cfg.ChunkUnsavedLimit < MinUnsavedLimit {
+			return nil, fmt.Errorf("durable: the unsaved limit must be at least %s", MinUnsavedLimit)
+		}
+		if cfg.ChunkCaptureIntervalSet || cfg.ChunkCaptureInterval != 0 {
+			return nil, errors.New("durable: the unsaved limit and the capture interval exclude each other")
+		}
+	}
+	if cfg.ChunkCutDistanceBytes < 0 {
+		return nil, fmt.Errorf("durable: chunk cut distance must not be negative")
+	}
 	if cfg.ChunkMaintenanceInterval > 0 && cfg.ChunkMaintenance == nil {
 		return nil, fmt.Errorf("durable: chunk maintenance interval requires its callback")
 	}
@@ -550,9 +637,11 @@ func NewDurableProvider(cfg ProviderConfig, view frontend.ProjectionView) (*Dura
 		return nil, fmt.Errorf("durable: mkdir %s: %w", cfg.StorageRoot, err)
 	}
 	closeCtx, closeCancel := context.WithCancel(context.Background())
+	view, record := newRecordView(view)
 	return &DurableProvider{
 		cfg:            cfg,
 		view:           view,
+		record:         record,
 		volumes:        map[string]*volHandle{},
 		opening:        map[string]*sync.Mutex{},
 		closeCtx:       closeCtx,
@@ -655,7 +744,13 @@ func (p *DurableProvider) ensureHandle(volumeID string) (*volHandle, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := p.openOrCreate(volumeID)
+	if p.cfg.CheckRoot != nil {
+		if err := p.cfg.CheckRoot(); err != nil {
+			closeHostLock(hostLock)
+			return nil, err
+		}
+	}
+	h, err := p.openOrCreate(volumeID, hostLock)
 	if err != nil {
 		closeHostLock(hostLock)
 		return nil, err
@@ -726,11 +821,24 @@ func makeVolumeLockDir(dir string) error {
 // lockVolumeOnHost takes the volume's host lock (nil without
 // HostVolumeLock). A second live process for the volume on this host gets
 // storage.ErrWALStoreLocked.
-func (p *DurableProvider) lockVolumeOnHost(volumeID string) (*os.File, error) {
+func (p *DurableProvider) lockVolumeOnHost(volumeID string) (*HostHold, error) {
+	if h := p.cfg.HostHold; h != nil {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.given = true
+		return h, nil
+	}
 	if !p.cfg.HostVolumeLock {
 		return nil, nil
 	}
-	dir := p.cfg.VolumeLockDirTestOnly
+	lock, err := lockVolume(p.cfg.VolumeLockDirTestOnly, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	return &HostHold{lock: lock}, nil
+}
+
+func lockVolume(dir, volumeID string) (*os.File, error) {
 	if volumeID == "" || volumeID == "." || volumeID == ".." || strings.ContainsAny(volumeID, "/\\") {
 		return nil, fmt.Errorf("durable: volume id %q is not a plain path element", volumeID)
 	}
@@ -751,11 +859,7 @@ func (p *DurableProvider) lockVolumeOnHost(volumeID string) (*os.File, error) {
 	return f, nil
 }
 
-func closeHostLock(f *os.File) {
-	if f != nil {
-		_ = f.Close()
-	}
-}
+func closeHostLock(h *HostHold) { h.release() }
 
 // EnsureStorage opens (or creates) the on-disk LogicalStorage for
 // volumeID WITHOUT waiting for the projection to flip Healthy. This
@@ -871,6 +975,7 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 		snapshots   *snapshotSlot
 		cutWait     *cutWaitSlot
 		maintenance *maintenanceSlot
+		born        bool
 	}
 	p.mu.Lock()
 	handles := make(map[string]*volHandle, len(p.volumes))
@@ -878,7 +983,7 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 	for volumeID, h := range p.volumes {
 		handles[volumeID] = h
 		if p.cfg.Impl == ImplWALStoreChunk {
-			cv := chunkView{head: h.layoutHead, layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait}
+			cv := chunkView{head: h.layoutHead, layer: h.chunk, awaiting: h.waitGen != 0, snapshots: h.snapshots, cutWait: h.cutWait, born: h.born}
 			if h.chunkStop != nil {
 				cv.maintenance = h.maintenance
 			}
@@ -903,6 +1008,17 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 			if cv.layer != nil {
 				cs.Attached, cs.Fenced, cs.RemoteLSN, cs.Stats = true, cv.layer.Fenced(), cv.layer.RemoteLSN(), cv.layer.Stats()
 				cs.CurrentCut = cs.Stats.CurrentCut
+				timer, source := p.cutTimerFor(cv.born)
+				cs.CutTimerNs, cs.CutTimerSource = int64(timer), source
+				cs.Unsaved = unsavedStatus(cv.layer, p.unsavedLimit(timer), cs.Stats.LastCutFailure)
+				if store, ok := h.storage.(*storage.WALStore); ok && cs.Unsaved != nil {
+					cs.Unsaved.Copy, _, _ = store.LayoutIdentity()
+				}
+				ceiling, unlimited, from := p.cowSpillFor(cv.born)
+				if unlimited {
+					ceiling = -1
+				}
+				cs.SpillCeiling, cs.SpillCeilingFrom = ceiling, from
 			}
 			if budget, ok := p.cfg.ChunkBudget.(interface{ Snapshot() any }); ok {
 				cs.HostBudget = budget.Snapshot()
@@ -918,6 +1034,12 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 			if cv.maintenance != nil {
 				m := cv.maintenance.status()
 				cs.Maintenance = &m
+			}
+			if cv.born && p.cfg.ChunkRequireStoreSync {
+				cs.StoreSync = "fsync-required"
+				if cs.Stats.StoreSyncRefused {
+					cs.StoreSync = "fsync-required-REFUSED"
+				}
 			}
 			st.Chunk = cs
 		}
@@ -949,8 +1071,9 @@ func (p *DurableProvider) waitHealthy(ctx context.Context, volumeID string) erro
 }
 
 // openOrCreate opens the on-disk file (verifying ImplKind) or
-// creates it if missing (using the configured selector).
-func (p *DurableProvider) openOrCreate(volumeID string) (*volHandle, error) {
+// creates it if missing (using the configured selector). Up to
+// hold.storeOpening it only stats and reads.
+func (p *DurableProvider) openOrCreate(volumeID string, hold *HostHold) (*volHandle, error) {
 	path := p.volumePath(volumeID)
 	exists, err := fileExists(path)
 	if err != nil {
@@ -980,6 +1103,7 @@ func (p *DurableProvider) openOrCreate(volumeID string) (*volHandle, error) {
 		if err != nil {
 			return nil, err
 		}
+		hold.storeOpening()
 		h, err := p.openExisting(volumeID, path, impl)
 		if err == nil && !p.cfg.ExpectStoreID.IsZero() {
 			if got := storage.StoreIDOf(h.storage); got != p.cfg.ExpectStoreID {
@@ -1014,6 +1138,7 @@ func (p *DurableProvider) openOrCreate(volumeID string) (*volHandle, error) {
 	if impl == ImplAuto {
 		impl = ImplWALStore
 	}
+	hold.storeOpening()
 	h, err := p.createFresh(volumeID, path, impl)
 	if err == nil && p.cfg.Impl == ImplWALStoreChunk {
 		h.fresh, h.createdThisStart = true, true
@@ -1095,7 +1220,7 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, false)
 		} else {
-			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress})
+			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress, SpaceBack: p.spaceBack(impl), OnFault: p.cfg.OnDiskFault, RecordSyncStops: p.cfg.OnDiskFault != nil})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: OpenWALStore %s: %w", path, err)
@@ -1136,14 +1261,20 @@ func (p *DurableProvider) createFresh(volumeID, path string, impl ImplName) (*vo
 			volumeID)
 	}
 	var s storage.LogicalStorage
+	var making *newCopy
 	switch impl {
 	case ImplWALStore, ImplWALStoreChunk:
 		var ws *storage.WALStore
 		var err error
+		onFault := p.cfg.OnDiskFault
+		if onFault != nil {
+			making = &newCopy{tell: onFault}
+			onFault = making.fault
+		}
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, true)
 		} else {
-			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks, RecoveryProgress: p.cfg.RecoveryProgress})
+			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks, RecoveryProgress: p.cfg.RecoveryProgress, SpaceBack: p.spaceBack(impl), OnFault: onFault, RecordSyncStops: p.cfg.OnDiskFault != nil})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: CreateWALStore %s: %w", path, err)
@@ -1175,7 +1306,15 @@ func (p *DurableProvider) createFresh(volumeID, path string, impl ImplName) (*vo
 	default:
 		return nil, fmt.Errorf("durable: unknown impl %q", impl)
 	}
-	return p.wrap(volumeID, path, impl, s)
+	h, err := p.wrap(volumeID, path, impl, s)
+	if err == nil {
+		h.making = making
+	}
+	return h, err
+}
+
+func (p *DurableProvider) spaceBack(impl ImplName) bool {
+	return p.cfg.SpaceBack && impl == ImplWALStoreChunk
 }
 
 // wrap builds a StorageBackend around an opened LogicalStorage
@@ -1191,6 +1330,9 @@ func (p *DurableProvider) wrap(volumeID, path string, impl ImplName, s storage.L
 	}
 	b := NewStorageBackend(s, p.view, id)
 	b.walHold = p.cfg.WALHold
+	if ws, ok := s.(*storage.WALStore); ok && p.spaceBack(impl) {
+		b.discardUnit = uint32(ws.ChunkBlocks()) * uint32(ws.BlockSize())
+	}
 	return &volHandle{storage: s, backend: b, path: path, impl: impl}, nil
 }
 
@@ -1291,10 +1433,38 @@ func (p *DurableProvider) Close() error {
 	for _, h := range handles {
 		p.stopChunkLoop(h)
 		_ = h.backend.Close()
-		if err := h.storage.Close(); err != nil && firstErr == nil {
+		p.mu.Lock()
+		var settled <-chan struct{}
+		if h.unbindHead != nil {
+			settled = h.unbindHead() // sends nothing more; returns within its bound
+			h.unbindHead = nil
+		}
+		p.mu.Unlock()
+		err := h.storage.Close()
+		if err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("durable: close storage: %w", err)
 		}
-		closeHostLock(h.hostLock) // after the store closes
+		// Without room for its last checkpoint the store is closed clean too: the log has it all.
+		if s, ok := h.storage.(interface{ WriteFailed() bool }); ok && !s.WriteFailed() && (err == nil || storage.OnlyNoSpace(err)) {
+			h.hostLock.storeClosed()
+		}
+		if h.chunkDetach { // also if its outcome is not known: nothing goes on here
+			h.hostLock.OnCleanEnd(nil)
+		}
+		// The host lock excludes another process of this copy: it is
+		// released after the store closes AND after the binding's
+		// settlement has ended, later than close returns if need be.
+		select {
+		case <-settled:
+			closeHostLock(h.hostLock)
+		default:
+			if settled == nil {
+				closeHostLock(h.hostLock)
+				break
+			}
+			log.Printf("level=WARN durable: host lock kept until the released binding's settlement ends")
+			go func(lock *HostHold) { <-settled; closeHostLock(lock) }(h.hostLock)
+		}
 	}
 	return firstErr
 }

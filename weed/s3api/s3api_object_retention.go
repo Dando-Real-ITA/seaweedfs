@@ -260,7 +260,7 @@ func (s3a *S3ApiServer) getObjectEntryForUpdate(bucket, object, versionId string
 			return nil, "", false, fmt.Errorf("failed to get version %s for object %s/%s: %w", versionId, bucket, object, missAs(err, ErrVersionNotFound))
 		}
 		if isDeleteMarkerEntry(entry) {
-			return nil, "", false, fmt.Errorf("version %s of object %s/%s is a delete marker: %w", versionId, bucket, object, ErrVersionNotFound)
+			return nil, "", false, fmt.Errorf("version %s of object %s/%s is a delete marker: %w: %w", versionId, bucket, object, ErrVersionNotFound, ErrDeleteMarker)
 		}
 		if versionId != "null" {
 			entryPath = object + ".versions/" + s3a.getVersionFileName(versionId)
@@ -308,7 +308,7 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 		return nil, err
 	}
 	if isDeleteMarkerEntry(entry) {
-		return nil, fmt.Errorf("object %s/%s is a delete marker: %w", bucket, object, ErrObjectNotFound)
+		return nil, fmt.Errorf("object %s/%s: %w: %w", bucket, object, ErrObjectNotFound, ErrDeleteMarker)
 	}
 
 	if entry.Extended == nil {
@@ -378,7 +378,7 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 func applyObjectRetention(entry *filer_pb.Entry, retention *ObjectRetention, bypassGovernance bool) error {
 	// Check if object is already under retention
 	if entry.Extended != nil {
-		if existingMode, exists := entry.Extended[s3_constants.ExtObjectLockModeKey]; exists {
+		if existingMode, exists := entry.Extended[s3_constants.ExtObjectLockModeKey]; exists && !retentionExpired(entry) {
 			// Check if attempting to change retention mode
 			if retention.Mode != "" && string(existingMode) != retention.Mode {
 				// Attempting to change retention mode
@@ -436,6 +436,13 @@ func applyObjectRetention(entry *filer_pb.Entry, retention *ObjectRetention, byp
 	return nil
 }
 
+// retentionExpired reports whether the entry's retain-until date has passed: the
+// retention protects the object no more, so any other one may replace it.
+func retentionExpired(entry *filer_pb.Entry) bool {
+	timestamp, err := strconv.ParseInt(string(entry.Extended[s3_constants.ExtRetentionUntilDateKey]), 10, 64)
+	return err == nil && !time.Unix(timestamp, 0).After(time.Now())
+}
+
 // objectUpdateMiss reports an object gone before its in-place update as
 // ErrObjectNotFound, as a miss at the read before it is.
 func objectUpdateMiss(err error, bucket, object string) error {
@@ -456,7 +463,7 @@ func (s3a *S3ApiServer) getObjectLegalHold(bucket, object, versionId string) (*O
 		return nil, err
 	}
 	if isDeleteMarkerEntry(entry) {
-		return nil, fmt.Errorf("object %s/%s is a delete marker: %w", bucket, object, ErrObjectNotFound)
+		return nil, fmt.Errorf("object %s/%s: %w: %w", bucket, object, ErrObjectNotFound, ErrDeleteMarker)
 	}
 
 	if entry.Extended == nil {
@@ -653,6 +660,12 @@ func (s3a *S3ApiServer) enforceObjectLockProtections(request *http.Request, buck
 	return s3a.enforceObjectLockOnEntry(entry, bucket, object, versionId, governanceBypassAllowed)
 }
 
+// isObjectLocked tells a lock from a check that failed: read or transport errors
+// say nothing about a lock.
+func isObjectLocked(err error) bool {
+	return errors.Is(err, ErrComplianceModeActive) || errors.Is(err, ErrGovernanceModeActive) || errors.Is(err, ErrObjectUnderLegalHold)
+}
+
 // enforceObjectLockOnEntry reports whether a lock recorded on an entry stops the
 // operation. Callers holding the entry already -- one reached without a version id
 // of its own, or the one a write is about to replace -- use it directly, so that
@@ -675,7 +688,7 @@ func (s3a *S3ApiServer) enforceObjectLockOnEntry(entry *filer_pb.Entry, bucket, 
 		// Continue with retention check even if legal hold parsing fails
 	}
 
-	// If object is under legal hold, it cannot be deleted or modified (including delete marker creation)
+	// If object is under legal hold, it cannot be deleted or modified
 	if legalHoldActive {
 		return ErrObjectUnderLegalHold
 	}

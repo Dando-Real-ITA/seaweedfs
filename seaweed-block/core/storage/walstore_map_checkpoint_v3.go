@@ -58,7 +58,19 @@ func (s *WALStore) recordMapReplayV3(lba, lsn uint64) {
 	}
 }
 
-func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (prepared *preparedMapPublicationV3, err error) {
+func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (*preparedMapPublicationV3, error) {
+	return s.prepareMapCheckpointV3(cp, false)
+}
+
+// mapFormatV1MaxBytes is the largest volume with a chunk layer whose map is
+// checkpointed in its first format: each such checkpoint writes the whole
+// root. A store without a chunk layer never leaves that format and is
+// checkpointed in it at every size.
+const mapFormatV1MaxBytes = 256 << 30
+
+// prepareMapCheckpointV3 prepares the map's checkpoint at cp; seed says that
+// it is a seed's.
+func (s *WALStore) prepareMapCheckpointV3(cp uint64, seed bool) (prepared *preparedMapPublicationV3, err error) {
 	phases := MapCheckpointPhases{}
 	captureStart := time.Now()
 	defer func() {
@@ -86,9 +98,13 @@ func (s *WALStore) prepareOwnedMapCheckpointV3(cp uint64) (prepared *preparedMap
 		return nil, mapCoverageRefusal("map_binding_changed")
 	}
 	// The legacy flat-root cost is bounded by its released geometry. The
-	// initial all-Unknown creation root remains valid; later large-store map
-	// publications require the modeled first-attach coverage upgrade.
-	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > 256<<30 {
+	// initial all-Unknown creation root remains valid, and so does the one that
+	// a seed writes of the same empty map (proven on the entries captured below,
+	// under the same locks); every other large-store map publication requires
+	// the modeled first-attach coverage upgrade. The store of a volume with a
+	// chunk layer has a layout identity from its creation on. One without has
+	// no attach to wait for: refused here, its log would never drain.
+	if prior.formatID() == mapFormatIDV1 && s.sb.VolumeSize > mapFormatV1MaxBytes && v.pub.cur.LayoutSet && !(seed && s.provenEmptyLocked(&v.pub.cur)) {
 		v.pub.descMu.Unlock()
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: volume above 256 GiB requires the first-attach coverage upgrade before a map checkpoint", ErrChunkCoverageUnavailable)
@@ -175,13 +191,13 @@ func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) e
 }
 
 // publishCheckpointV3 is the one v3 checkpoint publication (plan row 9: the
-// flusher's checkpoint and SeedChunkFrontier both use it). The optional
-// metadata and chunk callbacks settle first, then the owned-map candidate
-// is persisted outside every lock, then the sole slot publisher runs under
-// the leader role (syncMu), refusing a candidate from another recovery
-// lifetime or one above the acknowledged W. seed raises the acknowledged W
-// to cp in the same leader section (the inherited remote frontier). The
-// caller has made the extent durable. Nothing is published on any error.
+// flusher's checkpoint, SeedChunkFrontier and retireInstalledBaseV3 use it).
+// The optional metadata and chunk callbacks settle first, then the owned-map
+// candidate is persisted outside every lock, then the sole slot publisher runs
+// under the leader role (syncMu), refusing a candidate from another recovery
+// lifetime or one above the acknowledged W. seed raises the acknowledged W to
+// cp in the same leader section (a frontier below which no entry is needed).
+// The caller has made the extent durable. Nothing is published on any error.
 func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64) (descriptorV3, error) {
 	v := s.v3
 	endHooks := s.ckpt.enter(ckptHooks)
@@ -198,7 +214,7 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		}
 	}
 	endHooks(0)
-	prepared, err := s.prepareOwnedMapCheckpointV3(cp)
+	prepared, err := s.prepareMapCheckpointV3(cp, seed)
 	if err != nil {
 		return descriptorV3{}, err
 	}
@@ -219,7 +235,7 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 	// (HoldCheckpointBelow takes this leader role) is rechecked here: the
 	// candidate is not published, and the next cycle prepares one under the
 	// hold. A seed is a chunk layer's inherited frontier (single-replica, no
-	// hold).
+	// hold), or the image of an earlier rebuild (retireInstalledBaseV3).
 	if hold := s.ckptHoldBelow.Load(); !seed && hold > 0 && cp >= hold {
 		prepared.abandonV3()
 		return descriptorV3{}, nil

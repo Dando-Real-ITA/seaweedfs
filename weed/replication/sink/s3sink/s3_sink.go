@@ -1,12 +1,15 @@
 package S3Sink
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
-	"mime"
+	"maps"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -19,15 +22,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"golang.org/x/net/http/httpguts"
 )
 
-// maxMetadataSize is the S3 limit on user metadata, counted over keys and values.
-const maxMetadataSize = 2 * 1024
+const uploadPartSize = 8 * 1024 * 1024
 
 type S3Sink struct {
 	conn                          s3iface.S3API
@@ -39,7 +41,6 @@ type S3Sink struct {
 	s3ForcePathStyle              bool
 	uploaderConcurrency           int
 	uploaderMaxUploadParts        int
-	uploaderPartSizeMb            int
 	region                        string
 	bucket                        string
 	dir                           string
@@ -72,7 +73,6 @@ func (s3sink *S3Sink) Initialize(configuration util.Configuration, prefix string
 	configuration.SetDefault(prefix+"directory", "/")
 	configuration.SetDefault(prefix+"keep_part_size", true)
 	configuration.SetDefault(prefix+"uploader_max_upload_parts", 1000)
-	configuration.SetDefault(prefix+"uploader_part_size_mb", 8)
 	configuration.SetDefault(prefix+"uploader_concurrency", 8)
 	configuration.SetDefault(prefix+"s3_disable_content_md5_validation", true)
 	configuration.SetDefault(prefix+"s3_force_path_style", true)
@@ -86,7 +86,6 @@ func (s3sink *S3Sink) Initialize(configuration util.Configuration, prefix string
 	s3sink.s3DisableContentMD5Validation = configuration.GetBool(prefix + "s3_disable_content_md5_validation")
 	s3sink.s3ForcePathStyle = configuration.GetBool(prefix + "s3_force_path_style")
 	s3sink.uploaderMaxUploadParts = configuration.GetInt(prefix + "uploader_max_upload_parts")
-	s3sink.uploaderPartSizeMb = configuration.GetInt(prefix + "uploader_part_size")
 	s3sink.uploaderConcurrency = configuration.GetInt(prefix + "uploader_concurrency")
 
 	glog.V(0).Infof("sink.s3.region: %v", s3sink.region)
@@ -105,7 +104,6 @@ func (s3sink *S3Sink) Initialize(configuration util.Configuration, prefix string
 	} else {
 		glog.V(0).Infof("sink.s3.uploader_max_upload_parts: %v", s3sink.uploaderMaxUploadParts)
 	}
-	glog.V(0).Infof("sink.s3.uploader_part_size_mb: %v", s3sink.uploaderPartSizeMb)
 	glog.V(0).Infof("sink.s3.uploader_concurrency: %v", s3sink.uploaderConcurrency)
 
 	return s3sink.initialize(
@@ -164,10 +162,29 @@ func (s3sink *S3Sink) DeleteEntry(key string, isDirectory, deleteIncludeChunks b
 
 }
 
-func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
-	key = cleanKey(key)
+// DeleteEntryVersion deletes the object the removed entry held.
+func (s3sink *S3Sink) DeleteEntryVersion(key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks bool, signatures []int32) error {
+	if key = objectKey(key, oldEntry); key == "" {
+		return nil
+	}
+	return s3sink.DeleteEntry(key, false, deleteIncludeChunks, signatures)
+}
 
-	if entry.IsDirectory {
+// objectKey is the key of the object an entry holds. A folder holds "dir/" (a
+// folder object), "dir" (an object with other keys under it), or nothing, for
+// which the key is empty.
+func objectKey(key string, entry *filer_pb.Entry) string {
+	switch {
+	case !entry.IsDirectory, entry.IsPrefixObject():
+		return key
+	case entry.GetAttributes().GetMime() != "":
+		return key + "/"
+	}
+	return ""
+}
+
+func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
+	if key = objectKey(cleanKey(key), entry); key == "" {
 		return nil
 	}
 	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
@@ -186,21 +203,21 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 
 	// Create an uploader with the session and custom options
 	uploader := s3manager.NewUploaderWithClient(s3sink.conn, func(u *s3manager.Uploader) {
-		u.PartSize = int64(s3sink.uploaderPartSizeMb * 1024 * 1024)
+		u.PartSize = uploadPartSize
 		u.Concurrency = s3sink.uploaderConcurrency
 		u.MaxUploadParts = s3sink.uploaderMaxUploadParts
 	})
 
-	if s3sink.keepPartSize {
-		switch chunkCount := len(entry.Chunks); {
-		case chunkCount > 1:
-			if firstChunkSize := int64(entry.Chunks[0].Size); firstChunkSize > s3manager.MinUploadPartSize {
-				uploader.PartSize = firstChunkSize
-			}
-		default:
-			uploader.PartSize = 0
+	if s3sink.keepPartSize && (len(entry.Chunks) > 1 || filer.HasChunkManifest(entry.Chunks)) {
+		// the reader decides whether the source can be read, not this sizing read
+		if firstChunk, err := s3sink.firstDataChunk(entry.Chunks[0]); err != nil {
+			glog.Warningf("[%s] %s: size parts from the first chunk: %v", s3sink.bucket, key, err)
+		} else if firstChunkSize := int64(firstChunk.Size); firstChunkSize >= s3manager.MinUploadPartSize {
+			uploader.PartSize = firstChunkSize
 		}
 	}
+	// the SDK fits a seekable body to the part limit itself, not a decrypted one
+	uploader.PartSize = fitPartSize(uploader.PartSize, int64(filer.FileSize(entry)), uploader.MaxUploadParts)
 
 	// process tagging
 	tags := buildTaggingString(entry.Extended)
@@ -211,17 +228,26 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 		Key:    aws.String(key),
 		Body:   decryptedReader,
 	}
+	if s3sink.acl != "" {
+		uploadInput.ACL = aws.String(s3sink.acl)
+	}
 	if tags != "" {
 		uploadInput.Tagging = aws.String(tags)
 	}
-	metadata := toMetadata(entry.Extended)
+	headers := remote_storage.StoredObjectHeaders(entry)
+	uploadInput.ContentEncoding = headers.ContentEncoding
+	uploadInput.CacheControl = headers.CacheControl
+	uploadInput.Expires = headers.Expires
+	uploadInput.ContentLanguage = headers.ContentLanguage
+	uploadInput.ContentDisposition = headers.ContentDisposition
+	metadata := remote_storage.ToMetadata(entry.Extended)
 	if _, found := metadata["mtime"]; !found {
 		metadata["mtime"] = aws.String(strconv.FormatInt(entry.Attributes.Mtime, 10))
 	}
-	if size := metadataSize(metadata); size <= maxMetadataSize {
+	if size := remote_storage.MetadataSize(metadata); size <= remote_storage.MaxMetadataSize {
 		uploadInput.Metadata = metadata
 	} else {
-		glog.Warningf("[%s] %s: %d bytes of user metadata exceed the S3 limit of %d, uploading without it", s3sink.bucket, key, size, maxMetadataSize)
+		glog.Warningf("[%s] %s: %d bytes of user metadata exceed the S3 limit of %d, uploading without it", s3sink.bucket, key, size, remote_storage.MaxMetadataSize)
 	}
 	if entry.Attributes.Mime != "" {
 		uploadInput.ContentType = aws.String(entry.Attributes.Mime)
@@ -240,9 +266,59 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 
 }
 
+func fitPartSize(partSize, size int64, maxParts int) int64 {
+	if maxParts <= 0 || maxParts > s3manager.MaxUploadParts {
+		maxParts = s3manager.MaxUploadParts
+	}
+	if size/partSize >= int64(maxParts) {
+		return size/int64(maxParts) + 1
+	}
+	return partSize
+}
+
+// firstDataChunk descends into chunk manifests: a manifest's size is the span
+// of all the chunks it lists, not the size of one.
+func (s3sink *S3Sink) firstDataChunk(chunk *filer_pb.FileChunk) (*filer_pb.FileChunk, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for chunk.IsChunkManifest {
+		chunks, err := filer.ResolveOneChunkManifest(ctx, s3sink.filerSource.LookupFileId, chunk, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(chunks) == 0 {
+			return nil, fmt.Errorf("empty chunk manifest %s", chunk.GetFileIdString())
+		}
+		chunk = chunks[0]
+	}
+	return chunk, nil
+}
+
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {
 	key = cleanKey(key)
-	return true, s3sink.CreateEntry(key, newEntry, signatures)
+	// a mount saves a folder's times while files under it change
+	if !newEntry.IsDirectory || !sameObject(oldEntry, newEntry) {
+		if err := s3sink.CreateEntry(key, newEntry, signatures); err != nil {
+			return true, err
+		}
+	}
+	// a folder can lose its object and stay a folder
+	if old := objectKey(key, oldEntry); old != "" && old != objectKey(key, newEntry) {
+		return true, s3sink.DeleteEntry(old, false, deleteIncludeChunks, signatures)
+	}
+	return true, nil
+}
+
+// sameObject reports whether two entries hold the same object: the same data,
+// remote object, content type, digest and extended attributes, whatever their times.
+func sameObject(a, b *filer_pb.Entry) bool {
+	if (a.RemoteEntry == nil) != (b.RemoteEntry == nil) || a.RemoteEntry != nil && !filer.SameRemoteObject(a.RemoteEntry, b.RemoteEntry) {
+		return false
+	}
+	return filer.IsSameData(a, b) &&
+		a.GetAttributes().GetMime() == b.GetAttributes().GetMime() &&
+		bytes.Equal(a.GetAttributes().GetMd5(), b.GetAttributes().GetMd5()) &&
+		maps.EqualFunc(a.Extended, b.Extended, bytes.Equal)
 }
 
 func cleanKey(key string) string {
@@ -265,38 +341,4 @@ func buildTaggingString(extended map[string][]byte) string {
 		}
 	}
 	return tagValues.Encode()
-}
-
-// toMetadata maps the X-Amz-Meta- attributes, matched case-insensitively for
-// entries written before the S3 gateway canonicalized them, to S3 user metadata.
-// Of keys that differ only in case the lowest wins, so X-Amz-Meta-Foo beats the
-// legacy x-amz-meta-foo. Values that are not printable ASCII are RFC 2047
-// encoded, which S3 decodes.
-func toMetadata(extended map[string][]byte) map[string]*string {
-	prefix := s3_constants.AmzUserMetaPrefix
-	metadata := make(map[string]*string)
-	sourceKeys := make(map[string]string)
-	for k, v := range extended {
-		if len(k) <= len(prefix) || !strings.EqualFold(k[:len(prefix)], prefix) {
-			continue
-		}
-		if !httpguts.ValidHeaderFieldName(k) {
-			glog.Warningf("skip metadata %q: not a valid header name", k)
-			continue
-		}
-		name := strings.ToLower(k[len(prefix):])
-		if seen, found := sourceKeys[name]; found && seen < k {
-			continue
-		}
-		sourceKeys[name] = k
-		metadata[name] = aws.String(mime.QEncoding.Encode("utf-8", string(v)))
-	}
-	return metadata
-}
-
-func metadataSize(metadata map[string]*string) (size int) {
-	for k, v := range metadata {
-		size += len(k) + len(*v)
-	}
-	return size
 }

@@ -23,6 +23,16 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 | `Healthy` | bool | the replica may serve I/O at this epoch |
 | `FormatLevel` | uint32 | FormatLevel is the cluster format level the master's assignment carries (0 when absent: an older master, or none yet): an attach may raise a store to the v1.1 format only at level 1. |
 | `Version` | string | Version is the build revision plus modified flag, matching master product_revision. Unknown provenance does not prove that two builds are equal. |
+| `covered` | bool | Covered: every write answered before is in the store. |
+| `unprotectedSince` | time (RFC 3339) | UnprotectedSince: the store holds everything up to here. Null: unknown. |
+| `unprotectedBytes` | uint64 | UnprotectedBytes were written after that point; a block written twice counts twice. |
+| `unsaved` | object | Unsaved: how long writes have been unsaved, the limit and the alarm. (omitted when empty) |
+| `unsaved.state` | string | State: saved, within or over the limit, or not_known: the volume was opened with unsaved writes and their age is not known. |
+| `unsaved.seconds` | int64 | Seconds since that moment; with not_known since the volume was opened, and then the writes can be older. |
+| `unsaved.limitSeconds` | int64 | LimitSeconds: the limit; 0: none (the timer is off), and no alarm. |
+| `unsaved.alarm` | bool | Alarm: over, or not_known for longer than the limit. |
+| `unsaved.reason` | string | Reason, with the alarm: the last failed save since the last good one. (omitted when empty) |
+| `unsaved.copy` | string | Copy: the id of the local copy that this is about. (omitted when empty) |
 | `Memory` | object | Memory is the process's memory use at the time of the request. |
 | `Memory.HeapAllocBytes` | uint64 | Go heap bytes in live objects (runtime.MemStats.HeapAlloc) |
 | `Memory.HeapInuseBytes` | uint64 | Go heap bytes in in-use spans (HeapInuse) |
@@ -233,8 +243,8 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].WriteProfile.WriteCommitLockWaitOps` | uint64 | writes that waited for the commit lock |
 | `Volumes[].WriteProfile.WriteCommitLockWaitNanos` | uint64 | their total wait |
 | `Volumes[].WriteProfile.WALAppendWriteAtCalls` | uint64 | file WriteAt calls made by WAL appends |
-| `Volumes[].WriteProfile.WALAppendWriteAtBytes` | uint64 | their bytes |
-| `Volumes[].WriteProfile.WALAppendWriteAtMaxBytes` | uint64 | the largest of them |
+| `Volumes[].WriteProfile.WALAppendWriteAtBytes` | uint64 | their bytes, without the zeros that fill the last page of a record |
+| `Volumes[].WriteProfile.WALAppendWriteAtMaxBytes` | uint64 | the largest of them, also without those zeros |
 | `Volumes[].WriteProfile.WALAppendWrapCount` | uint64 | times the WAL append wrapped to the start of the log |
 | `Volumes[].WriteProfile.WALAppendPaddingBytes` | uint64 | padding bytes written at those wraps |
 | `Volumes[].WriteProfile.DirtyMapUpdateOps` | uint64 | dirty-map updates after writes |
@@ -265,6 +275,10 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes{}` | uint64 | bytes each writing step wrote (map_write: the owned map file; slot_write: the store file's descriptor slots) (omitted when empty) |
 | `Volumes[].CheckpointPersistence.FenceZeroed` | uint64 | WAL fence bytes written as zeros in this open, counted per 1 MiB slice after its data sync |
 | `Volumes[].CheckpointPersistence.FenceSkips` | uint64 | recovery fences skipped: the same range was fenced in this open with no WAL write since |
+| `Volumes[].LocalWrites` | object | LocalWrites is whether the store can write its local files. (omitted when empty) |
+| `Volumes[].LocalWrites.State` | string | ok (no failed flush since the last one that wrote its blocks; not a measure of free space), disk_full (tried again, clears when a flush has written its blocks), retrying (another cause, tried again) or failed (for good in this open: writes and flushes are refused) |
+| `Volumes[].LocalWrites.Since` | time (RFC 3339) | disk_full and retrying: when the first flush of this run of failures failed |
+| `Volumes[].LocalWrites.Cause` | string | the error; empty when ok (omitted when empty) |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
 | `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
 | `Volumes[].Chunk.CurrentCut.attempt_started_at` | time (RFC 3339) | start of the whole attempt, unchanged across phase visits |
@@ -315,7 +329,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.CutsFailed` | uint64 | every other cut failure |
 | `Volumes[].Chunk.Stats.CutsRefused{}` | uint64 | refusals by reason: admission, fenced, detached |
 | `Volumes[].Chunk.Stats.CutsYielded` | uint64 | attempts that gave their host slot to a waiting cut at a staging batch boundary |
-| `Volumes[].Chunk.Stats.CutsAborted{}` | uint64 | saver_capacity, cow_capacity, no_room_to_cut, free_space_unreadable, budget_revoked, upload |
+| `Volumes[].Chunk.Stats.CutsAborted{}` | uint64 | saver_capacity, cow_capacity, no_room_to_cut, free_space_unreadable, local_room, budget_revoked, upload |
 | `Volumes[].Chunk.Stats.CASConflicts` | uint64 | HEAD CAS precondition failures |
 | `Volumes[].Chunk.Stats.CASUnknown` | uint64 | HEAD CAS results still unresolved after the re-read |
 | `Volumes[].Chunk.Stats.PendingUnresolved` | bool | an unresolved HEAD proposal is held now |
@@ -350,6 +364,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.LastCut.COWSavedChunks` | int | (group of `COWWALReadAttempts`) Local validated WAL attempts and local copy duration, including savers. |
 | `Volumes[].Chunk.Stats.LastCut.COWSaveNs` | int64 | (group of `COWWALReadAttempts`) Local validated WAL attempts and local copy duration, including savers. |
 | `Volumes[].Chunk.Stats.LastCut.COWWaitNs` | int64 | (group of `COWWALReadAttempts`) Local validated WAL attempts and local copy duration, including savers. |
+| `Volumes[].Chunk.Stats.LastCut.COWWaitMaxNs` | int64 | COWWaitMaxNs is the longest single guest hold of this cut's copy window: one same-chunk wait, one saver-slot wait, or one local read and save (COWWaitNs and COWSaveNs are the sums of those segments). |
 | `Volumes[].Chunk.Stats.LastCut.BarrierPauseNs` | int64 | BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
 | `Volumes[].Chunk.Stats.LastCut.LockWaitNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
 | `Volumes[].Chunk.Stats.LastCut.DrainNs` | int64 | (group of `BarrierPauseNs`) BarrierPauseNs is the guest pause: from the capture barrier's Lock request to the start of its Unlock (BarrierReleaseNs below is the rest). LockWaitNs is its first part, the wait for writers already holding the capture barrier shared. |
@@ -387,17 +402,28 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.UpgradePass.Total` | uint64 | chunks the pass walks |
 | `Volumes[].Chunk.Stats.UpgradePass.Superseded` | uint64 | Superseded counts chunks written during their own compare (in this process): not hashed, not counted as compared; each is dirty and the next cut takes it as any written chunk. |
 | `Volumes[].Chunk.Stats.UpgradePass.Outcome` | string | why a failed pass stopped; while the pass has not ended a cut, snapshot, backup or sealing detach is refused with code in_progress (omitted when empty) |
-| `Volumes[].Chunk.Stats.FormatLevelBehindVolume` | bool | FormatLevelBehindVolume: attached at format level 0 to a store and HEAD already on v1.1 (format_level_behind_volume): served as v1.1. |
+| `Volumes[].Chunk.Stats.FormatLevelBehindVolume` | bool | FormatLevelBehindVolume: attached at format level 0 to a store and HEAD already on v1.1 (format_level_behind_volume): served as v1.1. Always true for a named volume, whose level nobody assigns. |
 | `Volumes[].Chunk.Stats.FormatV11` | bool | FormatV11: the layer runs the v1.1 store format (decided at attach from its format level and the store): what a gate asserts it measured. |
 | `Volumes[].Chunk.Stats.BarrierOverBound` | uint64 | BarrierOverBound counts cuts whose barrier copied more than the bound after the staging rounds. |
 | `Volumes[].Chunk.Stats.AbsentChunks` | int | AbsentChunks is the number of HEAD-named chunks still absent with a block not local (what HydrateAll would still fetch); 0 = fully local. |
-| `Volumes[].Chunk.Stats.COWSpillCap` | int64 | COWSpillCap is the last cut's side-file cap in bytes, read once per cut; COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). |
-| `Volumes[].Chunk.Stats.COWSpillCapReason` | string | (group of `COWSpillCap`) COWSpillCap is the last cut's side-file cap in bytes, read once per cut; COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). (omitted when empty) |
+| `Volumes[].Chunk.Stats.COWSpillCap` | int64 | COWSpillCap is the last cut's side-file cap in bytes, read once per cut (-1: none, a named volume, where the check at each growth alone decides room); COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). |
+| `Volumes[].Chunk.Stats.COWSpillCapReason` | string | (group of `COWSpillCap`) COWSpillCap is the last cut's side-file cap in bytes, read once per cut (-1: none, a named volume, where the check at each growth alone decides room); COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). (omitted when empty) |
 | `Volumes[].Chunk.Stats.LastCutFailure` | object | LastCutFailure is the last failed cut since the last successful one, whatever requested it; nil after a success. Refusals (admission, fenced, detached, reconciling) are not failures and leave it alone. (omitted when empty) |
 | `Volumes[].Chunk.Stats.LastCutFailure.Code` | string | remote_full (the chunk store has no space; retry after adding capacity, even if the progress window also expired), cut_stalled (no progress without a full-store cause), remote_unavailable, a CutsAborted reason, or cut_failed |
 | `Volumes[].Chunk.Stats.LastCutFailure.Cause` | string | the failure's text, at most 1024 bytes |
 | `Volumes[].Chunk.Stats.LastCutFailure.Ns` | int64 | when it failed (wall clock, Unix ns) |
 | `Volumes[].Chunk.Stats.LastCutFailure.Repeats` | uint64 | failures with this code in a row, this one included |
+| `Volumes[].Chunk.Stats.StoreSyncRefused` | bool | StoreSyncRefused: a cut failed because an upload was refused for the store's rule not fsyncing (store_not_synced), and no cut has committed an upload since. Its own state: another failure does not clear it and a no-op cut does not either. (omitted when empty) |
+| `Volumes[].Chunk.Stats.UnprotectedBytes` | uint64 | UnprotectedBytes is the log distance (HeadLSN - RemoteLSN) in bytes: what was written after the barrier of the last committed cut, where its content was fixed. Status only: the scheduler does not read it. |
+| `Volumes[].Chunk.Stats.UnprotectedSinceNs` | int64 | UnprotectedSinceNs is the last moment known at which nothing was unprotected (wall clock, Unix ns): the BARRIER time of the last committed cut, also of one whose lost reply was settled later, or a later look that found nothing to cut. An aborted cut does not move it. 0 = unknown: neither since the start; unprotected data may exist. |
+| `Volumes[].Chunk.Stats.CutsStarted{}` | uint64 | CutsStarted counts cuts that started, by reason: level, periodic, pause, snapshot, command. |
+| `Volumes[].Chunk.Stats.CutsAbortedByClass{}` | uint64 | CutsAbortedByClass counts aborted cuts by class: save_budget, saver_slot, budget_revoked, other. CutsFailed is never summed with it. |
+| `Volumes[].Chunk.Stats.AbortedUploadedBytes` | uint64 | AbortedUploadedBytes is the logical payload uploaded by aborted cuts; AbortedSavedBytes the bytes their copy windows saved. |
+| `Volumes[].Chunk.Stats.AbortedSavedBytes` | uint64 | (group of `AbortedUploadedBytes`) AbortedUploadedBytes is the logical payload uploaded by aborted cuts; AbortedSavedBytes the bytes their copy windows saved. |
+| `Volumes[].Chunk.Stats.UploadedBytesTotal` | uint64 | UploadedBytesTotal is the logical payload uploaded by every attempt since start; WrittenBytesTotal the bytes written since attach ((HeadLSN now - HeadLSN at attach) x block bytes). UploadedPerWritten is their ratio, uploaded bytes / written bytes: zero before any write. |
+| `Volumes[].Chunk.Stats.WrittenBytesTotal` | uint64 | (group of `UploadedBytesTotal`) UploadedBytesTotal is the logical payload uploaded by every attempt since start; WrittenBytesTotal the bytes written since attach ((HeadLSN now - HeadLSN at attach) x block bytes). UploadedPerWritten is their ratio, uploaded bytes / written bytes: zero before any write. |
+| `Volumes[].Chunk.Stats.UploadedPerWritten` | float64 | (group of `UploadedBytesTotal`) UploadedBytesTotal is the logical payload uploaded by every attempt since start; WrittenBytesTotal the bytes written since attach ((HeadLSN now - HeadLSN at attach) x block bytes). UploadedPerWritten is their ratio, uploaded bytes / written bytes: zero before any write. |
+| `Volumes[].Chunk.Stats.PutsIssued` | uint64 | PutsIssued counts the object PUT calls the cuts issued since start, and the objects the remote created of its own (ChunkObjectSends: segments, roots), each counted before its call: a retry and a call whose reply was lost count. Its growth over an attempt is that attempt's send evidence. |
 | `Volumes[].Chunk.HostBudget` | interface | the host background-cut budget state, with --host-limit-dir (omitted when empty) |
 | `Volumes[].Chunk.ScheduledSnapshot` | object | the scheduled-snapshot state; absent when the schedule is off or its loop has not started (omitted when empty) |
 | `Volumes[].Chunk.ScheduledSnapshot.periodNs` | int64 | PeriodNs is the schedule period; zero means off. |
@@ -416,6 +442,18 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.CutSchedule.TicketsSkipped` | uint64 | earlier tickets the waiting cut passed by the skip rule (omitted when empty) |
 | `Volumes[].Chunk.CutSchedule.TicketDropReason` | string | why the last ticket was given up before admission, when it was a refusal that waiting cannot fix (omitted when empty) |
 | `Volumes[].Chunk.CutSchedule.CutYields` | uint64 | automatic cut attempts that yielded their host slot to a waiting cut (not failures) (omitted when empty) |
+| `Volumes[].Chunk.CutTimerNs` | int64 | the effective cut timer T (0: off); set once attached |
+| `Volumes[].Chunk.CutTimerSource` | string | where T came from: flag, named-default or default; set once attached (omitted when empty) |
+| `Volumes[].Chunk.SpillCeiling` | int64 | the cut side file's configured ceiling in bytes; -1: none (the free-space probe alone); 0: the storage default (1 GiB); set once attached |
+| `Volumes[].Chunk.SpillCeilingFrom` | string | where the ceiling came from: flag, named-default or default; set once attached (omitted when empty) |
+| `Volumes[].Chunk.storeSync` | string | StoreSync is a named volume's store sync POLICY: "fsync-required" from the start (its uploads refuse a rule that does not fsync), or "fsync-required-REFUSED" from a cut refused for it until a cut commits an upload. Absent for a legacy volume. Not a proof of bytes on disk. (omitted when empty) |
+| `Volumes[].Chunk.unsaved` | object | Unsaved: how long writes have been unsaved; absent until attached. (omitted when empty) |
+| `Volumes[].Chunk.unsaved.state` | string | State: saved, within or over the limit, or not_known: the volume was opened with unsaved writes and their age is not known. |
+| `Volumes[].Chunk.unsaved.seconds` | int64 | Seconds since that moment; with not_known since the volume was opened, and then the writes can be older. |
+| `Volumes[].Chunk.unsaved.limitSeconds` | int64 | LimitSeconds: the limit; 0: none (the timer is off), and no alarm. |
+| `Volumes[].Chunk.unsaved.alarm` | bool | Alarm: over, or not_known for longer than the limit. |
+| `Volumes[].Chunk.unsaved.reason` | string | Reason, with the alarm: the last failed save since the last good one. (omitted when empty) |
+| `Volumes[].Chunk.unsaved.copy` | string | Copy: the id of the local copy that this is about. (omitted when empty) |
 | `Volumes[].Warnings[]` | string | Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 | `Volumes[].HolesSuspected` | uint64 | (group of `Warnings`) Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 
@@ -482,6 +520,8 @@ NVMe/TCP frontend counters. Go type `volume.NVMeStatus`.
 | `stats.sessions_accepted` | uint64 | TCP sessions accepted |
 | `stats.admin_connects` | uint64 | admin-queue Connect commands |
 | `stats.io_connects` | uint64 | I/O-queue Connect commands |
+| `stats.logins_failed` | uint64 | connections that ended before their login was through |
+| `stats.logins_without_place` | uint64 | connections closed at once: too many were not logged in |
 | `stats.read_commands` | uint64 | Read commands received |
 | `stats.write_commands` | uint64 | Write commands received |
 | `stats.flush_commands` | uint64 | Flush commands received |
@@ -530,6 +570,7 @@ Ublk frontend counters. Go type `volume.UblkStatus`.
 | `stats.fua_writes` | uint64 | writes with forced unit access |
 | `stats.other_requests` | uint64 | requests of any other operation |
 | `stats.errors` | uint64 | requests completed with a negative result |
+| `note` | string | what the process says about serving on ublk (a named volume: any exit is an I/O error to the guest); absent when it says nothing (omitted when empty) |
 
 ### `GET /status/frontend-capabilities`
 

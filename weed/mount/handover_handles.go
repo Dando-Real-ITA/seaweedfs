@@ -5,6 +5,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -26,10 +27,13 @@ import (
 //	                            any RPC, a manifest chunk is resolved lazily (chunkViewStale).
 //	baseEntry                   crosses: the filer state last acknowledged, merges judge events by it.
 //	entryVersionTsNs/Signature  crosses: events at or below it must not roll the entry back.
-//	savedDir, savedName         crosses: the path of a handle whose inode was forgotten.
+//	renamedTsNs                 crosses: events from before the rename can still come.
+//	savedPath                   crosses: the path of a handle whose inode was forgotten.
 //	isDeleted, deleteEpoch,     cross: they change what a later flush, rename or unlink does.
 //	isRenamed, nameTaken,
-//	linkRefresh
+//	linkRefresh, linkedAt
+//	truncatedBy, createFlags,   dropped: only an unpublished create goes by them, which does not cross.
+//	createdIn
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
 //	                            current base; empty of failed-flush folds, sent chunks and sent
@@ -43,24 +47,43 @@ import (
 //	                            the chunk list its uploads built, exists only in the handle.
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
 //	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
+//	appendKept                  dropped: it names the record of a dirty handle, which does not cross.
 //	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
 //	                            sender) reads as set: not known, the ordinary flush.
+//	interruptedCopy             dropped: it only speaks for the handle's unpublished content, and a dirty
+//	                            handle does not cross. A clean one takes on such a copy from its event.
 //	pendingAttrs                empty: only an unlinked file's handle crosses dirty, and it never flushes.
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
 //	                            rebuilt: read state.
+//	former                      dropped: read state of a few seconds, the content of the file before
+//	                            a peer made it shorter.
+//	kernelSize                  dropped: not known until the next attribute reply.
+//	kernelSizeSince             dropped with it.
+//	kernelSizeReply             dropped with it.
+//	formerEnd                   dropped: a notify on its way.
+//	writeAfterTsNs              rebuilt from the entry's chunks, which hold those of the handle's
+//	                            writes: dirtyPages is empty.
 //	writebackContentError       rebuilt: bound to the per-inode flag in wfs.writebackContentErrors,
 //	                            which crosses on its own (set flags only).
-//	wfs, entryLock, remoteInstallMu, pageWrites, mirrorFile
-//	                            rebuilt: process-local; pageWrites only compares against itself.
+//	wfs, entryLock, remoteInstallMu, pageWrites, givenUp, attrChanges, mirrorFile
+//	                            rebuilt: process-local; the counters only compare against themselves.
+//	openedToWrite               rebuilt: as if opened now, when a flush does not follow a rename.
+//	opensToWrite                dropped: counts requests under way.
+//	dirSaved                    dropped: the export is refused while a directory's times are still to
+//	                            be saved, so a flush after it has nothing to wait for.
+//	takenOver                   rebuilt: set on import.
+//	leftOutTsNs                 dropped: a handle with data left to upload does not cross.
+//	growth                      dropped: growth not published yet keeps the handle dirty, and a dirty
+//	                            handle does not cross.
 
 // handoverBlocker returns why fh cannot cross, or "". The caller holds fh's
 // lock.
 func (fh *FileHandle) handoverBlocker() string {
 	name := fh.FullPath()
 	switch {
-	case fh.counter <= 0 || fh.asyncFlushPending:
+	case fh.counter <= 0 || fh.asyncFlushPending.Load():
 		return fmt.Sprintf("%s: close flush still deferred", name)
 	case fh.dlmLock != nil:
 		return fmt.Sprintf("%s: holds a distributed lock", name)
@@ -76,7 +99,7 @@ func (fh *FileHandle) handoverBlocker() string {
 		// Never published again; its dirty flags cross as they are.
 	case fh.unpublishedCreate():
 		return fmt.Sprintf("%s: unpublished create", name)
-	case fh.dirtyMetadata || fh.dirtyContent || fh.pendingAppend:
+	case fh.dirtyMetadata.Load() || fh.dirtyContent || fh.pendingAppend:
 		return fmt.Sprintf("%s: unflushed changes", name)
 	}
 	if m := fh.sinceBase.Load(); m != nil && m.base == fh.baseEntry.Load() {
@@ -141,6 +164,11 @@ func (wfs *WFS) lockHandlesForHandover() (handles []*FileHandle, release func(),
 		if why := fh.handoverBlocker(); why != "" {
 			blockers.add("%s", why)
 		}
+		// The note that leads a late rename to it does not cross; a deleted
+		// file needs it no more.
+		if _, status := wfs.inodeToPath.GetPath(fh.inode); status != fuse.OK && !fh.isDeleted && wfs.fhMap.IsRenamedTo(fh) {
+			blockers.add("%s: a late rename left it without a name here", fh.FullPath())
+		}
 	}
 	return handles, release, blockers
 }
@@ -157,25 +185,31 @@ func compareU64(a, b uint64) int {
 
 func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) error {
 	for _, fh := range handles {
+		var savedDir, savedName string
+		if saved := fh.lastKnownPath(); saved != "" {
+			savedDir, savedName = saved.DirAndName()
+		}
 		rec := &hpb.FileHandle{
 			Fh:                  uint64(fh.fh),
 			Inode:               fh.inode,
 			Counter:             fh.counter,
 			VersionTsNs:         fh.entryVersionTsNs.Load(),
 			VersionSignature:    fh.entryVersionSignature.Load(),
-			SavedDir:            fh.savedDir,
-			SavedName:           fh.savedName,
+			SavedDir:            savedDir,
+			SavedName:           savedName,
 			IsDeleted:           fh.isDeleted,
 			DeleteEpoch:         fh.deleteEpoch,
 			IsRenamed:           fh.isRenamed.Load(),
 			NameTaken:           fh.nameTaken,
 			LinkRefresh:         fh.linkRefresh,
+			LinkedAt:            string(fh.linkedAt),
 			ContentType:         fh.contentType,
-			DirtyMetadata:       fh.dirtyMetadata,
+			DirtyMetadata:       fh.dirtyMetadata.Load(),
 			DirtyContent:        fh.dirtyContent,
 			PendingAppend:       fh.pendingAppend,
 			PendingAppendOffset: fh.pendingAppendOffset,
 			AppendsOnly:         !fh.nonAppendWrite,
+			RenamedTsNs:         fh.renamedTsNs.Load(),
 		}
 		for id, appendMode := range fh.fhs {
 			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
@@ -206,6 +240,8 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 // fallback for a handle the process has never seen, not a faithful resume).
 // lastListedName is how far the store listing reached, ahead of what the
 // kernel has consumed, so it only makes sense together with the entries.
+// That the directory has left its path here is not copied: the next listing
+// at that path finds it again.
 func (wfs *WFS) captureDirHandles() (records []*hpb.DirHandle, blockers handoverBlockers) {
 	wfs.dhMap.Lock()
 	defer wfs.dhMap.Unlock()
@@ -220,6 +256,7 @@ func (wfs *WFS) captureDirHandles() (records []*hpb.DirHandle, blockers handover
 			IsFinished:        dh.isFinished,
 			LastListedName:    dh.lastListedName,
 			SnapshotTsNs:      dh.snapshotTsNs,
+			Inode:             dh.inode.Load(),
 		}
 		for _, entry := range dh.entryStream {
 			dir, _ := entry.FullPath.DirAndName()
@@ -240,6 +277,7 @@ func restoreDirHandles(records []*hpb.DirHandle) map[DirectoryHandleId]*Director
 			lastListedName:    rec.LastListedName,
 			snapshotTsNs:      rec.SnapshotTsNs,
 		}
+		dh.inode.Store(rec.Inode)
 		for _, se := range rec.Entries {
 			dh.entryStream = append(dh.entryStream, filer.FromPbEntry(se.Dir, se.Entry))
 		}
@@ -324,22 +362,31 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh := newFileHandle(wfs, FileHandleId(rec.Fh), rec.Inode, nil)
 	fh.counter = rec.Counter
 	fh.fhs = make(map[FileHandleId]bool, len(rec.Opens))
+	fh.takenOver = make(map[FileHandleId]bool, len(rec.Opens))
 	for _, o := range rec.Opens {
 		fh.fhs[FileHandleId(o.Fh)] = o.Append
+		fh.takenOver[FileHandleId(o.Fh)] = true
 	}
-	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
+	if rec.SavedName != "" {
+		saved := util.FullPath(rec.SavedDir).Child(rec.SavedName)
+		fh.savedPath.Store(&saved)
+	}
 	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch
 	fh.isRenamed.Store(rec.IsRenamed)
+	fh.openedToWrite.Store(time.Now().UnixNano())
 	fh.nameTaken = rec.NameTaken
 	fh.linkRefresh = rec.LinkRefresh
+	fh.linkedAt = util.FullPath(rec.LinkedAt)
 	fh.contentType = rec.ContentType
-	fh.dirtyMetadata, fh.dirtyContent = rec.DirtyMetadata, rec.DirtyContent
+	fh.dirtyMetadata.Store(rec.DirtyMetadata)
+	fh.dirtyContent = rec.DirtyContent
 	fh.pendingAppend, fh.pendingAppendOffset = rec.PendingAppend, rec.PendingAppendOffset
 	// Only a positive word keeps the append path: a record without it does
 	// not say which writes were appends.
 	fh.nonAppendWrite = !rec.AppendsOnly
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
+	fh.renamedTsNs.Store(rec.RenamedTsNs)
 	if wfs.option.WritebackCache {
 		wfs.inodeToPath.RLock()
 		state, found := wfs.writebackContentErrors.Load(rec.Inode)
@@ -372,6 +419,7 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 // resolution.
 func (fh *FileHandle) restoreEntry(entry *filer_pb.Entry) {
 	filer_pb.AfterEntryDeserialization(entry.Chunks)
+	fh.writeAfterTsNs.Store(filer.LatestModifiedTsNs(entry.Chunks))
 	fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
 	plain := make([]*filer_pb.FileChunk, 0, len(entry.Chunks))
 	for _, c := range entry.Chunks {

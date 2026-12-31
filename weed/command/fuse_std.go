@@ -305,6 +305,12 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("readRetryTime: %s", err))
 			}
+		case "retryTimeLimit":
+			if parsed, err := time.ParseDuration(parameter.value); err == nil {
+				mountRetryTimeLimit = &parsed
+			} else {
+				panic(fmt.Errorf("retryTimeLimit: %s", err))
+			}
 		case "fusermount.path":
 			fusermountPath = parameter.value
 		case "config_dir":
@@ -317,6 +323,13 @@ func runFuse(cmd *Command, args []string) bool {
 				mountOptions.writebackCache = &parsed
 			} else {
 				fmt.Fprintf(os.Stderr, "failed to parse 'writebackCache' value %q: %v\n", parameter.value, err)
+				return false
+			}
+		case "appendDirectIO":
+			if parsed, err := strconv.ParseBool(parameter.value); err == nil {
+				mountOptions.appendDirectIO = &parsed
+			} else {
+				fmt.Fprintf(os.Stderr, "failed to parse 'appendDirectIO' value %q: %v\n", parameter.value, err)
 				return false
 			}
 		case "concurrentWriteMerge":

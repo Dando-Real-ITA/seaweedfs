@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -39,7 +40,12 @@ type lostCreateFiler struct {
 	// stallFirstLookup stalls one lookup, as a filer that answers again
 	// after a pause.
 	stallFirstLookup atomic.Bool
-	afterLost        func(s *lostCreateFiler)
+	// refuseLookups is how many lookups fail at once, as while a filer or the
+	// load balancer in front of it restarts.
+	refuseLookups atomic.Int32
+	afterLost     func(s *lostCreateFiler)
+	// afterLookup runs after a lookup is answered.
+	afterLookup func(s *lostCreateFiler)
 	// afterAnswered runs before a stored create is answered.
 	afterAnswered func(s *lostCreateFiler)
 	creates       atomic.Int32
@@ -77,7 +83,14 @@ func (s *lostCreateFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return s.contentFlushConditionFiler.LookupDirectoryEntry(ctx, r)
+	if s.refuseLookups.Add(-1) >= 0 {
+		return nil, status.Error(codes.Unavailable, "connection refused")
+	}
+	resp, err := s.contentFlushConditionFiler.LookupDirectoryEntry(ctx, r)
+	if err == nil && s.afterLookup != nil {
+		s.afterLookup(s)
+	}
+	return resp, err
 }
 
 // newLostCreateFiler serves store, which other fake filers may share as the
@@ -112,7 +125,7 @@ func lostCreateChunk(key uint64) *filer_pb.FileChunk {
 // newLostCreate opens an unpublished create of /file on a mount whose root is
 // listed, with the local placeholder Create leaves (no content yet), and
 // gives the handle the chunks or inline content it is about to publish.
-func newLostCreate(t *testing.T, fake *lostCreateFiler, chunks []*filer_pb.FileChunk, content []byte) (*WFS, *FileHandle) {
+func newLostCreate(t *testing.T, fake filer_pb.SeaweedFilerServer, chunks []*filer_pb.FileChunk, content []byte) (*WFS, *FileHandle) {
 	t.Helper()
 	wfs := newInvalidateTestWFS(t)
 	wfs.filerCallTimeout = 200 * time.Millisecond
@@ -157,7 +170,7 @@ func requirePublished(t *testing.T, wfs *WFS, fake *lostCreateFiler, fh *FileHan
 	if base := fh.baseEntry.Load(); base == nil || base.Attributes.FileSize != size {
 		t.Fatalf("handle base %v, want the published entry", base)
 	}
-	if fh.dirtyMetadata {
+	if fh.dirtyMetadata.Load() {
 		t.Fatal("the handle is still dirty")
 	}
 	local, _, err := wfs.metaCache.FindEntry(context.Background(), util.FullPath("/file"))
@@ -254,7 +267,7 @@ func TestCreateWhoseAnswerWasLostInAnEarlierFlushSucceeds(t *testing.T) {
 				})
 			}
 			size := fh.GetEntry().GetEntry().Attributes.FileSize
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 
 			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
 				t.Fatalf("second flush = %v, want OK: the first flush stored the create", code)
@@ -321,7 +334,7 @@ func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 						e.Chunks = chunks
 						e.Attributes.FileSize = filer.TotalSize(chunks)
 					})
-					fh.dirtyMetadata = true
+					fh.dirtyMetadata.Store(true)
 				}
 				if flush == tc.storedBy {
 					fake.lose.Store(1)
@@ -332,7 +345,7 @@ func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 				}
 			}
 			fake.stalled.Store(false)
-			fh.dirtyMetadata = true
+			fh.dirtyMetadata.Store(true)
 
 			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
 			if tc.refused {
@@ -521,7 +534,7 @@ func testCreateWhoseAnswerWasLostPastTheFoldCap(t *testing.T, moved bool) {
 		t.Fatal("the stored send is not among those kept without chunks")
 	}
 	fake.put(stored)
-	fh.dirtyMetadata = true
+	fh.dirtyMetadata.Store(true)
 
 	code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
 	if moved {
@@ -614,11 +627,31 @@ func TestCreateWhoseAnswerWasLostAsksEachFilerAgain(t *testing.T) {
 	requirePublished(t, wfs, filers[0], fh, chunks, filer.TotalSize(chunks))
 }
 
+// What lost the create's answer goes on for a moment and turns the lookups away
+// at once. They are spread over that time instead of being used up in it.
+func TestCreateWhoseAnswerWasLostOutlastsAShortOutage(t *testing.T) {
+	fake := newLostCreateFiler(nil)
+	fake.lose.Store(1)
+	fake.refuseLookups.Store(8)
+	chunks := []*filer_pb.FileChunk{lostCreateChunk(1)}
+	wfs, fh := newLostCreate(t, fake, chunks, nil)
+	wfs.filerCallTimeout = 2 * time.Second
+
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK", code)
+	}
+	if got := fake.lookups.Load(); got != 9 {
+		t.Fatalf("lookups = %d, want 8 turned away and the one that was answered", got)
+	}
+	requirePublished(t, wfs, fake, fh, chunks, filer.TotalSize(chunks))
+}
+
 // A create refused at its first send never reached the filer: the entry is
 // another's whatever it looks like, and nothing is looked up.
 func TestCreateRefusedWithoutALostAnswerLooksNothingUp(t *testing.T) {
 	fake := newLostCreateFiler(nil)
 	wfs, fh := newLostCreate(t, fake, nil, nil)
+	fh.createFlags = syscall.O_CREAT | syscall.O_EXCL // no other would do
 	// An empty file at the same path from the same second: it would pass for
 	// the handle's by its identity.
 	lookalike := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)

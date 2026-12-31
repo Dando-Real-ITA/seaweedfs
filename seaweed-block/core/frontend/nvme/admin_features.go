@@ -8,6 +8,7 @@ import "time"
 //   - Set Features  (opcode 0x09)
 //       FID 0x06  Volatile Write Cache   — always enabled; a disable is refused
 //       FID 0x07  Number of Queues       — grants NSQR/NCQR
+//       FID 0x0B  Async Event Configuration — the events a host wants notices of
 //       FID 0x0F  Keep Alive Timer       — store only (no timer)
 //       FID 0x16  Host Behavior Support -- negotiated ACRE only
 //   - Get Features  (opcode 0x0A)
@@ -35,6 +36,7 @@ const volatileWriteCacheEnabled uint32 = 1
 const (
 	featVolatileWriteCache uint8 = 0x06
 	featNumberOfQueues     uint8 = 0x07
+	featAsyncEventConfig   uint8 = 0x0B
 	featKeepAliveTimer     uint8 = 0x0F
 	featHostBehavior       uint8 = 0x16
 )
@@ -46,6 +48,17 @@ func namesController(nsid uint32) bool { return nsid == 0 || nsid == 0xFFFFFFFF 
 // isNamespace: the one namespace of this target.
 func (s *Session) isNamespace(nsid uint32) bool {
 	return s.handler != nil && nsid == s.handler.NSID()
+}
+
+// supportedAsyncEvents is what Async Event Configuration accepts: the SMART
+// critical warnings (bits 7:0; none is ever raised) and, with an ANA
+// provider, the ANA change notice.
+func (s *Session) supportedAsyncEvents() uint32 {
+	supported := smartCriticalWarnings
+	if s.handler != nil && s.handler.ANAProvider() != nil {
+		supported |= optionalAsyncEventANAChange
+	}
+	return supported
 }
 
 // handleSetFeatures services admin opcode 0x09.
@@ -96,6 +109,21 @@ func (s *Session) handleSetFeatures(req *Request) error {
 		}
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
+	case featAsyncEventConfig:
+		switch {
+		case s.isNamespace(cmd.NSID):
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotNamespaceSpecific, true)
+		case !namesController(cmd.NSID):
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
+		case cmd.D10&(1<<31) != 0:
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotSaveable, true)
+		case cmd.D11&^s.supportedAsyncEvents() != 0:
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
+		default:
+			s.ctrl.setAsyncEvents(cmd.D11)
+		}
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
 	case featNumberOfQueues:
 		// CDW11 low 16 = NSQR, high 16 = NCQR, both zero-based.
 		// Cap each at 7 (T2 defensive cap).
@@ -135,7 +163,7 @@ func (s *Session) handleGetFeatures(req *Request) error {
 	}
 	fid := uint8(cmd.D10 & 0xFF)
 	sel := uint8((cmd.D10 >> 8) & 0x07)
-	if fid == featVolatileWriteCache && sel == 2 {
+	if (fid == featVolatileWriteCache || fid == featAsyncEventConfig) && sel == 2 {
 		sel = 1 // it has no saved value: the default is returned (NVMe 1.3d §7.8)
 	}
 	if sel > 1 {
@@ -156,6 +184,17 @@ func (s *Session) handleGetFeatures(req *Request) error {
 			req.resp.DW0 = volatileWriteCacheEnabled // as Identify Controller advertises
 		} else {
 			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
+		}
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	case featAsyncEventConfig:
+		switch {
+		case !s.isNamespace(cmd.NSID) && !namesController(cmd.NSID):
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
+		case sel == 1:
+			req.resp.DW0 = s.supportedAsyncEvents() // all enabled by default
+		default:
+			req.resp.DW0 = s.supportedAsyncEvents() &^ s.ctrl.getDisabledAsyncEvents()
 		}
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
@@ -187,6 +226,7 @@ const (
 	asyncEventTypeNotice        uint8  = 0x02
 	asyncEventInfoANAChange     uint8  = 0x03
 	asyncEventPollInterval             = 50 * time.Millisecond
+	smartCriticalWarnings       uint32 = 0xFF
 	optionalAsyncEventANAChange uint32 = 1 << 11
 )
 
@@ -194,8 +234,10 @@ const (
 //
 // Per QA constraint #1: first AER parks (return nil, no
 // enqueueResponse). Subsequent AER while slot is full → enqueue
-// AsyncEventRequestLimitExceeded. With an ANA provider, a change in the ANA
-// change count completes the pending AER with a Notice / ANA Change event.
+// AsyncEventRequestLimitExceeded. With an ANA provider, an ANA report that the
+// host does not have completes the pending AER with a Notice / ANA Change
+// event, also when it changed before the AER arrived. The next notice waits
+// until the host has read the ANA log page.
 func (s *Session) handleAsyncEventRequest(req *Request) error {
 	cmd := &req.capsule
 	if s.ctrl == nil {
@@ -214,31 +256,28 @@ func (s *Session) handleAsyncEventRequest(req *Request) error {
 	}
 	ana := s.handler.ANAProvider()
 	if ana != nil {
-		go s.watchANAChangeNotice(ana, ana.ANAChangeCount())
+		go s.watchANAChangeNotice(ana)
 	}
 	if s.logger != nil {
 		if ana == nil {
 			s.logger.Printf("nvme: AER parked cid=%d (no async event sources)", cmd.CID)
 		} else {
-			s.logger.Printf("nvme: AER parked cid=%d (watching ANA change count)", cmd.CID)
+			s.logger.Printf("nvme: AER parked cid=%d (watching ANA state and change count)", cmd.CID)
 		}
 	}
 	// No CapsuleResp. Session loop continues reading next PDU.
 	return nil
 }
 
-func (s *Session) watchANAChangeNotice(ana ANAProvider, baseline uint64) {
+func (s *Session) watchANAChangeNotice(ana ANAProvider) {
 	ticker := time.NewTicker(asyncEventPollInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			if ana.ANAChangeCount() == baseline {
-				continue
-			}
-			cid, ok := s.ctrl.completePendingAER()
+			cid, ok := s.ctrl.completeAERForANA(ana)
 			if !ok {
-				return
+				continue
 			}
 			if s.logger != nil {
 				s.logger.Printf("nvme: AER completing cid=%d event=ana_change", cid)

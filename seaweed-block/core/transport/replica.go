@@ -52,6 +52,9 @@ type RecoveryPrefixHook interface {
 	CertifiedPrefix() uint64
 }
 
+// LivePrefixHook is told that the store holds every entry through lsn.
+type LivePrefixHook interface{ HoldsThrough(lsn uint64) }
+
 type ApplyHook interface {
 	// ApplyRecovery routes the entry through the recovery-lane apply
 	// path. Stale entries (LSN <= per-LBA applied) skip data + advance
@@ -538,6 +541,12 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 						if lane == mutationLaneRecovery {
 							return r.applyHook.ApplyRecovery(entry.Lineage, entry.LBA, entry.Data, entry.LSN)
 						}
+						// The epoch table is valid here: no recovery is under way
+						// and none was cut short, so the store holds every entry
+						// below its next LSN. Without a table nothing says so.
+						if hook, ok := r.applyHook.(LivePrefixHook); ok && r.epochs != nil {
+							hook.HoldsThrough(r.store.NextLSN() - 1)
+						}
 						return r.applyHook.ApplyLive(entry.Lineage, entry.LBA, entry.Data, entry.LSN)
 					})
 					if err != nil {
@@ -580,6 +589,12 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					log.Printf("replica: reject stale probe session=%d epoch=%d endpointVersion=%d",
 						req.Lineage.SessionID, req.Lineage.Epoch, req.Lineage.EndpointVersion)
 					return true
+				}
+				// The catch-up planned from R is taken only if R is the end that
+				// a sync finds at the lane start: sync here as well, so that
+				// entries no flush has covered yet are in R.
+				if _, err := r.store.Sync(); err != nil {
+					log.Printf("replica: probe sync: %v", err)
 				}
 				R, S, H := r.store.Boundaries()
 				resp := EncodeProbeResp(ProbeResponse{

@@ -27,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -409,6 +410,10 @@ func restoreRecoveryHistoricalEntry(ctx context.Context, oldEntry *filer_pb.Entr
 	if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
 		return nil, fmt.Errorf("create restored entry: %v; cannot resolve commit outcome: %w; uploaded chunks were left in place", createErr, lookupErr)
 	}
+	if lookupErr != nil && len(state.uploaded) > 0 && !recoveryCreateRejected(createErr) {
+		return nil, fmt.Errorf("create restored entry at %s: %w; commit outcome unknown while the destination is still empty; uploaded chunks were left in place",
+			destination, createErr)
+	}
 	if lookupErr == nil && len(state.uploaded) > 0 {
 		referenced, err := recoveryEntryReferencesUploads(ctx, current, state.uploaded, ops)
 		if err != nil {
@@ -426,6 +431,30 @@ func restoreRecoveryHistoricalEntry(ctx context.Context, oldEntry *filer_pb.Entr
 		ops.cleanup(destination, state.cleanupUploads())
 	}
 	return nil, fmt.Errorf("create restored entry at %s: %w", destination, createErr)
+}
+
+// recoveryCreateRejected reports whether a failed create is known not to have
+// committed: the filer answered with a verdict, the request never left the
+// client, or gRPC returned a code a filer sends only before it applies a
+// mutation. A transport failure, timeout or cancellation can hide a create the
+// filer still commits after the lookup, so the uploads it names must stay.
+func recoveryCreateRejected(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if filer_pb.IsFilerVerdict(err) {
+		return true
+	}
+	st, ok := util.ServerStatus(err)
+	if !ok {
+		return true
+	}
+	switch st.Code() {
+	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.PermissionDenied,
+		codes.FailedPrecondition, codes.OutOfRange, codes.Unimplemented, codes.Unauthenticated:
+		return true
+	}
+	return false
 }
 
 func validateRecoveryEntry(entry *filer_pb.Entry) error {

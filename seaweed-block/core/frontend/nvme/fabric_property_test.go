@@ -7,7 +7,7 @@
 //   - CC.EN flip is deterministic — next PropertyGet(CSTS) sees
 //     RDY=1. Pins QA constraint #3 (<1s upper bound).
 //   - Read-only writes + size/offset mismatches return
-//     InvalidParameters.
+//     Invalid Field in Command.
 package nvme_test
 
 import (
@@ -168,5 +168,36 @@ func TestT2Batch11b_PropertyGet_UnknownOffsetRejected(t *testing.T) {
 	status, _ := cli.adminPropertyGet(t, 0x40 /* not a defined register */, false)
 	if status == 0 {
 		t.Error("PropertyGet(unknown offset) succeeded")
+	}
+}
+
+// A host writes CC.SHN and waits for CSTS.SHST to read complete (NVMe 1.3
+// §7.6.2); Linux does so on every disconnect.
+func TestT2Batch11b_PropertySet_CC_ShutdownCompletes(t *testing.T) {
+	const enabled, normal, abrupt = 0x00460001, 1 << 14, 2 << 14
+	tg, cli := newPropertyHarness(t)
+	defer tg.Close()
+	defer cli.close()
+	for _, step := range []struct {
+		name string
+		cc   uint64
+		want uint64 // CSTS
+	}{
+		{"enable", enabled, 0x1},
+		{"normal shutdown", enabled | normal, 0x9},
+		{"status kept until a reset", enabled, 0x9},
+		{"reset", 0, 0x0},
+		{"enable again", enabled, 0x1},
+		{"abrupt shutdown", enabled | abrupt, 0x9},
+		{"disable with the notification", abrupt, 0x8},
+		{"enable without a reset write", enabled, 0x1},
+		{"shutdown while disabled", normal, 0x8},
+	} {
+		expectStatusSuccess(t, cli.adminPropertySet(t, regCC, false, step.cc), step.name)
+		status, csts := cli.adminPropertyGet(t, regCSTS, false)
+		expectStatusSuccess(t, status, "PropertyGet(CSTS)")
+		if csts != step.want {
+			t.Fatalf("%s: CSTS=0x%x want 0x%x", step.name, csts, step.want)
+		}
 	}
 }

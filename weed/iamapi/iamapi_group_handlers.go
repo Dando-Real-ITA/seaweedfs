@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	iamlib "github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -21,13 +22,16 @@ func (iama *IamApiServer) CreateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 	if groupName == "" {
 		return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("GroupName is required")}
 	}
+	if err := credential.ValidateUserOrGroupName(groupName); err != nil {
+		return resp, &IamError{Code: "ValidationError", Error: err}
+	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
 			return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("group %s already exists", groupName)}
 		}
 	}
 	s3cfg.Groups = append(s3cfg.Groups, &iam_pb.Group{Name: groupName})
-	resp.CreateGroupResult.Group.GroupName = &groupName
+	resp.CreateGroupResult.Group = iamlib.NewGroup(groupName)
 	return resp, nil
 }
 
@@ -72,23 +76,24 @@ func (iama *IamApiServer) UpdateGroup(s3cfg *iam_pb.S3ApiConfiguration, values u
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			if disabled := values.Get("Disabled"); disabled != "" {
-				if disabled != "true" && disabled != "false" {
-					return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
-				}
-				g.Disabled = disabled == "true"
+			disabled := values.Get("Disabled")
+			if disabled != "" && disabled != "true" && disabled != "false" {
+				return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("Disabled must be 'true' or 'false'")}
 			}
-			if newName := values.Get("NewGroupName"); newName != "" && newName != g.Name {
+			newName := values.Get("NewGroupName")
+			if newName != "" && newName != g.Name {
+				if err := credential.ValidateUserOrGroupName(newName); err != nil {
+					return resp, &IamError{Code: "ValidationError", Error: err}
+				}
 				for _, other := range s3cfg.Groups {
 					if other.Name == newName {
 						return resp, &IamError{Code: iam.ErrCodeEntityAlreadyExistsException, Error: fmt.Errorf("group %s already exists", newName)}
 					}
 				}
-				oldName := g.Name
 				g.Name = newName
-				if err := migrateGroupInlinePolicies(iama, oldName, newName); err != nil {
-					glog.Warningf("Failed to migrate inline policies for group rename %s -> %s: %v", oldName, newName, err)
-				}
+			}
+			if disabled != "" {
+				g.Disabled = disabled == "true"
 			}
 			return resp, nil
 		}
@@ -104,7 +109,7 @@ func (iama *IamApiServer) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
-			resp.GetGroupResult.Group.GroupName = &g.Name
+			resp.GetGroupResult.Group = iamlib.NewGroup(g.Name)
 			for _, member := range g.Members {
 				user := iamlib.NewUser(member)
 				resp.GetGroupResult.Users = append(resp.GetGroupResult.Users, &user)
@@ -117,9 +122,12 @@ func (iama *IamApiServer) GetGroup(s3cfg *iam_pb.S3ApiConfiguration, values url.
 
 func (iama *IamApiServer) ListGroups(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) *ListGroupsResponse {
 	resp := &ListGroupsResponse{}
+	if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+		return resp
+	}
 	for _, g := range s3cfg.Groups {
-		name := g.Name
-		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &iam.Group{GroupName: &name})
+		group := iamlib.NewGroup(g.Name)
+		resp.ListGroupsResult.Groups = append(resp.ListGroupsResult.Groups, &group)
 	}
 	return resp
 }
@@ -248,6 +256,9 @@ func (iama *IamApiServer) ListAttachedGroupPolicies(s3cfg *iam_pb.S3ApiConfigura
 	}
 	for _, g := range s3cfg.Groups {
 		if g.Name == groupName {
+			if !iamlib.ListsRootPath(values.Get("PathPrefix")) {
+				return resp, nil
+			}
 			for _, policyName := range g.PolicyNames {
 				pn := policyName
 				policyArn := policyArnPrefix + pn
@@ -281,8 +292,8 @@ func (iama *IamApiServer) ListGroupsForUser(s3cfg *iam_pb.S3ApiConfiguration, va
 	// Build reverse index for efficient lookup
 	userGroupsIndex := buildUserGroupsIndex(s3cfg)
 	for _, gName := range userGroupsIndex[userName] {
-		name := gName
-		resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &iam.Group{GroupName: &name})
+		group := iamlib.NewGroup(gName)
+		resp.ListGroupsForUserResult.Groups = append(resp.ListGroupsForUserResult.Groups, &group)
 	}
 	return resp, nil
 }
@@ -371,6 +382,9 @@ func (iama *IamApiServer) PutGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 	if _, err := GetActions(&policyDocument); err != nil {
 		return resp, &IamError{Code: iam.ErrCodeMalformedPolicyDocumentException, Error: err}
 	}
+	if iamErr := iama.checkInlinePolicy(policyDocument); iamErr != nil {
+		return resp, iamErr
+	}
 
 	// Find group and get its members for action recomputation
 	var targetGroup *iam_pb.Group
@@ -433,7 +447,7 @@ func (iama *IamApiServer) GetGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, value
 			}
 			resp.GetGroupPolicyResult.GroupName = groupName
 			resp.GetGroupPolicyResult.PolicyName = policyName
-			resp.GetGroupPolicyResult.PolicyDocument = string(policyDocumentJSON)
+			resp.GetGroupPolicyResult.PolicyDocument = iamlib.PolicyDocumentText(policyDocumentJSON)
 			return resp, nil
 		}
 	}
@@ -469,15 +483,20 @@ func (iama *IamApiServer) DeleteGroupPolicy(s3cfg *iam_pb.S3ApiConfiguration, va
 	if pErr := iama.s3ApiConfig.GetPolicies(&policies); pErr != nil && !errors.Is(pErr, filer_pb.ErrNotFound) {
 		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
 	}
-	if groupPolicies := policies.GroupInlinePolicies[groupName]; groupPolicies != nil {
-		delete(groupPolicies, policyName)
-		if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
-			return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
-		}
+	if _, found := policies.GroupInlinePolicies[groupName][policyName]; !found {
+		return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("policy %s not found on group %s", policyName, groupName)}
 	}
+	delete(policies.GroupInlinePolicies[groupName], policyName)
 
-	// Recompute actions for all group members
+	// Recompute actions for all group members, and write them before the policy is
+	// deleted, as DeleteUserPolicy does.
 	recomputeActionsForGroupMembers(iama, s3cfg, targetGroup, &policies)
+	if err := iama.s3ApiConfig.PutS3ApiConfiguration(s3cfg); err != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: err}
+	}
+	if pErr := iama.s3ApiConfig.PutPolicies(&policies); pErr != nil {
+		return resp, &IamError{Code: iam.ErrCodeServiceFailureException, Error: pErr}
+	}
 
 	return resp, nil
 }

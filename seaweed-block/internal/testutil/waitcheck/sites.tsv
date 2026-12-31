@@ -38,11 +38,10 @@ cmd/blockvolume/exit_projection_test.go	TestHolderExitArbitrationDoesNotReadHeld
 cmd/blockvolume/fence_heal_integration_test.go	fencingRoundHeal	sleep	1
 cmd/blockvolume/fence_heal_integration_test.go	waitPeersHealthy	sleep	1
 cmd/blockvolume/fence_heal_integration_test.go	waitRejoinConverged	sleep	1
-cmd/blockvolume/g5_4_l2_replication_test.go	pickAddr	addr0	1
 cmd/blockvolume/g5_4_l2_replication_test.go	pollMasterStatus	sleep	1
 cmd/blockvolume/g5_4_l2_replication_test.go	pollStatus	sleep	2
 cmd/blockvolume/g5_4_l2_replication_test.go	startG54Master	addr0	1
-cmd/blockvolume/g8_l2_failover_test.go	startG8Master	addr0	1
+cmd/blockvolume/g8_l2_failover_test.go	runG8Master	addr0	1
 cmd/blockvolume/g9b_l2_join_lifecycle_test.go	TestG9B_L2GenesisObservationRequiresAssignmentBeforeISCSIReady	sleep	1
 cmd/blockvolume/g9g_l2_product_loop_test.go	startG9GMaster	addr0	1
 cmd/blockvolume/handoff_layout_identity_cache_test.go	TestHandoffLayoutIdentityCacheStartsEmpty	addr0	1
@@ -320,7 +319,6 @@ core/frontend/durable/cut_loop_ticket_order_test.go	TestChunkLoop_NoTicketNoCut	
 core/frontend/durable/cut_loop_yield_test.go	TestChunkLoop_AYieldIsRetriedAtOnceAndCountedApart	sleep	1
 core/frontend/durable/cut_manifest_readback_test.go	lostAnswerFiler.LookupEntry	sleep	1
 core/frontend/durable/cut_manifest_work_test.go	slowManifestFiler.LookupEntry	sleep	1
-core/frontend/durable/cut_progress_test.go	TestCutLoopProgressRetriesWithoutBackoff	sleep	1
 core/frontend/durable/cut_progress_test.go	TestDirtyStartCaptureRefusalsDoNotReleaseCleaning	sleep	2
 core/frontend/durable/cut_progress_test.go	TestDirtyStartCleaningWaitsForFirstCutAttempt	sleep	2
 core/frontend/durable/cut_progress_test.go	TestDirtyStartWithPeriodicCutsOffWaitsForRequestOrInterval	sleep	3
@@ -388,7 +386,6 @@ core/frontend/durable/wal_hold_command_test.go	TestWALHoldBudgetSurvivesNestedNV
 core/frontend/durable/wal_hold_command_test.go	TestWALHoldReleasesAdmissionBeforeObserverAck	sleep	1
 core/frontend/iscsi/discovery_test.go	TestT2Route_ISCSI_SendTargetsDiscovery	addr0	1
 core/frontend/iscsi/discovery_without_backend_test.go	TestT2Route_ISCSI_DiscoveryDoesNotDependOnBackendReady	addr0	1
-core/frontend/iscsi/discovery_without_backend_test.go	TestT2Route_ISCSI_NormalSessionClosesWhenProviderNotReady	addr0	1
 core/frontend/iscsi/normal_sessions_test.go	TestTargetNormalSessionsFollowsLogins	addr0	1
 core/frontend/iscsi/normal_sessions_test.go	waitSessions	sleep	1
 core/frontend/iscsi/p1_large_read_test.go	TestP1_ISCSI_LargeRead_SplitsDataInByMaxRecvSegment	addr0	1
@@ -398,7 +395,7 @@ core/frontend/iscsi/p1_os_initiator_test.go	TestP1_ISCSI_R2TDataOut_TimesOutWhen
 core/frontend/iscsi/p2_large_write_memory_test.go	slowP2Backend.Write	sleep	1
 core/frontend/iscsi/p2_large_write_memory_test.go	startP2MemoryTarget	addr0	1
 core/frontend/iscsi/p2_rxtx_stability_test.go	TestP2_ISCSI_NopOutDuringDataOut_DrainsAfterWrite	addr0	1
-core/frontend/iscsi/p2_rxtx_stability_test.go	startP2Target	addr0	1
+core/frontend/iscsi/p2_rxtx_stability_test.go	startTarget	addr0	1
 core/frontend/iscsi/p2_rxtx_stability_test.go	waitForGoroutineBudget	sleep	1
 core/frontend/iscsi/p6_probe_backend_test.go	TestP6ALUA_NormalSessionUsesProbeBackendForStandbyPath	addr0	1
 core/frontend/iscsi/p6_probe_backend_test.go	TestP6ALUA_NormalSessionUsesProbeBackendForStandbyPath	sleep	1

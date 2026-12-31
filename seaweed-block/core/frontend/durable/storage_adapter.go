@@ -148,6 +148,9 @@ const maxFullBlockBatchBlocks = 64
 // StorageBackend adapts a LogicalStorage into frontend.Backend.
 type StorageBackend struct {
 	walHold frontend.WALHoldConfig
+	// discardUnit is the size of a chunk in bytes when the volume takes
+	// discards, else 0. Set before the first I/O.
+	discardUnit uint32
 	// testBeforeIOLock, test-only, runs in admit after the readiness check,
 	// right before the I/O lock (an arrival handshake for queued I/O).
 	testBeforeIOLock func()
@@ -333,6 +336,11 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		snapshot := reporter.CheckpointPersistence()
 		checkpoint = &snapshot
 	}
+	var localWrites *storage.LocalWriteStatus
+	if reporter, ok := b.storage.(interface{ LocalWrites() storage.LocalWriteStatus }); ok {
+		st := reporter.LocalWrites()
+		localWrites = &st
+	}
 	var walHold *storage.WALHoldStatus
 	if reporter, ok := b.storage.(interface{ WALHoldStatus() storage.WALHoldStatus }); ok {
 		st := reporter.WALHoldStatus()
@@ -391,6 +399,7 @@ func (b *StorageBackend) durableStatus(volumeID, path, impl string) VolumeStatus
 		Closed:                closed,
 		WriteProfile:          writeProfile,
 		CheckpointPersistence: checkpoint,
+		LocalWrites:           localWrites,
 		DataSync:              dataSync,
 	}
 }
@@ -835,27 +844,37 @@ func (b *StorageBackend) attachReadyTimeout(cause error) error {
 // writes perform a read-modify-write: fetch the current block,
 // overlay the partial range, write the full block back.
 // Every write is gated.
-func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (written int, writeErr error) {
+func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (int, error) {
+	return b.writeCommand(ctx, "Write", offset, func(ctx context.Context) (int, error) {
+		if len(p) == 0 {
+			return 0, nil
+		}
+		b.profile.recordBackendWriteRequest(len(p))
+		return b.writeBytes(ctx, offset, p)
+	})
+}
+
+// writeCommand passes the doors of a write once, for one command of the guest:
+// one budget, one admission held until the end, and the lease asked again before
+// the answer. body does the writing, with writeBytes: a second admission inside
+// the first can wait for ever beside a stop.
+func (b *StorageBackend) writeCommand(ctx context.Context, name string, offset int64, body func(context.Context) (int, error)) (written int, writeErr error) {
 	ctx, cancel := b.WriteCommandContext(ctx, time.Time{})
 	defer cancel()
 	iolatency.BackendEnter(ctx)
 	defer iolatency.BackendExit(ctx)
 	release, err := b.admitAfterAttach(ctx)
 	if err != nil {
-		log.Printf("durable: StorageBackend.Write gate-rejected offset=%d: %v", offset, err)
+		log.Printf("durable: StorageBackend.%s gate-rejected offset=%d: %v", name, offset, err)
 		return 0, err
 	}
 	defer release()
 	defer func() { storage.FinishWALWriteHold(ctx, writeErr) }()
-	if len(p) == 0 {
-		return 0, nil
-	}
 	if ctx.Err() != nil {
 		return 0, b.attachReadyTimeout(ctx.Err())
 	}
-	b.profile.recordBackendWriteRequest(len(p))
 	start := time.Now()
-	n, err := b.writeBytes(ctx, offset, p)
+	n, err := body(ctx)
 	if hydrationPendingOnly(err) {
 		if gateErr := b.gate(); gateErr != nil {
 			err = gateErr
@@ -876,7 +895,8 @@ func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (wri
 // leaseRunsAtCompletion is asked after an admitted operation took effect and
 // before it is acknowledged: the host may have been suspended, or the operation
 // slow, until another holder had the volume. Its effect here is then uncertain
-// to the guest, which must not be told that it succeeded.
+// to the guest, which must not be told that it succeeded. A named volume's view
+// has no lease (its record binds it), so the check passes for it.
 func (b *StorageBackend) leaseRunsAtCompletion() error {
 	if v, ok := b.view.(frontend.LeaseView); ok && v.LeaseLapsed() {
 		return fmt.Errorf("%w: %w: the lease ended before the operation completed", frontend.ErrStalePrimary, frontend.ErrEffectUncertain)

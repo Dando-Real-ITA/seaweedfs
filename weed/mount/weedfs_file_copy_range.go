@@ -2,12 +2,15 @@ package mount
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"syscall"
 	"time"
 
@@ -19,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/contenttype"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	request_id "github.com/seaweedfs/seaweedfs/weed/util/request_id"
 )
@@ -43,6 +47,13 @@ type wholeFileServerCopyRequest struct {
 	sourceMime    string
 	sourceMd5     []byte
 	copyRequestID string
+}
+
+// interruptedCopy is a copy that a signal ended while the filer made it: the
+// request, and the source as it was then.
+type interruptedCopy struct {
+	request wholeFileServerCopyRequest
+	source  *filer_pb.Entry
 }
 
 // performServerSideWholeFileCopy is a package-level seam so tests can override
@@ -108,7 +119,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	}
 
 	// directories are not supported
-	if fhIn.entry.IsDirectory || fhOut.entry.IsDirectory {
+	if fhIn.entry.GetEntry().IsDirectory || fhOut.entry.IsDirectory {
 		return 0, fuse.EISDIR
 	}
 	// Neither decrypt the source nor mix plain bytes into the target's
@@ -138,23 +149,26 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	}
 
 	// We want to stream the copy operation to avoid allocating massive buffers.
-	nowUnixNano := time.Now().UnixNano()
-	// The destination's bytes inside its entry, as a write before the copy.
-	if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
-		glog.Errorf("%v", err)
-		return 0, writeErrorToFuseStatus(err)
-	}
+	// The destination is readied for it before the first write, which a copy
+	// from the source's end never makes.
+	nowUnixNano := int64(0)
 	totalCopied := int64(0)
 	buff := wfs.copyBufferPool.Get().([]byte)
 	defer wfs.copyBufferPool.Put(buff)
+copying:
 	for {
 		// Comply with cancellation as best as we can, given that the underlying
-		// IO functions aren't cancellation-aware.
+		// IO functions aren't cancellation-aware. What is copied by then counts,
+		// as with a write: a program that gets a signal every now and then goes
+		// on from there, and not from the start each time.
 		select {
 		case <-cancel:
 			glog.Warningf("canceled CopyFileRange for %s (copied %d)",
 				fhIn.FullPath(), totalCopied)
-			return uint32(totalCopied), fuse.EINTR
+			if totalCopied > 0 {
+				break copying
+			}
+			return 0, fuse.EINTR
 		default: // keep going
 		}
 
@@ -171,11 +185,14 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		numBytesRead, err := readDataByFileHandle(
 			buff[:readLen], fhIn, offsetIn)
 		if err != nil {
+			glog.Warningf("file handle read %s %d (total %d): %v",
+				fhIn.FullPath(), numBytesRead, totalCopied, err)
+			if totalCopied > 0 {
+				break
+			}
 			if err == errNativeSSERead {
 				return 0, fuse.ENOTSUP
 			}
-			glog.Warningf("file handle read %s %d (total %d): %v",
-				fhIn.FullPath(), numBytesRead, totalCopied, err)
 			return 0, fuse.EIO
 		}
 
@@ -184,13 +201,29 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 			break
 		}
 
+		if nowUnixNano == 0 {
+			if err := fhOut.cacheRemoteOnlyEntry(cancel); err != nil {
+				glog.Errorf("copy into %s: %v", fhOut.FullPath(), err)
+				return 0, fuse.EIO
+			}
+			// The cache may have installed a newer entry of the file, encrypted since.
+			if fhOut.entry.sseType() != filer_pb.SSEType_NONE {
+				return 0, fuse.ENOTSUP
+			}
+			nowUnixNano = fhOut.writeTsNs(time.Now().UnixNano())
+			// The destination's bytes inside its entry, as a write before the copy.
+			if err := fhOut.bufferInlineContent(fhOut.entry.Entry, nowUnixNano); err != nil {
+				glog.Errorf("%v", err)
+				return 0, writeErrorToFuseStatus(err)
+			}
+		}
+
 		offsetOut := int64(in.OffOut) + totalCopied
 
-		// Detect mime type only during the beginning of our stream, since
-		// DetectContentType is expecting some of the first 512 bytes of the
-		// file. See [http.DetectContentType] for details.
+		// Detect the mime type only at the beginning of the stream, where
+		// content sniffing looks.
 		if offsetOut <= 512 {
-			fhOut.contentType = http.DetectContentType(buff[:numBytesRead])
+			fhOut.contentType = contenttype.Detect(fhOut.entry.Name, buff[:numBytesRead])
 		}
 
 		// Perform the write
@@ -204,6 +237,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
 			fhOut.dirtyContent = true
+			fhOut.changedHere()
 			// Copied bytes land where they were copied, not at the stored
 			// end, whichever exit the copy takes.
 			fhOut.nonAppendWrite = true
@@ -226,7 +260,7 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		totalCopied+int64(in.OffOut),
 		int64(fhOut.entry.Attributes.FileSize),
 	))
-	fhOut.dirtyMetadata = true
+	fhOut.dirtyMetadata.Store(true)
 
 	written = uint32(totalCopied)
 	return written, fuse.OK
@@ -280,9 +314,26 @@ func (wfs *WFS) tryServerSideWholeFileCopy(cancel <-chan struct{}, in *fuse.Copy
 			glog.V(1).Infof("CopyFileRange server-side copy %s => %s completed (%d bytes)", copyRequest.srcPath, copyRequest.dstPath, copyRequest.sourceSize)
 		}
 		wfs.applyServerSideWholeFileCopyResult(fhIn, fhOut, copyRequest.dstPath, entry, entryVersionTsNs, copyRequest.sourceSize)
+		if err == nil && wfs.lostChunkOrder(copyRequest.dstPath, entry.GetChunks()) {
+			glog.V(0).Infof("CopyFileRange server-side copy %s => %s: the filer keeps no order of overlapping chunks, copying them here", copyRequest.srcPath, copyRequest.dstPath)
+			status := wfs.emptyCopy(fhOut, copyRequest.dstPath)
+			return 0, status != fuse.OK, status
+		}
 		return uint32(copyRequest.sourceSize), true, fuse.OK
 	case serverSideWholeFileCopyAmbiguous:
 		glog.Warningf("CopyFileRange server-side copy %s => %s outcome ambiguous: %v", copyRequest.srcPath, copyRequest.dstPath, err)
+		// A signal ended it, and the program calls again. The filer would start
+		// over, up to the next signal; the mount gets on between them. A copy
+		// of manifests cannot be told apart at the flush: it fails as before.
+		source := proto.Clone(fhIn.GetEntry().GetEntry()).(*filer_pb.Entry)
+		select {
+		case <-cancel:
+			if !filer.HasChunkManifest(source.GetChunks()) {
+				fhOut.interruptedCopy = &interruptedCopy{copyRequest, source}
+				return 0, true, fuse.EINTR
+			}
+		default:
+		}
 		return 0, true, fuse.EIO
 	default:
 		glog.V(0).Infof("CopyFileRange server-side copy %s => %s fallback to chunk copy: %v", copyRequest.srcPath, copyRequest.dstPath, err)
@@ -300,6 +351,7 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 		return
 	}
 
+	fhOut.changedHere()
 	fhOut.SetEntry(entry)
 	// Enroll the install in the versioned-base protocol: the copy's own
 	// event must read as a no-op against this base, not as a foreign change
@@ -310,7 +362,7 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 	if entry.Attributes != nil {
 		fhOut.contentType = entry.Attributes.Mime
 	}
-	fhOut.dirtyMetadata = false
+	fhOut.dirtyMetadata.Store(false)
 	fhOut.dirtyContent = false
 	wfs.updateServerSideWholeFileCopyMetaCache(dstPath, entry)
 	// Note: we intentionally skip fuseServer.InodeNotify/EntryNotify here.
@@ -318,6 +370,65 @@ func (wfs *WFS) applyServerSideWholeFileCopyResult(fhIn, fhOut *FileHandle, dstP
 	// would write onto the same /dev/fuse fd the kernel is still waiting
 	// on for this request's reply, deadlocking the mount. The kernel will
 	// re-read attrs once its attr-cache TTL expires.
+}
+
+// lostChunkOrder reports whether copied, the chunks of a copy the filer made,
+// may read otherwise than the file it is of. Filers before 4.57 give them no
+// time, which tells the newer of two that overlap.
+func (wfs *WFS) lostChunkOrder(path util.FullPath, copied []*filer_pb.FileChunk) bool {
+	if !mayOverlap(copied) || filer.LatestModifiedTsNs(copied) != 0 {
+		return false
+	}
+	wfs.readAuth.Track(path, copied)
+	ctx, cancel := context.WithTimeout(context.Background(), filerCopyReadbackTimeout)
+	defer cancel()
+	for _, chunk := range copied {
+		if !chunk.IsChunkManifest {
+			return true
+		}
+		// The filer gives a manifest no time, only what it holds.
+		held, err := truncateManifestResolver(ctx, wfs, chunk)
+		if err != nil {
+			glog.Warningf("CopyFileRange server-side copy %s: manifest %s: %v", path, chunk.GetFileIdString(), err)
+			return true
+		}
+		if filer.LatestModifiedTsNs(held) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// mayOverlap reports whether two of chunks hold the same bytes of a file, or
+// may: those a manifest holds are not known here.
+func mayOverlap(chunks []*filer_pb.FileChunk) bool {
+	if filer.HasChunkManifest(chunks) {
+		return true
+	}
+	end := int64(0)
+	for _, chunk := range slices.SortedFunc(slices.Values(chunks), func(a, b *filer_pb.FileChunk) int { return cmp.Compare(a.Offset, b.Offset) }) {
+		if chunk.Offset < end {
+			return true
+		}
+		end = chunk.Offset + int64(chunk.Size)
+	}
+	return false
+}
+
+// emptyCopy cuts the destination of a copy that the filer got wrong to
+// nothing, for the mount to copy over: a program that ends before that is done
+// leaves a shorter file, not one with other bytes.
+func (wfs *WFS) emptyCopy(fhOut *FileHandle, path util.FullPath) fuse.Status {
+	fhOut.entryLock.Lock()
+	defer fhOut.entryLock.Unlock()
+	fhOut.entry.Lock()
+	defer fhOut.entry.Unlock()
+	if _, status := wfs.resizeEntry(context.Background(), fhOut.inode, path, fhOut, fhOut.entry.Entry, 0); status != fuse.OK {
+		return status
+	}
+	fhOut.dirtyMetadata.Store(true)
+	fhOut.dirtyContent = true
+	return fuse.OK
 }
 
 func (wfs *WFS) updateServerSideWholeFileCopyMetaCache(dstPath util.FullPath, entry *filer_pb.Entry) {
@@ -372,12 +483,16 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 		glog.V(4).Infof("server-side copy: skipped (same file handle)")
 		return wholeFileServerCopyRequest{}, false
 	}
-	if fhIn.sseStage != nil || fhOut.sseStage != nil || fhIn.dirtyMetadata || fhIn.dirtyContent || fhOut.dirtyMetadata || fhOut.dirtyContent {
-		glog.V(4).Infof("server-side copy: skipped (dirty handle: in=%v/%v out=%v/%v)", fhIn.dirtyMetadata, fhIn.dirtyContent, fhOut.dirtyMetadata, fhOut.dirtyContent)
+	if fhIn.sseStage != nil || fhOut.sseStage != nil || fhIn.dirtyMetadata.Load() || fhIn.dirtyContent || fhOut.dirtyMetadata.Load() || fhOut.dirtyContent {
+		glog.V(4).Infof("server-side copy: skipped (dirty handle: in=%v/%v out=%v/%v)", fhIn.dirtyMetadata.Load(), fhIn.dirtyContent, fhOut.dirtyMetadata.Load(), fhOut.dirtyContent)
 		return wholeFileServerCopyRequest{}, false
 	}
 	if in.OffIn != 0 || in.OffOut != 0 {
 		glog.V(4).Infof("server-side copy: skipped (non-zero offsets: in=%d out=%d)", in.OffIn, in.OffOut)
+		return wholeFileServerCopyRequest{}, false
+	}
+	if fhOut.interruptedCopy != nil {
+		glog.V(4).Infof("server-side copy: skipped (interrupted before)")
 		return wholeFileServerCopyRequest{}, false
 	}
 
@@ -387,12 +502,12 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 		glog.V(4).Infof("server-side copy: skipped (nil entry: src=%v dst=%v)", srcEntry == nil, dstEntry == nil)
 		return wholeFileServerCopyRequest{}, false
 	}
-	if srcEntry.IsDirectory || dstEntry.IsDirectory {
+	srcPbEntry := srcEntry.GetEntry()
+	if srcPbEntry.GetIsDirectory() || dstEntry.IsDirectory {
 		glog.V(4).Infof("server-side copy: skipped (directory)")
 		return wholeFileServerCopyRequest{}, false
 	}
 
-	srcPbEntry := srcEntry.GetEntry()
 	dstPbEntry := dstEntry.GetEntry()
 	if srcPbEntry == nil || dstPbEntry == nil || srcPbEntry.Attributes == nil || dstPbEntry.Attributes == nil {
 		glog.V(4).Infof("server-side copy: skipped (missing entry attributes)")
@@ -441,6 +556,7 @@ func wholeFileServerCopyCandidate(fhIn, fhOut *FileHandle, in *fuse.CopyFileRang
 }
 
 func (wfs *WFS) copyEntryViaFiler(cancel <-chan struct{}, copyRequest wholeFileServerCopyRequest) (*filer_pb.Entry, entryVersion, serverSideWholeFileCopyOutcome, error) {
+	defer wfs.lookupAnswers.change(copyRequest.dstPath)()
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	defer baseCancel()
 
@@ -562,21 +678,43 @@ func entryMatchesServerSideWholeFileCopy(copyRequest wholeFileServerCopyRequest,
 	return true
 }
 
+// storedInterruptedCopy reports whether stored, which refused a flush of the
+// handle over base (in filer ids), is the copy into its file that a signal had
+// ended: the filer was storing it already. It copies only into an empty file,
+// keeps the file's own metadata, and gives each chunk the time of the source's.
+// A peer that wrote as much did so at another time, and one that changed the
+// metadata since is merged as any other. A source with manifests is not told
+// apart, as their copies have no time.
+func (fh *FileHandle) storedInterruptedCopy(base, stored *filer_pb.Entry) bool {
+	ended := fh.interruptedCopy
+	a, b := base.GetAttributes(), stored.GetAttributes()
+	return ended != nil && filer.FileSize(base) == 0 && entryMatchesServerSideWholeFileCopy(ended.request, stored) &&
+		b.GetFileMode() == a.GetFileMode() && b.GetUid() == a.GetUid() && b.GetGid() == a.GetGid() && b.GetCrtime() == a.GetCrtime() &&
+		maps.EqualFunc(stored.Extended, base.Extended, bytes.Equal) &&
+		bytes.Equal(stored.HardLinkId, base.HardLinkId) && stored.HardLinkCounter == base.HardLinkCounter &&
+		bytes.Equal(ended.source.GetContent(), stored.GetContent()) &&
+		slices.EqualFunc(ended.source.GetChunks(), stored.GetChunks(), func(a, b *filer_pb.FileChunk) bool {
+			return !a.IsChunkManifest && a.Offset == b.Offset && a.Size == b.Size && a.ETag == b.ETag && a.ModifiedTsNs == b.ModifiedTsNs
+		})
+}
+
+// filerHTTPJwt signs a filer HTTP request with the process-wide filer HTTP
+// key as security.toml holds it now.
+var filerHTTPJwt = util_http.JwtForFilerServer
+
 // canSignFilerCopy reports whether a server-side copy may be tried. A mount
 // with a filer token file but no filer signing key would send the filer HTTP
 // request unsigned: its token is a gRPC credential. That request is skipped, so
 // the copy streams through the chunk path instead of failing as ambiguous. A
 // mount without a token file keeps its behaviour, signed or not.
 func (wfs *WFS) canSignFilerCopy() bool {
-	return wfs.option == nil || wfs.option.FilerTokenSource == nil || len(wfs.option.FilerSigningKey) > 0
+	return wfs.option == nil || wfs.option.FilerTokenSource == nil || wfs.filerCopyJWT() != ""
 }
 
 // filerCopyJWT signs the filer HTTP request of a server-side copy with the
-// filer HTTP key. A mount with only a filer token file holds no such key, so
-// it never tries a server-side copy; see canSignFilerCopy.
+// filer HTTP key as security.toml holds it now, so a key rotation reaches the
+// mount without a restart. A mount with only a filer token file holds no such
+// key, so it never tries a server-side copy; see canSignFilerCopy.
 func (wfs *WFS) filerCopyJWT() security.EncodedJwt {
-	if wfs.option == nil || len(wfs.option.FilerSigningKey) == 0 {
-		return ""
-	}
-	return security.GenJwtForFilerServer(wfs.option.FilerSigningKey, wfs.option.FilerSigningExpiresAfterSec)
+	return security.EncodedJwt(filerHTTPJwt(true))
 }

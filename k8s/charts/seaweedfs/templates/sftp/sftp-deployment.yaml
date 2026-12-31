@@ -115,7 +115,7 @@ spec:
             - "-ec"
             - |
               exec /usr/bin/weed \
-              {{- if or (eq .Values.sftp.logs.type "hostPath") (eq .Values.sftp.logs.type "emptyDir") }}
+              {{- if or (eq .Values.sftp.logs.type "hostPath") (eq .Values.sftp.logs.type "emptyDir") (eq .Values.sftp.logs.type "existingClaim") }}
               -logdir=/logs \
               {{- else }}
               -logtostderr=true \
@@ -167,23 +167,17 @@ spec:
               {{- if .Values.sftp.localSocket }}
               -localSocket={{ .Values.sftp.localSocket }} \
               {{- end }}
-              {{- if .Values.global.seaweedfs.enableSecurity }}
-              -cert.file=/usr/local/share/ca-certificates/client/tls.crt \
-              -key.file=/usr/local/share/ca-certificates/client/tls.key \
-              {{- end }}
               -userStoreFile=/etc/sw/seaweedfs_sftp_config \
               -filer={{ include "seaweedfs.componentName" (list . "filer-client") }}.{{ include "seaweedfs.namespace" . }}:{{ .Values.filer.port }}
           volumeMounts:
             {{- include "seaweedfs.tmpDirVolumeMount" (list . .Values.sftp.containerSecurityContext (tpl (.Values.sftp.extraVolumeMounts | default "") .) (tpl (.Values.sftp.extraVolumes | default "") .)) | nindent 12 }}
-            {{- if or (eq .Values.sftp.logs.type "hostPath") (eq .Values.sftp.logs.type "emptyDir") }}
+            {{- if or (eq .Values.sftp.logs.type "hostPath") (eq .Values.sftp.logs.type "emptyDir") (eq .Values.sftp.logs.type "existingClaim") }}
             - name: logs
               mountPath: "/logs/"
             {{- end }}
-            {{- if .Values.sftp.enableAuth }}
             - mountPath: /etc/sw
               name: config-users
               readOnly: true
-            {{- end }}
             - mountPath: {{ .Values.sftp.hostKeysFolder | default "/etc/sw/ssh" }}
               name: config-ssh
               readOnly: true
@@ -255,7 +249,6 @@ spec:
       {{- end }}
       volumes:
         {{- include "seaweedfs.tmpDirVolume" (list . .Values.sftp.containerSecurityContext (tpl (.Values.sftp.extraVolumeMounts | default "") .) (tpl (.Values.sftp.extraVolumes | default "") .) false) | nindent 8 }}
-        {{- if .Values.sftp.enableAuth }}
         - name: config-users
           secret:
             defaultMode: 420
@@ -264,7 +257,6 @@ spec:
             {{- else }}
             secretName: {{ include "seaweedfs.fullname" . }}-sftp-secret
             {{- end }}
-        {{- end }}
         - name: config-ssh
           secret:
             defaultMode: 420
@@ -295,6 +287,11 @@ spec:
         {{- if eq .Values.sftp.logs.type "emptyDir" }}
         - name: logs
           emptyDir: {}
+        {{- end }}
+        {{- if eq .Values.sftp.logs.type "existingClaim" }}
+        - name: logs
+          persistentVolumeClaim:
+            claimName: {{ .Values.sftp.logs.claimName | quote }}
         {{- end }}
         {{- if include "seaweedfs.securityConfigEnabled" . }}
         - name: security-config
