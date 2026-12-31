@@ -1,7 +1,5 @@
 package recovery
 
-// Temporary 3-master / 3-filer / 3-volume retention load test. Not for commit.
-
 import (
 	"bytes"
 	"context"
@@ -293,6 +291,23 @@ func load3Free(root string) uint64 {
 	return st.Bavail * uint64(st.Bsize)
 }
 
+// TestRecoveryLoad3x3x3 is a long-running deletion-retention load test on a local
+// cluster of 3 masters, 3 volume servers and 3 filers, started from the weed
+// binary (WEED_BINARY, or weed on PATH). Under concurrent puts and deletes it
+// restores a deleted probe through one filer and verifies it through another,
+// vacuums, restarts volume servers, a filer and the master leader, then checks
+// that the probe is reclaimed once retention expires and that live data is intact.
+//
+// It is skipped unless RECOVERY_LOAD3=1. Other settings:
+//
+//	LOAD3_RETENTION  -master.deletionRetention, e.g. 1h (required)
+//	LOAD3_ROOT       parent directory of the cluster data; progress.log goes there
+//	LOAD3_KEEP=1     keep the cluster data after a passing run
+//
+// Example:
+//
+//	RECOVERY_LOAD3=1 LOAD3_RETENTION=1h LOAD3_ROOT=/data/load3 \
+//	  go test ./test/recovery -run TestRecoveryLoad3x3x3 -timeout 0 -v
 func TestRecoveryLoad3x3x3(t *testing.T) {
 	if os.Getenv("RECOVERY_LOAD3") != "1" {
 		t.Skip("set RECOVERY_LOAD3=1")
